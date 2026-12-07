@@ -1,6 +1,6 @@
 //! Measurement (`--ignored`): this crate against plain `rusqlite` on the same file, same pragmas (WAL,
-//! `synchronous=NORMAL`, 64 MB cache, 256 MB mmap). The rusqlite baselines are the usual patterns:
-//! one connection per thread, and one `Mutex<Connection>` shared by all threads. Numbers are machine-specific.
+//! `synchronous=NORMAL`, 64 MB cache, 256 MB mmap). The rusqlite baseline is one connection per thread. Neither side
+//! of the comparison, and nothing in the harness, takes a lock. Numbers are machine-specific.
 //!
 //! `cargo test --release --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`
 
@@ -10,8 +10,8 @@ use adaptif_gatotkaca_sqlite::rusqlite::{Connection, OpenFlags, params};
 use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb};
 use std::{
     sync::{
-        Arc, Barrier, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -69,27 +69,51 @@ fn seeded() -> (tempfile::TempDir, String) {
     (dir, path)
 }
 
-/// Runs `body(thread_index)` on `threads` threads released together; returns wall time of the slowest.
-fn timed<F>(threads: usize, body: F) -> Duration
-where
-    F: Fn(usize) + Send + Sync + 'static,
-{
-    let body = Arc::new(body);
-    let barrier = Arc::new(Barrier::new(threads + 1));
-    let handles: Vec<_> = (0..threads)
-        .map(|i| {
-            let (body, barrier) = (body.clone(), barrier.clone());
-            thread::spawn(move || {
-                barrier.wait();
-                body(i);
-            })
-        })
-        .collect();
-    barrier.wait();
-    let start = Instant::now();
-    for h in handles {
-        h.join().unwrap();
+/// Starts threads together without a lock: each reports ready, then yields until the gate opens.
+#[derive(Default)]
+struct GkStartGate {
+    ready: AtomicUsize,
+    open: AtomicBool,
+}
+
+impl GkStartGate {
+    fn wait(&self) {
+        self.ready.fetch_add(1, Ordering::Release);
+        while !self.open.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
     }
+
+    /// Waits for `threads` threads to be ready, opens the gate and returns when it did.
+    fn release(&self, threads: usize) -> Instant {
+        while self.ready.load(Ordering::Acquire) < threads {
+            thread::yield_now();
+        }
+        let start = Instant::now();
+        self.open.store(true, Ordering::Release);
+        start
+    }
+}
+
+/// Runs `body(thread_index, state)` on `threads` threads released together; returns wall time of the slowest.
+/// `setup` makes each thread's state on that thread before the clock starts, so nothing is shared or handed over.
+fn timed<S>(
+    threads: usize,
+    setup: impl Fn() -> S + Sync,
+    body: impl Fn(usize, S) + Sync,
+) -> Duration {
+    let gate = GkStartGate::default();
+    let start = thread::scope(|scope| {
+        for i in 0..threads {
+            let (gate, setup, body) = (&gate, &setup, &body);
+            scope.spawn(move || {
+                let state = setup();
+                gate.wait();
+                body(i, state);
+            });
+        }
+        gate.release(threads)
+    });
     start.elapsed()
 }
 
@@ -109,59 +133,38 @@ fn row(label: &str, ours: f64, std: f64, unit: &str) {
 // ==== Reads ====
 
 fn reads_per_thread_rusqlite(path: &str, threads: usize, n: usize) -> f64 {
-    let path = path.to_owned();
-    let conns: Arc<Vec<Mutex<Option<Connection>>>> = Arc::new(
-        (0..threads)
-            .map(|_| Mutex::new(Some(open_rusqlite(&path, true))))
-            .collect(),
+    let d = timed(
+        threads,
+        || open_rusqlite(path, true),
+        |i, conn| {
+            for k in 0..n {
+                let id = 1 + ((k * 7919 + i * 131) as i64 % ROWS);
+                let mut stmt = conn.prepare_cached(POINT_SQL).unwrap();
+                let _: (String, i64) = stmt
+                    .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap();
+            }
+        },
     );
-    let d = timed(threads, move |i| {
-        let conn = conns[i].lock().unwrap().take().unwrap();
-        for k in 0..n {
-            let id = 1 + ((k * 7919 + i * 131) as i64 % ROWS);
-            let mut stmt = conn.prepare_cached(POINT_SQL).unwrap();
-            let _: (String, i64) = stmt
-                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap();
-        }
-    });
     (threads * n) as f64 / d.as_secs_f64()
 }
 
-fn reads_shared_mutex_rusqlite(path: &str, threads: usize, n: usize) -> f64 {
-    let conn = Arc::new(Mutex::new(open_rusqlite(path, true)));
-    let d = timed(threads, move |i| {
-        for k in 0..n {
-            let id = 1 + ((k * 7919 + i * 131) as i64 % ROWS);
-            let guard = conn.lock().unwrap();
-            let mut stmt = guard.prepare_cached(POINT_SQL).unwrap();
-            let _: (String, i64) = stmt
-                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap();
-        }
-    });
-    (threads * n) as f64 / d.as_secs_f64()
-}
-
-fn reads_ours(db: &Arc<GkSqliteDb>, threads: usize, n: usize) -> f64 {
-    // Warm every thread's reader connection outside the timed region.
-    let _ = timed(threads, {
-        let db = db.clone();
-        move |_| {
-            let _: (String, i64) = db
-                .query_row(POINT_SQL, (1i64,), |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap();
-        }
-    });
-    let db = db.clone();
-    let d = timed(threads, move |i| {
-        for k in 0..n {
-            let id = 1 + ((k * 7919 + i * 131) as i64 % ROWS);
-            let _: (String, i64) = db
-                .query_row(POINT_SQL, (id,), |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap();
-        }
-    });
+fn reads_ours(db: &GkSqliteDb, threads: usize, n: usize) -> f64 {
+    let read = |id: i64| {
+        let _: (String, i64) = db
+            .query_row(POINT_SQL, (id,), |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+    };
+    // The first read of a thread opens its reader connection, so it belongs to the setup.
+    let d = timed(
+        threads,
+        || read(1),
+        |i, ()| {
+            for k in 0..n {
+                read(1 + ((k * 7919 + i * 131) as i64 % ROWS));
+            }
+        },
+    );
     (threads * n) as f64 / d.as_secs_f64()
 }
 
@@ -206,48 +209,36 @@ fn writes_one_client_ours(db: &GkSqliteDb, n: usize) -> f64 {
     n as f64 / start.elapsed().as_secs_f64()
 }
 
-fn writes_multi_mutex_rusqlite(path: &str, threads: usize, n: usize) -> f64 {
-    let conn = Arc::new(Mutex::new(open_rusqlite(path, false)));
-    let base = next_base();
-    let d = timed(threads, move |i| {
-        for k in 0..n as i64 {
-            let id = base + (i as i64) * 1_000_000 + k;
-            conn.lock()
-                .unwrap()
-                .prepare_cached(INSERT_SQL)
-                .unwrap()
-                .execute(params![id, "x", k])
-                .unwrap();
-        }
-    });
-    (threads * n) as f64 / d.as_secs_f64()
-}
-
 fn writes_multi_per_thread_rusqlite(path: &str, threads: usize, n: usize) -> f64 {
-    let path = path.to_owned();
     let base = next_base();
-    let d = timed(threads, move |i| {
-        let conn = open_rusqlite(&path, false);
-        for k in 0..n as i64 {
-            let id = base + (i as i64) * 1_000_000 + k;
-            conn.prepare_cached(INSERT_SQL)
-                .unwrap()
-                .execute(params![id, "x", k])
-                .unwrap();
-        }
-    });
+    let d = timed(
+        threads,
+        || open_rusqlite(path, false),
+        |i, conn| {
+            for k in 0..n as i64 {
+                let id = base + (i as i64) * 1_000_000 + k;
+                conn.prepare_cached(INSERT_SQL)
+                    .unwrap()
+                    .execute(params![id, "x", k])
+                    .unwrap();
+            }
+        },
+    );
     (threads * n) as f64 / d.as_secs_f64()
 }
 
-fn writes_multi_ours(db: &Arc<GkSqliteDb>, threads: usize, n: usize) -> f64 {
-    let db = db.clone();
+fn writes_multi_ours(db: &GkSqliteDb, threads: usize, n: usize) -> f64 {
     let base = next_base();
-    let d = timed(threads, move |i| {
-        for k in 0..n as i64 {
-            let id = base + (i as i64) * 1_000_000 + k;
-            db.execute(INSERT_SQL, (id, "x", k)).unwrap();
-        }
-    });
+    let d = timed(
+        threads,
+        || (),
+        |i, ()| {
+            for k in 0..n as i64 {
+                let id = base + (i as i64) * 1_000_000 + k;
+                db.execute(INSERT_SQL, (id, "x", k)).unwrap();
+            }
+        },
+    );
     (threads * n) as f64 / d.as_secs_f64()
 }
 
@@ -257,19 +248,15 @@ fn mixed(readers: usize, secs: u64, ours: Option<Arc<GkSqliteDb>>, path: &str) -
     let stop = Arc::new(AtomicBool::new(false));
     let reads = Arc::new(AtomicU64::new(0));
     let writes = Arc::new(AtomicU64::new(0));
-    let barrier = Arc::new(Barrier::new(readers + 2));
+    let gate = Arc::new(GkStartGate::default());
     let mut handles = Vec::new();
     for r in 0..readers {
-        let (stop, reads, barrier, path) = (
-            stop.clone(),
-            reads.clone(),
-            barrier.clone(),
-            path.to_owned(),
-        );
+        let (stop, reads, gate, path) =
+            (stop.clone(), reads.clone(), gate.clone(), path.to_owned());
         let ours = ours.clone();
         handles.push(thread::spawn(move || {
             let conn = ours.is_none().then(|| open_rusqlite(&path, true));
-            barrier.wait();
+            gate.wait();
             let mut k = 0usize;
             let mut local = 0u64;
             while !stop.load(Ordering::Relaxed) {
@@ -297,16 +284,12 @@ fn mixed(readers: usize, secs: u64, ours: Option<Arc<GkSqliteDb>>, path: &str) -
         }));
     }
     {
-        let (stop, writes, barrier, path) = (
-            stop.clone(),
-            writes.clone(),
-            barrier.clone(),
-            path.to_owned(),
-        );
+        let (stop, writes, gate, path) =
+            (stop.clone(), writes.clone(), gate.clone(), path.to_owned());
         let ours = ours.clone();
         handles.push(thread::spawn(move || {
             let conn = ours.is_none().then(|| open_rusqlite(&path, false));
-            barrier.wait();
+            gate.wait();
             let mut i = 0i64;
             while !stop.load(Ordering::Relaxed) {
                 let id = 40_000_000 + i;
@@ -328,8 +311,7 @@ fn mixed(readers: usize, secs: u64, ours: Option<Arc<GkSqliteDb>>, path: &str) -
             writes.fetch_add(i as u64, Ordering::Relaxed);
         }));
     }
-    barrier.wait();
-    let start = Instant::now();
+    let start = gate.release(readers + 1);
     thread::sleep(Duration::from_secs(secs));
     stop.store(true, Ordering::Relaxed);
     for h in handles {
@@ -375,14 +357,6 @@ fn compare_with_rusqlite() {
         let std = median(|| reads_per_thread_rusqlite(&path, threads, n));
         row(&format!("{threads} thread(s)"), ours, std, "reads/s");
     }
-    println!("\nPoint reads, reads/s total (rusqlite: one shared Mutex<Connection>)");
-    for threads in [1usize, 4, 8] {
-        let n = 50_000;
-        let ours = median(|| reads_ours(&db, threads, n));
-        let std = median(|| reads_shared_mutex_rusqlite(&path, threads, n));
-        row(&format!("{threads} thread(s)"), ours, std, "reads/s");
-    }
-
     println!("\nWrites, each insert committed and acknowledged, 1 client (txn/s)");
     {
         let (_d1, p1) = seeded();
@@ -410,17 +384,9 @@ fn compare_with_rusqlite() {
     {
         let (_d1, p1) = seeded();
         let (_d2, p2) = seeded();
-        let (_d3, p3) = seeded();
-        let ours_db = Arc::new(GkSqliteDb::open(&p1, GkSqliteConfig::default()).unwrap());
+        let ours_db = GkSqliteDb::open(&p1, GkSqliteConfig::default()).unwrap();
         let ours = median(|| writes_multi_ours(&ours_db, 4, 10_000));
-        let std_mutex = median(|| writes_multi_mutex_rusqlite(&p2, 4, 10_000));
-        row(
-            "vs rusqlite shared Mutex<Connection>",
-            ours,
-            std_mutex,
-            "txn/s",
-        );
-        let std_threads = median(|| writes_multi_per_thread_rusqlite(&p3, 4, 1_000));
+        let std_threads = median(|| writes_multi_per_thread_rusqlite(&p2, 4, 1_000));
         row(
             "vs rusqlite connection per thread (busy)",
             ours,

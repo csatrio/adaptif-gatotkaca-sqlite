@@ -282,35 +282,32 @@ A write error is final for that statement: the crate does not retry it, and neit
 
 ## Benchmarks
 
-Measured with `--release` on one laptop (8 logical CPUs, macOS, aarch64), no other load, median of 3 runs, WAL and `synchronous=NORMAL` on both sides, same 64 MB cache and 256 MB mmap. They show the shape, not guarantees: run them on your own hardware.
+Measured with `--release` on one laptop (Apple M3, 8 logical CPUs, macOS) with only an editor open, each figure the median of 3 full runs, WAL and `synchronous=NORMAL` on both sides, same 64 MB cache and 256 MB mmap. They show the shape, not guarantees: run them on your own hardware.
 
 ### This crate vs plain `rusqlite`
 
-`cargo test --release --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`. The rusqlite baselines are the usual patterns: one connection per thread, or one `Mutex<Connection>` shared by all threads. Ratio is this crate divided by rusqlite (above 1.0 means this crate is faster).
+`cargo test --release --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`. The rusqlite baseline is the usual lock-free pattern, one connection per thread; neither side of the comparison takes a lock. Ratio is this crate divided by rusqlite (above 1.0 means this crate is faster).
 
 | Scenario | This crate | rusqlite | Ratio |
 |---|---:|---:|---:|
-| Point reads, 1 thread (vs one connection per thread) | 692k reads/s | 714k | 0.97x |
-| Point reads, 4 threads (vs one connection per thread) | 2.98M | 3.07M | 0.97x |
-| Point reads, 8 threads (vs one connection per thread) | 1.41M | 1.44M | 0.98x |
-| Point reads, 4 threads (vs shared `Mutex<Connection>`) | 2.96M | 405k | **7.3x** |
-| Point reads, 8 threads (vs shared `Mutex<Connection>`) | 1.40M | 359k | **3.9x** |
-| Writes, 1 client, every insert committed and acknowledged | 115k txn/s | 164k | 0.70x |
-| Writes, 4 clients, each acknowledged (vs shared `Mutex<Connection>`) | 152k txn/s | 126k | **1.21x** |
-| Writes, 4 clients, each acknowledged (vs a connection per thread, busy-waiting) | 152k txn/s | 70k | **2.18x** |
-| Mixed, 1 writer + 4 readers: reads | 979k reads/s | 800k | **1.22x** |
-| Mixed, 1 writer + 4 readers: writes | 24k writes/s | 45k | 0.52x |
-| Mixed, 1 writer + 1 reader: reads / writes | 212k / 89k | 208k / 131k | 1.02x / 0.68x |
+| Point reads, 1 thread | 687k reads/s | 706k | 0.97x |
+| Point reads, 4 threads | 2.95M | 2.91M | 1.01x |
+| Point reads, 8 threads | 1.41M | 1.45M | 0.98x |
+| Writes, 1 client, every insert committed and acknowledged | 116k txn/s | 164k | 0.71x |
+| Writes, 4 clients, each acknowledged (rusqlite connections busy-wait for the write lock) | 154k txn/s | 82k | **1.89x** |
+| Mixed, 1 writer + 4 readers: reads | 851k reads/s | 799k | 1.07x |
+| Mixed, 1 writer + 4 readers: writes | 27k writes/s | 45k | 0.59x |
+| Mixed, 1 writer + 1 reader: reads / writes | 201k / 88k | 204k / 129k | 0.99x / 0.68x |
 
 What this says:
-- **Reads match plain rusqlite with one connection per thread** (within about 3%): routing and classification cost almost nothing. You get that without managing connections, and against the common shared-`Mutex<Connection>` pattern reads are several times faster.
-- **Concurrent writers are faster** (1.2x to 2.2x): the writer thread group-commits whatever queued up while it was busy, and callers never fight over the SQLite write lock.
-- **A single in-process writer is slower than calling rusqlite directly** (0.70x), and so is the writer in the mixed runs (0.5x to 0.7x): every write is a handoff to the writer thread and back, and with busy reader threads on every core that wakeup waits for a core. If one thread does all your writing and nothing else competes, direct rusqlite autocommit is faster; what you buy here is that many threads can write and read without locks, plus the async API.
+- **Reads match plain rusqlite** (within about 3%): routing and classification cost almost nothing, and you get that without managing connections. Reads in the mixed runs are on par too; those figures move by about 10% from one session to another.
+- **Concurrent writers are faster** (1.9x): the writer thread group-commits whatever queued up while it was busy, and callers never fight over the SQLite write lock.
+- **A single in-process writer is slower than calling rusqlite directly** (0.71x), and so is the writer in the mixed runs (0.6x to 0.7x): every write is a handoff to the writer thread and back, and with busy reader threads on every core that wakeup waits for a core. If one thread does all your writing and nothing else competes, direct rusqlite autocommit is faster; what you buy here is that many threads can write and read without locks, plus the async API.
 - Batching 1000 inserts per explicit transaction in rusqlite reaches about 3.0M inserts/s, but those inserts are not individually acknowledged; it is a ceiling, not a like-for-like comparison. Use `execute_many` or `transaction` for that pattern here.
 
-### Write path and writer channel
+### Write path
 
-`cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` (1 client, then 4 clients): about 110k and 157k txn/s with the Treiber writer channel. SQLite itself dominates the writer. For reference, the engine measured about 91k and 140k txn/s before the 0.2.0 work (single statements no longer run inside a savepoint; replies no longer allocate a channel).
+`cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` (1 client, then 4 clients): about 116k and 158k txn/s. SQLite itself dominates the writer. For reference, the engine measured about 91k and 140k txn/s before the 0.2.0 work (single statements no longer run inside a savepoint; replies no longer allocate a channel).
 
 ## Tests and benchmarks
 

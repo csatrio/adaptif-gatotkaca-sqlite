@@ -20,6 +20,7 @@ README; rules for working on the code belong here.
 
 - No `Mutex`, `RwLock`, `Condvar`, `parking_lot` or `once_cell` on the read or write path. Concurrency uses atomics,
   the Treiber channel and `reply_channel`.
+- Tests and benchmarks use no `Mutex` either. Give each thread its own state instead of sharing it behind a lock.
 - The crate starts one `std::thread`, the writer, and no other; reads run on the calling thread. Don't add a thread
   pool, a pluggable executor or an MPMC queue: the writer's `GkTreiberChannel` (many producers, one consumer) is the
   only queue.
