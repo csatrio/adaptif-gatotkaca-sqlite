@@ -1,19 +1,17 @@
 //! Write-path throughput of the existing engine (measurement, `--ignored`): used to compare SQLite compiled with and
-//! without the session/preupdate-hook flags (set `LIBSQLITE3_FLAGS` in the environment), and the writer channel kinds
-//! (`GkChannelKind::Treiber`, the only writer channel).
+//! without the session/preupdate-hook flags (set `LIBSQLITE3_FLAGS` in the environment).
 
 // ==== Import Definition ====
 
-use adaptif_gatotkaca_sqlite::{GkChannelKind, GkSqliteConfig, GkSqliteDb};
+use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb};
 use std::sync::Arc;
 use std::time::Instant;
 
-fn measure(kind: GkChannelKind) {
+#[ignore]
+#[test]
+fn write_path_throughput() {
     let dir = tempfile::tempdir().unwrap();
-    let config = GkSqliteConfig::builder()
-        .writer_channel(kind)
-        .build()
-        .unwrap();
+    let config = GkSqliteConfig::default();
     let db = Arc::new(GkSqliteDb::open(dir.path().join("b.db").to_str().unwrap(), config).unwrap());
     db.execute(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, n INTEGER)",
@@ -55,11 +53,5 @@ fn measure(kind: GkChannelKind) {
         }
         best4 = best4.max(80_000.0 / t.elapsed().as_secs_f64());
     }
-    println!("WRITE [{kind:?}] 1-client best {best:.0} txn/s; 4-client best {best4:.0} txn/s");
-}
-
-#[ignore]
-#[test]
-fn write_path_throughput() {
-    measure(GkChannelKind::Treiber);
+    println!("WRITE 1-client best {best:.0} txn/s; 4-client best {best4:.0} txn/s");
 }

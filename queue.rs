@@ -3,7 +3,7 @@
 //! [`writer_queue`] returns a cloneable, `Send + Sync` producing end ([`GkWriterTx`]) and a single receiving end
 //! ([`GkWriterRx`]). The message type is generic, and the send path is a direct call into the channel.
 //!
-//! # Treiber backend
+//! # Senders
 //!
 //! The gatotkaca channel wants one `GkSender` per producing thread (a slab of `capacity` nodes each; with the
 //! crate's 224-byte `GkSqliteMsg` that is about 237 KiB at the default capacity of 1024). [`GkWriterTx`] hides that behind a thread-local map keyed by the queue id:
@@ -21,7 +21,7 @@
 //! Ordering: FIFO per producing thread; across threads there is no global arrival order. Writes that must be ordered
 //! across threads need the earlier reply first.
 //!
-//! The Treiber capacity is a bound per producing thread, not a global bound: each thread can have `capacity` messages
+//! The capacity is a bound per producing thread, not a global bound: each thread can have `capacity` messages
 //! the receiver has not taken yet, and once its slab is full `send` waits (spin, then yield) for the receiver. The
 //! whole queue can therefore hold `producers * capacity` messages. Capacity is clamped to
 //! `1..=65_536` nodes per thread.
@@ -66,7 +66,7 @@ use std::{
 /// Default queue capacity, today's `writer_queue_size`.
 pub const DEFAULT_WRITER_QUEUE_CAPACITY: usize = 1024;
 
-/// Most nodes one producing thread may own in the Treiber backend (the capacity is clamped to this).
+/// Most nodes one producing thread may own (the capacity is clamped to this).
 pub const TREIBER_MAX_SLAB_NODES: usize = 65_536;
 
 static QUEUE_ID: AtomicU64 = AtomicU64::new(1);
@@ -145,19 +145,9 @@ impl From<GkTreiberChannelError> for GkQueueError {
 // Configuration Definition
 // ============================================================================
 
-/// Which channel carries the writer queue.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum GkChannelKind {
-    /// The gatotkaca MPSC channel (`GkTreiberChannel`). The default, and the only backend.
-    #[default]
-    Treiber,
-}
-
 /// Writer queue configuration.
 #[derive(Clone, Debug)]
 pub struct GkWriterQueueConfig {
-    /// The channel backend.
-    pub kind: GkChannelKind,
     /// The bound of each producing thread (clamped to `1..=`[`TREIBER_MAX_SLAB_NODES`]). 0 is rejected with
     /// [`GkQueueError::INVALID_CONFIG`].
     pub capacity: usize,
@@ -166,19 +156,12 @@ pub struct GkWriterQueueConfig {
 impl Default for GkWriterQueueConfig {
     fn default() -> Self {
         Self {
-            kind: GkChannelKind::default(),
             capacity: DEFAULT_WRITER_QUEUE_CAPACITY,
         }
     }
 }
 
 impl GkWriterQueueConfig {
-    /// Sets [`kind`](Self::kind).
-    pub fn with_kind(mut self, kind: GkChannelKind) -> Self {
-        self.kind = kind;
-        self
-    }
-
     /// Sets [`capacity`](Self::capacity).
     pub fn with_capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity;
@@ -315,8 +298,8 @@ pub struct GkWriterTx<T: Send + 'static> {
 }
 
 impl<T: Send + 'static> GkWriterTx<T> {
-    /// Sends `value`, waiting while the queue (Treiber: this thread's share of it) is full. Gives the value back when
-    /// the receiver is gone (and, for Treiber, when the channel has no memory for a new thread's sender).
+    /// Sends `value`, waiting while this thread's share of the queue is full. Gives the value back when the receiver is
+    /// gone, or when the channel has no memory for a new thread's sender.
     #[inline]
     pub fn send(&self, value: T) -> Result<(), T> {
         send_treiber(&self.state, value)
@@ -338,11 +321,6 @@ impl<T: Send + 'static> GkWriterTx<T> {
         drop(removed);
     }
 
-    /// The backend of this queue.
-    pub fn kind(&self) -> GkChannelKind {
-        GkChannelKind::Treiber
-    }
-
     /// The unique id of the queue.
     pub fn queue_id(&self) -> u64 {
         self.state.shared.id
@@ -361,7 +339,6 @@ impl<T: Send + 'static> fmt::Debug for GkWriterTx<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GkWriterTx")
             .field("queue_id", &self.queue_id())
-            .field("kind", &self.kind())
             .finish()
     }
 }
@@ -416,11 +393,6 @@ impl<T: Send + 'static> GkWriterRx<T> {
         }
     }
 
-    /// The backend of this queue.
-    pub fn kind(&self) -> GkChannelKind {
-        GkChannelKind::Treiber
-    }
-
     /// The unique id of the queue.
     pub fn queue_id(&self) -> u64 {
         self.shared.id
@@ -438,7 +410,6 @@ impl<T: Send + 'static> fmt::Debug for GkWriterRx<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GkWriterRx")
             .field("queue_id", &self.shared.id)
-            .field("kind", &self.kind())
             .finish()
     }
 }
@@ -447,8 +418,8 @@ impl<T: Send + 'static> fmt::Debug for GkWriterRx<T> {
 // Construction
 // ============================================================================
 
-/// Creates a writer queue. See the module documentation for the meaning of `capacity` per backend and for where to
-/// create the receiver.
+/// Creates a writer queue. See the module documentation for the meaning of `capacity` and for where to create the
+/// receiver.
 pub fn writer_queue<T: Send + 'static>(
     config: &GkWriterQueueConfig,
 ) -> Result<(GkWriterTx<T>, GkWriterRx<T>), GkQueueError> {

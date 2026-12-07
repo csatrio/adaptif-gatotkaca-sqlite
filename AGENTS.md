@@ -1,7 +1,7 @@
 # adaptif-gatotkaca-sqlite: instructions for agents
 
 These instructions are for changing this repository. What the crate does, and how an application uses it (install,
-API, transactions, sessions, async, read modes, errors), is in [README.md](README.md). Usage recipes belong in the
+API, transactions, sessions, async, errors), is in [README.md](README.md). Usage recipes belong in the
 README; rules for working on the code belong here.
 
 ## Gate and commands
@@ -19,8 +19,13 @@ README; rules for working on the code belong here.
 ## Code rules
 
 - No `Mutex`, `RwLock`, `Condvar`, `parking_lot` or `once_cell` on the read or write path. Concurrency uses atomics,
-  the Treiber channel, `reply_channel` and `GkReaderPool` (built on `GkTreiberMpmc`).
-- A closure passed to `transaction`, or to the `read` and `*_async` jobs, must not call back into the same
+  the Treiber channel and `reply_channel`.
+- The crate starts one `std::thread`, the writer, and no other; reads run on the calling thread. Don't add a thread
+  pool, a pluggable executor or an MPMC queue: the writer's `GkTreiberChannel` (many producers, one consumer) is the
+  only queue.
+- Two APIs: `sync_api.rs` returns results, `async_api.rs` returns futures driven by `poll` alone. Don't add an async
+  runtime, not even as a dev-dependency, or a blocking wait to the async API.
+- A closure passed to `transaction`, `read` or the `*_async` methods must not call back into the same
   `GkSqliteDb`. Writer-side closures use the `conn` they receive.
 - A write error is final. Don't add retries to the write path. The crate never retries reads itself.
 - The statement cache holds 256 statements per connection (`STATEMENT_CACHE_CAPACITY`). rusqlite's default of 16
@@ -31,7 +36,7 @@ README; rules for working on the code belong here.
   a trait object seems to be needed, write an inline `macro_rules!` inside the function or module that uses it instead:
   the macro expands to the concrete types, so the compiler sees no trait object. Agents are encouraged to do this.
   Exception: a signature the standard library fixes, such as `std::error::Error::source`, must keep its `dyn`.
-  The crate already has `dyn` uses (for example `GkReadMode::Custom`, the connection hook and the job boxes). They
+  The crate already has `dyn` uses (for example the connection hook, the thread hooks and the transaction closure). They
   predate this rule. Don't add new ones, and change an existing one only in a change of its own.
 
 ## Layout
@@ -46,10 +51,9 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `queue.rs`: the writer queue (the Treiber channel).
 - `reply.rs`: the reply oneshot (the `adaptif-gatotkaca-utils` oneshot, with pooled nodes).
 - `counter.rs`: values, parameters, the write outcome and the commit counter.
-- `executor.rs`: `GkReaderExecutor`, `GkReadJob` and the inline executor.
-- `pool.rs`: `GkReaderPool`.
-- `async_api.rs`: `GkSqliteFuture` and the `*_async` methods.
-- `tokio_executor.rs`: `GkTokioExecutor` (feature `tokio`).
+- `thread_options.rs`: `GkThreadOptions`, for the writer thread.
+- `sync_api.rs`: the synchronous methods of `GkSqliteDb`.
+- `async_api.rs`: `GkSqliteFuture`, `read` and the `*_async` methods.
 - `sqltext.rs`: `GkSqlText`.
 - `error.rs`: `GkSqliteErrorEnum`.
 - `tests/`: integration tests and benchmarks. `Cargo.toml` sets `autotests = false`, so every test file needs its own

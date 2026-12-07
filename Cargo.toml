@@ -20,21 +20,9 @@ compact_str = "0.10.0"
 log = { version = "0.4.35", features = ["release_max_level_info"] }
 rusqlite = { version = "0.42.0", features = ["bundled"] }
 smallvec = "1.16.5"
-# Optional: run async reads on a tokio runtime's blocking pool (feature `tokio`).
-tokio = { version = "1.54.1", optional = true, default-features = false, features = ["rt"] }
-
-[features]
-# The writer queue is the gatotkaca Treiber channel (the standard).
-default = ["treiber-channel"]
-treiber-channel = []
-tokio = ["dep:tokio"]
 
 [dev-dependencies]
 tempfile = "3.27.0"
-# Comparison pools for tests/bench_read_path.rs only.
-affinitypool = "0.8.0"
-threadpool = "1.8.1"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }
 
 [lib]
 path = "lib.rs"
@@ -68,16 +56,8 @@ name = "sqlite_queue"
 path = "tests/test_queue.rs"
 
 [[test]]
-name = "sqlite_pool"
-path = "tests/test_pool.rs"
-
-[[test]]
 name = "sqlite_bench_vs_rusqlite"
 path = "tests/bench_vs_rusqlite.rs"
-
-[[test]]
-name = "sqlite_bench_read_path"
-path = "tests/bench_read_path.rs"
 
 # Copied from the root manifest of adaptif-gatotkaca @ 4f1fa176 (a path dependency's profiles are ignored by its consumer).
 [profile.dev]

@@ -8,72 +8,27 @@ use std::sync::Arc;
 use std::thread;
 
 // ============================================================================
-// Executor Definition
-// ============================================================================
-
-/// A unit of read work: runs once, on whichever thread the executor picks.
-pub type GkReadJob = Box<dyn FnOnce() + Send + 'static>;
-
-/// Where read jobs run. The SQLite engine hands every read to one of these; the default is the lock-free
-/// [`GkReaderPool`](crate::pool::GkReaderPool), and an application can plug in its own runtime or pool.
-///
-/// # Contract of [`spawn`](Self::spawn)
-///
-/// - `Ok(())`: the executor took the job and will run it exactly once, on some thread, now or later.
-/// - `Err(job)`: the executor did **not** accept the job (shut down, producer lanes exhausted, queue full, ...) and
-///   gave it back untouched. The caller must then run the job itself, inline on the calling thread. A job is never
-///   both accepted and returned, and never dropped without running.
-///
-/// `spawn` must not block for long. It normally returns before the job has run (the [`GkInlineExecutor`] is the
-/// deliberate exception: it runs the job before returning `Ok`).
-pub trait GkReaderExecutor: Send + Sync + 'static {
-    /// Offers `job` to the executor. See the [trait docs](GkReaderExecutor) for the `Err(job)` contract.
-    fn spawn(&self, job: GkReadJob) -> Result<(), GkReadJob>;
-
-    /// A short name for logs and diagnostics.
-    fn name(&self) -> &str {
-        "custom"
-    }
-}
-
-/// Runs every job immediately on the calling thread and always accepts it. No threads, no queue: reads are as parallel
-/// as the callers are.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GkInlineExecutor;
-
-impl GkReaderExecutor for GkInlineExecutor {
-    fn spawn(&self, job: GkReadJob) -> Result<(), GkReadJob> {
-        job();
-        Ok(())
-    }
-
-    fn name(&self) -> &str {
-        "inline"
-    }
-}
-
-// ============================================================================
 // Thread Options Definition
 // ============================================================================
 
-/// A hook called on a worker thread with the worker's index.
+/// A hook called on a new thread with the thread's index.
 pub type GkThreadHook = Arc<dyn Fn(usize) + Send + Sync + 'static>;
 
-/// How the engine's own threads (reader workers, the writer) are created: name, stack size and start/stop hooks.
+/// How the writer thread is created: name, stack size and start/stop hooks. The writer has index 0.
 ///
-/// The hooks are how an application pins a worker to a CPU core, sets a priority or registers the thread with a
+/// The hooks are how an application pins the thread to a CPU core, sets a priority or registers the thread with a
 /// profiler, without this crate depending on an affinity library: `on_start` runs on the new thread before its work,
 /// `on_stop` on the same thread after it (also when the work panics).
 ///
 /// ```text
-/// use adaptif_gatotkaca_sqlite::executor::GkThreadOptions;
+/// use adaptif_gatotkaca_sqlite::thread_options::GkThreadOptions;
 /// use std::sync::Arc;
 ///
 /// let options = GkThreadOptions::default()
-///     .named("my-reader")
+///     .named("my-writer")
 ///     .stack_size(512 * 1024)
 ///     .on_start(Arc::new(|index| {
-///         let _ = index; // pin to core `index` here
+///         let _ = index; // pin to a core here
 ///     }));
 /// let handle = options.spawn_thread(3, || {}).unwrap();
 /// handle.join().unwrap();

@@ -16,8 +16,6 @@ pub enum GkSqliteErrorEnum {
     Timeout,
     NotAutocommit,
     InvalidInput(&'static str),
-    /// The reader executor (pool) rejected or dropped a read job.
-    ReaderUnavailable,
 }
 
 pub type GkSqliteError = GkSqliteErrorEnum;
@@ -40,9 +38,6 @@ impl fmt::Display for GkSqliteErrorEnum {
                 )
             }
             Self::InvalidInput(msg) => write!(f, "Invalid input: {}", msg),
-            Self::ReaderUnavailable => {
-                write!(f, "The reader executor is shut down or dropped the job")
-            }
         }
     }
 }

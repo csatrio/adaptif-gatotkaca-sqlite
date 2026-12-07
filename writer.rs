@@ -10,9 +10,9 @@ use crate::{
         GkCompactStr, GkSqliteCommitCounter, GkSqliteParams, GkSqliteValue, GkSqliteWriteOutcome,
     },
     error::GkSqliteErrorEnum,
-    executor::GkThreadOptions,
     queue::{GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx, writer_queue},
     sqltext::GkSqlText,
+    thread_options::GkThreadOptions,
 };
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use smallvec::SmallVec;

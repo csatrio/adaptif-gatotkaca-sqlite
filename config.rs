@@ -2,13 +2,7 @@
 // Import Definition
 // ============================================================================
 
-use crate::{
-    error::GkSqliteErrorEnum,
-    executor::{GkReaderExecutor, GkThreadOptions},
-    pool::GkReaderPoolConfig,
-    pragma::GkSqlitePragmas,
-    queue::GkChannelKind,
-};
+use crate::{error::GkSqliteErrorEnum, pragma::GkSqlitePragmas, thread_options::GkThreadOptions};
 use rusqlite::Connection;
 use std::{fmt, sync::Arc, time::Duration};
 
@@ -82,44 +76,14 @@ impl GkConnectionOptions {
 }
 
 // ============================================================================
-// Read Mode Definition
-// ============================================================================
-
-/// Where the `*_async` / `read` methods run their reads. The synchronous `query_*` methods always run
-/// inline on the calling thread's own connection.
-#[derive(Clone, Default)]
-pub enum GkReadMode {
-    /// Run on the calling thread (no handoff).
-    #[default]
-    Inline,
-    /// A built-in lock-free pool of reader threads, each with its own connection.
-    Pool(GkReaderPoolConfig),
-    /// The caller's own pool or runtime (see [`GkReaderExecutor`]).
-    Custom(Arc<dyn GkReaderExecutor>),
-}
-
-impl fmt::Debug for GkReadMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // BRANCH: describe the mode without requiring Debug of a custom executor
-        match self {
-            Self::Inline => f.write_str("Inline"),
-            Self::Pool(cfg) => f.debug_tuple("Pool").field(cfg).finish(),
-            Self::Custom(exec) => f.debug_tuple("Custom").field(&exec.name()).finish(),
-        }
-    }
-}
-
-// ============================================================================
 // Configuration Definition
 // ============================================================================
 
 #[derive(Debug, Clone)]
 pub struct GkSqliteConfig {
     pub busy_timeout: Duration,
-    /// Capacity of the writer queue (per producing thread for the Treiber channel).
+    /// Capacity of the writer queue (per producing thread).
     pub writer_queue_size: usize,
-    /// Which channel carries writes to the writer thread (default: the gatotkaca Treiber channel).
-    pub writer_channel: GkChannelKind,
     pub autocommit_mode: bool,
     /// Pragmas applied to the writer connection (default: WAL + `synchronous=NORMAL`).
     pub writer_pragmas: GkSqlitePragmas,
@@ -127,8 +91,6 @@ pub struct GkSqliteConfig {
     pub reader_pragmas: GkSqlitePragmas,
     /// Runs on every new connection after its pragmas.
     pub on_connection_open: Option<GkConnectionHook>,
-    /// Where `*_async` reads run (default: inline).
-    pub read_mode: GkReadMode,
     /// Name, stack size and start/stop hooks of the writer thread.
     pub writer_thread: GkThreadOptions,
 }
@@ -138,12 +100,10 @@ impl Default for GkSqliteConfig {
         Self {
             busy_timeout: Duration::from_secs(5),
             writer_queue_size: 1024,
-            writer_channel: GkChannelKind::Treiber,
             autocommit_mode: true,
             writer_pragmas: GkSqlitePragmas::writer_default(),
             reader_pragmas: GkSqlitePragmas::reader_default(),
             on_connection_open: None,
-            read_mode: GkReadMode::Inline,
             writer_thread: GkThreadOptions::default().named("sqlite-writer"),
         }
     }
@@ -195,11 +155,6 @@ impl GkSqliteConfig {
         self.reader_pragmas
             .validate()
             .map_err(|e| GkSqliteErrorEnum::InvalidInput(e.message()))?;
-        // BRANCH: a built-in pool config must be valid
-        if let GkReadMode::Pool(pool) = &self.read_mode {
-            pool.validate()
-                .map_err(|_| GkSqliteErrorEnum::InvalidInput("invalid reader pool config"))?;
-        }
         Ok(())
     }
 
@@ -247,11 +202,6 @@ impl GkSqliteConfigBuilder {
         self
     }
 
-    pub fn writer_channel(mut self, v: GkChannelKind) -> Self {
-        self.config.writer_channel = v;
-        self
-    }
-
     pub fn autocommit_mode(mut self, v: bool) -> Self {
         self.config.autocommit_mode = v;
         self
@@ -272,17 +222,6 @@ impl GkSqliteConfigBuilder {
         F: Fn(&Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
     {
         self.config.on_connection_open = Some(GkConnectionHook::new(f));
-        self
-    }
-
-    pub fn read_mode(mut self, v: GkReadMode) -> Self {
-        self.config.read_mode = v;
-        self
-    }
-
-    /// Shorthand for `read_mode(GkReadMode::Pool(config))`.
-    pub fn reader_pool(mut self, v: GkReaderPoolConfig) -> Self {
-        self.config.read_mode = GkReadMode::Pool(v);
         self
     }
 

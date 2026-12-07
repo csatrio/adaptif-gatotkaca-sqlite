@@ -3,7 +3,7 @@
 // ============================================================================
 
 use adaptif_gatotkaca_sqlite::queue::{
-    GkChannelKind, GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx, writer_queue,
+    GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx, writer_queue,
 };
 use std::{
     cell::RefCell,
@@ -24,20 +24,8 @@ const LIMIT: Duration = Duration::from_secs(20);
 // Helpers
 // ============================================================================
 
-fn kinds() -> Vec<GkChannelKind> {
-    vec![GkChannelKind::Treiber]
-}
-
-fn queue<T: Send + 'static>(
-    kind: GkChannelKind,
-    capacity: usize,
-) -> (GkWriterTx<T>, GkWriterRx<T>) {
-    writer_queue(
-        &GkWriterQueueConfig::default()
-            .with_kind(kind)
-            .with_capacity(capacity),
-    )
-    .expect("queue is created")
+fn queue<T: Send + 'static>(capacity: usize) -> (GkWriterTx<T>, GkWriterRx<T>) {
+    writer_queue(&GkWriterQueueConfig::default().with_capacity(capacity)).expect("queue is created")
 }
 
 /// Receives one message, failing the test after `LIMIT`.
@@ -110,32 +98,27 @@ impl Drop for GkDropCounted {
 // Behavior
 // ============================================================================
 
-fn single_producer_order(kind: GkChannelKind) {
+#[test]
+fn single_producer_keeps_order() {
     const COUNT: u64 = 10_000;
-    let (tx, mut rx) = queue::<u64>(kind, 256);
+    let (tx, mut rx) = queue::<u64>(256);
     let producer = thread::spawn(move || {
         for seq in 0..COUNT {
             tx.send(seq).expect("receiver is alive");
         }
     });
     for expected in 0..COUNT {
-        assert_eq!(recv_limited(&mut rx), expected, "{kind:?}");
+        assert_eq!(recv_limited(&mut rx), expected);
     }
     producer.join().unwrap();
     assert_eq!(rx.try_recv(), None);
 }
 
 #[test]
-fn single_producer_keeps_order() {
-    for kind in kinds() {
-        single_producer_order(kind);
-    }
-}
-
-fn many_producers_order(kind: GkChannelKind) {
+fn many_producers_keep_per_producer_order() {
     const PRODUCERS: u32 = 8;
     const PER_PRODUCER: u64 = 5_000;
-    let (tx, mut rx) = queue::<GkPayload>(kind, 512);
+    let (tx, mut rx) = queue::<GkPayload>(512);
     let handles: Vec<_> = (0..PRODUCERS)
         .map(|producer| {
             let tx = tx.clone();
@@ -155,7 +138,7 @@ fn many_producers_order(kind: GkChannelKind) {
         let msg = recv_limited(&mut rx);
         assert_eq!(
             msg.seq, next[msg.producer as usize],
-            "{kind:?} producer {}",
+            "producer {}",
             msg.producer
         );
         assert!(msg.pad.iter().all(|byte| *byte == 0xAB));
@@ -171,17 +154,11 @@ fn many_producers_order(kind: GkChannelKind) {
 }
 
 #[test]
-fn many_producers_keep_per_producer_order() {
-    for kind in kinds() {
-        many_producers_order(kind);
-    }
-}
-
-fn heap_payloads_dropped_once(kind: GkChannelKind) {
+fn heap_payloads_are_dropped_exactly_once() {
     const COUNT: usize = 1_000;
     const RECEIVED: usize = 300;
     let drops = Arc::new(AtomicUsize::new(0));
-    let (tx, mut rx) = queue::<GkDropCounted>(kind, 2_048);
+    let (tx, mut rx) = queue::<GkDropCounted>(2_048);
     let producer = {
         let tx = tx.clone();
         let drops = drops.clone();
@@ -200,29 +177,19 @@ fn heap_payloads_dropped_once(kind: GkChannelKind) {
         let msg = recv_limited(&mut rx);
         assert_eq!(msg.name, format!("message-{n}"));
     }
-    assert_eq!(drops.load(Ordering::SeqCst), RECEIVED, "{kind:?}");
+    assert_eq!(drops.load(Ordering::SeqCst), RECEIVED);
     // ... the rest are still queued when the receiver drops
     drop(rx);
     tx.release_thread_sender();
     drop(tx);
-    assert_eq!(
-        drops.load(Ordering::SeqCst),
-        COUNT,
-        "{kind:?} dropped exactly once"
-    );
+    assert_eq!(drops.load(Ordering::SeqCst), COUNT, "dropped exactly once");
 }
 
 #[test]
-fn heap_payloads_are_dropped_exactly_once() {
-    for kind in kinds() {
-        heap_payloads_dropped_once(kind);
-    }
-}
-
-fn heap_payloads_from_the_main_thread(kind: GkChannelKind) {
+fn queued_messages_are_dropped_when_the_receiver_drops() {
     // the sender of this very thread holds queued messages when the receiver drops
     let drops = Arc::new(AtomicUsize::new(0));
-    let (tx, rx) = queue::<GkDropCounted>(kind, 64);
+    let (tx, rx) = queue::<GkDropCounted>(64);
     for n in 0..40 {
         assert!(
             tx.send(GkDropCounted::new(n, &drops)).is_ok(),
@@ -238,20 +205,14 @@ fn heap_payloads_from_the_main_thread(kind: GkChannelKind) {
     drop(back);
     tx.release_thread_sender();
     drop(tx);
-    assert_eq!(drops.load(Ordering::SeqCst), 41, "{kind:?}");
+    assert_eq!(drops.load(Ordering::SeqCst), 41);
 }
 
 #[test]
-fn queued_messages_are_dropped_when_the_receiver_drops() {
-    for kind in kinds() {
-        heap_payloads_from_the_main_thread(kind);
-    }
-}
-
-fn backpressure(kind: GkChannelKind) {
+fn bounded_queue_blocks_the_producer_until_drained() {
     const CAPACITY: usize = 4;
     const TOTAL: usize = 200;
-    let (tx, mut rx) = queue::<usize>(kind, CAPACITY);
+    let (tx, mut rx) = queue::<usize>(CAPACITY);
     let sent = Arc::new(AtomicUsize::new(0));
     let producer = {
         let sent = sent.clone();
@@ -267,7 +228,7 @@ fn backpressure(kind: GkChannelKind) {
     let blocked_at = sent.load(Ordering::SeqCst);
     assert!(
         (1..=CAPACITY).contains(&blocked_at),
-        "{kind:?}: producer sent {blocked_at} with capacity {CAPACITY}"
+        "producer sent {blocked_at} with capacity {CAPACITY}"
     );
     // draining releases it
     let started = Instant::now();
@@ -280,18 +241,12 @@ fn backpressure(kind: GkChannelKind) {
 }
 
 #[test]
-fn bounded_queue_blocks_the_producer_until_drained() {
-    for kind in kinds() {
-        backpressure(kind);
-    }
-}
-
-fn timeouts_and_try_recv(kind: GkChannelKind) {
-    let (tx, mut rx) = queue::<u32>(kind, 16);
-    assert_eq!(rx.try_recv(), None, "{kind:?}");
+fn recv_timeout_reports_timeout_and_try_recv_is_none_when_empty() {
+    let (tx, mut rx) = queue::<u32>(16);
+    assert_eq!(rx.try_recv(), None);
     let started = Instant::now();
     let err = rx.recv_timeout(Duration::from_millis(60)).unwrap_err();
-    assert_eq!(err, GkQueueError::TIMEOUT, "{kind:?}");
+    assert_eq!(err, GkQueueError::TIMEOUT);
     assert!(started.elapsed() >= Duration::from_millis(50));
     assert!(started.elapsed() < Duration::from_secs(5));
     tx.send(7).unwrap();
@@ -304,21 +259,11 @@ fn timeouts_and_try_recv(kind: GkChannelKind) {
 }
 
 #[test]
-fn recv_timeout_reports_timeout_and_try_recv_is_none_when_empty() {
-    for kind in kinds() {
-        timeouts_and_try_recv(kind);
-    }
-}
-
-fn dropped_receiver_returns_the_value(kind: GkChannelKind) {
-    let (tx, rx) = queue::<String>(kind, 8);
+fn send_after_receiver_drop_gives_the_value_back() {
+    let (tx, rx) = queue::<String>(8);
     tx.send("alive".to_string()).unwrap();
     drop(rx);
-    assert_eq!(
-        tx.send("gone".to_string()),
-        Err("gone".to_string()),
-        "{kind:?}"
-    );
+    assert_eq!(tx.send("gone".to_string()), Err("gone".to_string()));
     // another thread has no sender yet: it creates one against a closed queue
     let tx2 = tx.clone();
     let result = finish_within(move || tx2.send("other".to_string()));
@@ -326,14 +271,8 @@ fn dropped_receiver_returns_the_value(kind: GkChannelKind) {
 }
 
 #[test]
-fn send_after_receiver_drop_gives_the_value_back() {
-    for kind in kinds() {
-        dropped_receiver_returns_the_value(kind);
-    }
-}
-
-fn blocked_producer_is_released(kind: GkChannelKind) {
-    let (tx, rx) = queue::<u64>(kind, 2);
+fn blocked_producer_is_released_when_the_receiver_drops() {
+    let (tx, rx) = queue::<u64>(2);
     let (state_tx, state_rx) = mpsc::channel();
     let producer = thread::spawn(move || {
         let mut sent = 0u64;
@@ -354,7 +293,7 @@ fn blocked_producer_is_released(kind: GkChannelKind) {
     while let Ok(n) = state_rx.recv_timeout(Duration::from_millis(300)) {
         sent = n;
     }
-    assert!(sent >= 1, "{kind:?}");
+    assert!(sent >= 1);
     drop(rx);
     let (done_tx, done_rx) = mpsc::channel();
     let waiter = thread::spawn(move || {
@@ -364,21 +303,15 @@ fn blocked_producer_is_released(kind: GkChannelKind) {
         .recv_timeout(LIMIT)
         .expect("the blocked producer was released");
     waiter.join().unwrap();
-    assert_eq!(returned, total, "the unsent value comes back, {kind:?}");
+    assert_eq!(returned, total, "the unsent value comes back");
 }
 
 #[test]
-fn blocked_producer_is_released_when_the_receiver_drops() {
-    for kind in kinds() {
-        blocked_producer_is_released(kind);
-    }
-}
-
-fn many_queues_from_one_thread(kind: GkChannelKind) {
+fn creating_and_dropping_many_queues_is_fast() {
     let started = Instant::now();
     let mut live: Vec<(GkWriterTx<GkPayload>, GkWriterRx<GkPayload>)> = Vec::new();
     for round in 0..300u64 {
-        let (tx, mut rx) = queue::<GkPayload>(kind, 1_024);
+        let (tx, mut rx) = queue::<GkPayload>(1_024);
         assert!(tx.send(GkPayload::new(0, round)).is_ok(), "queue is open");
         // every 10th queue stays open so the sweep has live and dead entries to tell apart
         if round % 10 == 0 {
@@ -397,22 +330,16 @@ fn many_queues_from_one_thread(kind: GkChannelKind) {
     }
     assert!(
         started.elapsed() < Duration::from_secs(10),
-        "{kind:?}: 300 queues took {:?}",
+        "300 queues took {:?}",
         started.elapsed()
     );
 }
 
 #[test]
-fn creating_and_dropping_many_queues_is_fast() {
-    for kind in kinds() {
-        many_queues_from_one_thread(kind);
-    }
-}
-
-fn producers_exit_with_queued_messages(kind: GkChannelKind) {
+fn messages_of_exited_producers_are_delivered() {
     const PRODUCERS: u32 = 4;
     const PER_PRODUCER: u64 = 1_000;
-    let (tx, mut rx) = queue::<GkPayload>(kind, 8_192);
+    let (tx, mut rx) = queue::<GkPayload>(8_192);
     let handles: Vec<_> = (0..PRODUCERS)
         .map(|producer| {
             let tx = tx.clone();
@@ -436,8 +363,7 @@ fn producers_exit_with_queued_messages(kind: GkChannelKind) {
     }
     assert_eq!(
         rx.recv_timeout(Duration::from_millis(80)).unwrap_err(),
-        GkQueueError::TIMEOUT,
-        "{kind:?}"
+        GkQueueError::TIMEOUT
     );
     drop(tx);
     assert_eq!(
@@ -447,16 +373,10 @@ fn producers_exit_with_queued_messages(kind: GkChannelKind) {
 }
 
 #[test]
-fn messages_of_exited_producers_are_delivered() {
-    for kind in kinds() {
-        producers_exit_with_queued_messages(kind);
-    }
-}
-
-fn shared_clone_across_threads(kind: GkChannelKind) {
+fn clones_of_the_producing_end_work_across_threads() {
     const THREADS: u32 = 6;
     const PER_THREAD: u64 = 2_000;
-    let (tx, mut rx) = queue::<GkPayload>(kind, 128);
+    let (tx, mut rx) = queue::<GkPayload>(128);
     let shared = Arc::new(tx);
     // the same handle by reference from several threads, plus clones moved into other threads
     let mut handles = Vec::new();
@@ -478,7 +398,7 @@ fn shared_clone_across_threads(kind: GkChannelKind) {
     let mut next = vec![0u64; THREADS as usize];
     for _ in 0..(THREADS as u64 * PER_THREAD) {
         let msg = recv_limited(&mut rx);
-        assert_eq!(msg.seq, next[msg.producer as usize], "{kind:?}");
+        assert_eq!(msg.seq, next[msg.producer as usize]);
         next[msg.producer as usize] += 1;
     }
     join_all(handles);
@@ -489,14 +409,8 @@ fn shared_clone_across_threads(kind: GkChannelKind) {
 }
 
 #[test]
-fn clones_of_the_producing_end_work_across_threads() {
-    for kind in kinds() {
-        shared_clone_across_threads(kind);
-    }
-}
-
-fn release_and_reuse(kind: GkChannelKind) {
-    let (tx, mut rx) = queue::<u32>(kind, 64);
+fn released_sender_delivers_and_is_recreated_on_demand() {
+    let (tx, mut rx) = queue::<u32>(64);
     // nothing to release yet
     tx.release_thread_sender();
     for round in 0..5u32 {
@@ -506,19 +420,13 @@ fn release_and_reuse(kind: GkChannelKind) {
     }
     let mut seen: Vec<u32> = (0..10).map(|_| recv_limited(&mut rx)).collect();
     seen.sort_unstable();
-    assert_eq!(seen, (0..10).collect::<Vec<_>>(), "{kind:?}");
+    assert_eq!(seen, (0..10).collect::<Vec<_>>());
 }
 
 #[test]
-fn released_sender_delivers_and_is_recreated_on_demand() {
-    for kind in kinds() {
-        release_and_reuse(kind);
-    }
-}
-
-fn two_message_types_on_one_thread(kind: GkChannelKind) {
-    let (tx_a, mut rx_a) = queue::<u64>(kind, 8);
-    let (tx_b, mut rx_b) = queue::<String>(kind, 8);
+fn queues_of_different_message_types_share_a_thread() {
+    let (tx_a, mut rx_a) = queue::<u64>(8);
+    let (tx_b, mut rx_b) = queue::<String>(8);
     assert_ne!(tx_a.queue_id(), tx_b.queue_id());
     tx_a.send(5).unwrap();
     tx_b.send("five".to_string()).unwrap();
@@ -526,15 +434,6 @@ fn two_message_types_on_one_thread(kind: GkChannelKind) {
     assert_eq!(recv_limited(&mut rx_a), 5);
     assert_eq!(recv_limited(&mut rx_a), 6);
     assert_eq!(recv_limited(&mut rx_b), "five");
-    assert_eq!(tx_a.kind(), kind);
-    assert_eq!(rx_b.kind(), kind);
-}
-
-#[test]
-fn queues_of_different_message_types_share_a_thread() {
-    for kind in kinds() {
-        two_message_types_on_one_thread(kind);
-    }
 }
 
 thread_local! {
@@ -552,8 +451,9 @@ impl Drop for GkAtExit {
     }
 }
 
-fn send_from_a_thread_local_destructor(kind: GkChannelKind) {
-    let (tx, mut rx) = queue::<u32>(kind, 8);
+#[test]
+fn sending_while_thread_locals_are_destroyed_still_delivers() {
+    let (tx, mut rx) = queue::<u32>(8);
     let worker = thread::spawn(move || {
         tx.send(1).unwrap();
         AT_EXIT.with(|slot| *slot.borrow_mut() = Some(GkAtExit { tx }));
@@ -561,14 +461,7 @@ fn send_from_a_thread_local_destructor(kind: GkChannelKind) {
     worker.join().unwrap();
     let mut seen = vec![recv_limited(&mut rx), recv_limited(&mut rx)];
     seen.sort_unstable();
-    assert_eq!(seen, vec![1, 4242], "{kind:?}");
-}
-
-#[test]
-fn sending_while_thread_locals_are_destroyed_still_delivers() {
-    for kind in kinds() {
-        send_from_a_thread_local_destructor(kind);
-    }
+    assert_eq!(seen, vec![1, 4242]);
 }
 
 /// Sends again from its own destructor (a re-entrant send while senders are swept or released).
@@ -590,11 +483,11 @@ impl Drop for GkEcho {
     }
 }
 
-fn reentrant_send_from_a_destructor(kind: GkChannelKind) {
+fn reentrant_send_from_a_destructor() {
     // queue A holds echoes in this thread's sender when its receiver drops; a later sweep and the release drop them
     let drops = Arc::new(AtomicUsize::new(0));
-    let (tx_a, rx_a) = queue::<GkEcho>(kind, 16);
-    let (tx_b, mut rx_b) = queue::<GkEcho>(kind, 16);
+    let (tx_a, rx_a) = queue::<GkEcho>(16);
+    let (tx_b, mut rx_b) = queue::<GkEcho>(16);
     for _ in 0..4 {
         tx_a.send(GkEcho {
             tx: Some(tx_b.clone()),
@@ -605,7 +498,7 @@ fn reentrant_send_from_a_destructor(kind: GkChannelKind) {
     }
     drop(rx_a);
     // the first sender for a third queue sweeps queue A's sender on this thread
-    let (tx_c, mut rx_c) = queue::<u8>(kind, 4);
+    let (tx_c, mut rx_c) = queue::<u8>(4);
     tx_c.send(1).unwrap();
     assert_eq!(recv_limited(&mut rx_c), 1);
     tx_a.release_thread_sender();
@@ -616,19 +509,18 @@ fn reentrant_send_from_a_destructor(kind: GkChannelKind) {
         echoed += 1;
         drop(echo);
     }
-    assert_eq!(echoed, 4, "{kind:?}");
-    assert_eq!(drops.load(Ordering::SeqCst), 8, "{kind:?}");
+    assert_eq!(echoed, 4);
+    assert_eq!(drops.load(Ordering::SeqCst), 8);
 }
 
 #[test]
 fn message_destructors_may_send_while_senders_are_swept() {
-    for kind in kinds() {
-        finish_within(move || reentrant_send_from_a_destructor(kind));
-    }
+    finish_within(reentrant_send_from_a_destructor);
 }
 
-fn disconnect_after_handles_drop(kind: GkChannelKind) {
-    let (tx, mut rx) = queue::<u32>(kind, 8);
+#[test]
+fn recv_reports_disconnect_after_the_last_handle_drops() {
+    let (tx, mut rx) = queue::<u32>(8);
     let tx2 = tx.clone();
     tx.send(1).unwrap();
     drop(tx);
@@ -655,29 +547,16 @@ fn disconnect_after_handles_drop(kind: GkChannelKind) {
         .recv_timeout(LIMIT)
         .expect("recv observed the disconnect");
     join.join().unwrap();
-    assert_eq!(first, Ok(2), "{kind:?}");
-    assert_eq!(second, Err(GkQueueError::DISCONNECTED), "{kind:?}");
-}
-
-#[test]
-fn recv_reports_disconnect_after_the_last_handle_drops() {
-    for kind in kinds() {
-        disconnect_after_handles_drop(kind);
-    }
+    assert_eq!(first, Ok(2));
+    assert_eq!(second, Err(GkQueueError::DISCONNECTED));
 }
 
 #[test]
 fn zero_capacity_is_rejected_and_huge_capacity_is_clamped() {
-    for kind in kinds() {
-        let err = writer_queue::<u8>(
-            &GkWriterQueueConfig::default()
-                .with_kind(kind)
-                .with_capacity(0),
-        )
+    let err = writer_queue::<u8>(&GkWriterQueueConfig::default().with_capacity(0))
         .expect_err("capacity 0 is invalid");
-        assert_eq!(err, GkQueueError::INVALID_CONFIG);
-    }
-    let (tx, mut rx) = queue::<u8>(GkChannelKind::Treiber, usize::MAX);
+    assert_eq!(err, GkQueueError::INVALID_CONFIG);
+    let (tx, mut rx) = queue::<u8>(usize::MAX);
     tx.send(9).unwrap();
     assert_eq!(recv_limited(&mut rx), 9);
 }
@@ -685,8 +564,6 @@ fn zero_capacity_is_rejected_and_huge_capacity_is_clamped() {
 #[test]
 fn defaults_and_error_surface() {
     let config = GkWriterQueueConfig::default();
-    assert_eq!(config.kind, GkChannelKind::Treiber);
-    assert_eq!(GkChannelKind::default(), GkChannelKind::Treiber);
     assert_eq!(config.capacity, 1024);
     for err in [
         GkQueueError::CLOSED,
@@ -720,9 +597,9 @@ fn defaults_and_error_surface() {
 // Micro-benchmark (cargo test --release --test sqlite_queue -- --ignored --nocapture)
 // ============================================================================
 
-fn run_bench(kind: GkChannelKind, producers: u32) -> f64 {
+fn run_bench(producers: u32) -> f64 {
     const PER_PRODUCER: u64 = 500_000;
-    let (tx, mut rx) = queue::<GkPayload>(kind, 4_096);
+    let (tx, mut rx) = queue::<GkPayload>(4_096);
     let started = Instant::now();
     let handles: Vec<_> = (0..producers)
         .map(|producer| {
@@ -754,15 +631,10 @@ fn run_bench(kind: GkChannelKind, producers: u32) -> f64 {
 #[ignore = "micro-benchmark, run with --ignored --nocapture"]
 fn bench_messages_per_second() {
     println!("payload {} bytes", std::mem::size_of::<GkPayload>());
-    for kind in kinds() {
-        for producers in [1u32, 4] {
-            // warm-up, then the measured run
-            let _ = run_bench(kind, producers);
-            let rate = run_bench(kind, producers);
-            println!(
-                "{kind:?} producers={producers}: {:.2} M msgs/s",
-                rate / 1_000_000.0
-            );
-        }
+    for producers in [1u32, 4] {
+        // warm-up, then the measured run
+        let _ = run_bench(producers);
+        let rate = run_bench(producers);
+        println!("producers={producers}: {:.2} M msgs/s", rate / 1_000_000.0);
     }
 }

@@ -1,16 +1,15 @@
-//! End-to-end tests of the 0.2.0 surface: pluggable writer channel, pragmas, connection hook, read modes,
-//! the async API and the executors. Every wait is bounded.
+//! End-to-end tests of the writer channel, pragmas, connection hook, writer thread options and the async API. Every
+//! wait is bounded.
 
 // ==== Import Definition ====
 
 use adaptif_gatotkaca_sqlite::{
-    GkChannelKind, GkConnectionRole, GkInlineExecutor, GkReadJob, GkReadMode, GkReaderExecutor,
-    GkReaderPoolConfig, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqliteFuture, GkSqliteMsg,
-    GkSqlitePragmas, GkSqliteValue, GkThreadOptions, pragma::GkSynchronous, writer::CTL_SHUTDOWN,
+    GkConnectionRole, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqliteMsg, GkSqlitePragmas,
+    GkSqliteValue, GkThreadOptions, pragma::GkSynchronous, writer::CTL_SHUTDOWN,
 };
 use std::{
     future::Future,
-    pin::pin,
+    pin::{Pin, pin},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -62,10 +61,6 @@ fn watchdog() {
             std::process::exit(1);
         });
     });
-}
-
-fn kinds() -> Vec<GkChannelKind> {
-    vec![GkChannelKind::Treiber]
 }
 
 fn open_with(config: GkSqliteConfig) -> (tempfile::TempDir, GkSqliteDb) {
@@ -149,10 +144,9 @@ fn pragmas_and_hook_reach_both_connection_kinds() {
         .transaction(|conn| Ok(conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?))
         .unwrap();
     assert_eq!(sync_on_writer, 2, "FULL");
-    let cache: i64 = db
-        .read(|conn| Ok(conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?))
-        .wait()
-        .unwrap();
+    let cache: i64 =
+        block_on(db.read(|conn| Ok(conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?)))
+            .unwrap();
     assert_eq!(cache, -8192);
     assert_eq!(writers.load(Ordering::SeqCst), 1);
     assert!(readers.load(Ordering::SeqCst) >= 1);
@@ -161,255 +155,143 @@ fn pragmas_and_hook_reach_both_connection_kinds() {
 // ==== Writer channels ====
 
 #[test]
-fn every_channel_kind_orders_writes_per_thread_and_reads_them_back() {
-    for kind in kinds() {
-        let (_dir, db) = open_with(
-            GkSqliteConfig::builder()
-                .writer_channel(kind)
-                .build()
-                .unwrap(),
-        );
-        db.execute(
-            "CREATE TABLE log (id INTEGER PRIMARY KEY, th INTEGER, seq INTEGER)",
-            (),
-        )
+fn writes_keep_per_thread_order_and_read_back() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute(
+        "CREATE TABLE log (id INTEGER PRIMARY KEY, th INTEGER, seq INTEGER)",
+        (),
+    )
+    .unwrap();
+    let db = Arc::new(db);
+    let handles: Vec<_> = (0..6i64)
+        .map(|th| {
+            let db = db.clone();
+            thread::spawn(move || {
+                for seq in 0..300i64 {
+                    db.execute("INSERT INTO log (th, seq) VALUES (?1, ?2)", (th, seq))
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let rows = db
+        .query_map("SELECT th, seq FROM log ORDER BY id", (), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
         .unwrap();
-        let db = Arc::new(db);
-        let handles: Vec<_> = (0..6i64)
-            .map(|th| {
-                let db = db.clone();
-                thread::spawn(move || {
-                    for seq in 0..300i64 {
-                        db.execute("INSERT INTO log (th, seq) VALUES (?1, ?2)", (th, seq))
-                            .unwrap();
-                    }
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
-        let rows = db
-            .query_map("SELECT th, seq FROM log ORDER BY id", (), |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-            })
-            .unwrap();
-        assert_eq!(rows.len(), 6 * 300, "{kind:?}");
-        let mut next = [0i64; 6];
-        for (th, seq) in rows {
-            assert_eq!(seq, next[th as usize], "{kind:?} per-thread order");
-            next[th as usize] += 1;
-        }
+    assert_eq!(rows.len(), 6 * 300);
+    let mut next = [0i64; 6];
+    for (th, seq) in rows {
+        assert_eq!(seq, next[th as usize], "per-thread order");
+        next[th as usize] += 1;
     }
 }
 
 #[test]
 fn dead_writer_reports_writer_dead_instead_of_hanging() {
-    for kind in kinds() {
-        let (_dir, db) = open_with(
-            GkSqliteConfig::builder()
-                .writer_channel(kind)
-                .build()
-                .unwrap(),
-        );
-        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
-            .unwrap();
-        let tx = db.writer_sender();
-        assert!(
-            tx.send(GkSqliteMsg::Control {
-                cmd: CTL_SHUTDOWN,
-                arg: 0,
-                reply: None,
-            })
-            .is_ok()
-        );
-        let result = bounded(move || {
-            // Several attempts: the first may land before the writer drains the shutdown message.
-            let mut last = Ok(());
-            for _ in 0..50 {
-                last = db.execute("INSERT INTO t DEFAULT VALUES", ()).map(|_| ());
-                // BRANCH: stop once the writer is reported dead
-                if matches!(last, Err(GkSqliteErrorEnum::WriterDead)) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    let tx = db.writer_sender();
+    assert!(
+        tx.send(GkSqliteMsg::Control {
+            cmd: CTL_SHUTDOWN,
+            arg: 0,
+            reply: None,
+        })
+        .is_ok()
+    );
+    let result = bounded(move || {
+        // Several attempts: the first may land before the writer drains the shutdown message.
+        let mut last = Ok(());
+        for _ in 0..50 {
+            last = db.execute("INSERT INTO t DEFAULT VALUES", ()).map(|_| ());
+            // BRANCH: stop once the writer is reported dead
+            if matches!(last, Err(GkSqliteErrorEnum::WriterDead)) {
+                break;
             }
-            last
-        });
-        assert!(
-            matches!(result, Err(GkSqliteErrorEnum::WriterDead)),
-            "{kind:?}"
-        );
-    }
+            thread::sleep(Duration::from_millis(10));
+        }
+        last
+    });
+    assert!(matches!(result, Err(GkSqliteErrorEnum::WriterDead)));
 }
 
 // ==== Async API ====
 
-/// Counts the jobs it runs, then runs them inline.
-struct GkCounting(Arc<AtomicUsize>);
-
-impl GkReaderExecutor for GkCounting {
-    fn spawn(&self, job: GkReadJob) -> Result<(), GkReadJob> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        job();
-        Ok(())
-    }
-}
-
-/// Refuses every job, so the caller must run it.
-struct GkRefusing;
-
-impl GkReaderExecutor for GkRefusing {
-    fn spawn(&self, job: GkReadJob) -> Result<(), GkReadJob> {
-        Err(job)
-    }
-}
-
-/// Accepts a job and drops it unrun (a pool that died).
-struct GkDropping;
-
-impl GkReaderExecutor for GkDropping {
-    fn spawn(&self, job: GkReadJob) -> Result<(), GkReadJob> {
-        drop(job);
-        Ok(())
-    }
-}
-
-fn modes() -> Vec<(&'static str, GkReadMode)> {
-    vec![
-        ("inline", GkReadMode::Inline),
-        (
-            "pool",
-            GkReadMode::Pool(
-                GkReaderPoolConfig::default()
-                    .with_threads(3)
-                    .with_thread(GkThreadOptions::default().named("sqlite-reader")),
-            ),
-        ),
-        (
-            "custom-inline",
-            GkReadMode::Custom(Arc::new(GkInlineExecutor)),
-        ),
-    ]
-}
-
 #[test]
-fn async_api_round_trip_in_every_read_mode() {
-    for (name, mode) in modes() {
-        let (_dir, db) = open_with(GkSqliteConfig::builder().read_mode(mode).build().unwrap());
-        block_on(db.execute_async(
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, n INTEGER)",
-            (),
-        ))
+fn async_api_round_trip() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    block_on(db.execute_async(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, n INTEGER)",
+        (),
+    ))
+    .unwrap();
+    for i in 0..50i64 {
+        let out = block_on(
+            db.execute_async("INSERT INTO t (v, n) VALUES (?1, ?2)", (format!("v{i}"), i)),
+        )
         .unwrap();
-        for i in 0..50i64 {
-            let out = block_on(
-                db.execute_async("INSERT INTO t (v, n) VALUES (?1, ?2)", (format!("v{i}"), i)),
-            )
+        assert_eq!(out.rows, 1);
+    }
+    // BRANCH: single row
+    let v: String =
+        block_on(db.query_row_async("SELECT v FROM t WHERE n = ?1", (7i64,), |r| r.get(0)))
             .unwrap();
-            assert_eq!(out.rows, 1, "{name}");
-        }
-        // BRANCH: single row
-        let v: String =
-            block_on(db.query_row_async("SELECT v FROM t WHERE n = ?1", (7i64,), |r| r.get(0)))
-                .unwrap();
-        assert_eq!(v, "v7", "{name}");
-        // BRANCH: many rows
-        let ns =
-            block_on(db.query_map_async("SELECT n FROM t ORDER BY n", (), |r| r.get::<_, i64>(0)))
-                .unwrap();
-        assert_eq!(ns, (0..50).collect::<Vec<i64>>(), "{name}");
-        // BRANCH: concrete records
-        let recs =
-            block_on(db.query_records_async("SELECT v, n FROM t WHERE n < ?1 ORDER BY n", (3i64,)))
-                .unwrap();
-        assert_eq!(recs.len(), 3, "{name}");
-        assert_eq!(recs[2].values[1], GkSqliteValue::Integer(2), "{name}");
-        // BRANCH: write with RETURNING goes through the writer
-        let ret = block_on(
-            db.query_records_async("INSERT INTO t (v, n) VALUES ('r', 99) RETURNING id", ()),
-        )
+    assert_eq!(v, "v7");
+    // BRANCH: many rows
+    let ns = block_on(db.query_map_async("SELECT n FROM t ORDER BY n", (), |r| r.get::<_, i64>(0)))
         .unwrap();
-        assert_eq!(ret.len(), 1, "{name}");
-        // BRANCH: errors
-        assert!(matches!(
-            block_on(db.execute_async("BEGIN", ())),
-            Err(GkSqliteErrorEnum::UseTransactionApi)
-        ));
-        assert!(matches!(
-            block_on(
-                db.query_row_async("INSERT INTO t (n) VALUES (1)", (), |r| r.get::<_, i64>(0))
-            ),
-            Err(GkSqliteErrorEnum::InvalidInput(_))
-        ));
-        assert!(
-            block_on(db.query_row_async("SELECT nope FROM missing", (), |r| r.get::<_, i64>(0)))
-                .is_err()
-        );
-    }
-}
-
-#[test]
-fn pool_mode_runs_reads_on_pool_threads() {
-    let config = GkSqliteConfig::builder()
-        .reader_pool(
-            GkReaderPoolConfig::default()
-                .with_threads(2)
-                .with_thread(GkThreadOptions::default().named("test-reader")),
-        )
-        .build()
-        .unwrap();
-    let (_dir, db) = open_with(config);
-    let name = block_on(db.read(|_| Ok(thread::current().name().map(str::to_owned)))).unwrap();
-    assert!(name.unwrap_or_default().starts_with("test-reader"));
-}
-
-#[test]
-fn custom_executor_sees_the_jobs_and_refusal_falls_back_inline() {
-    let seen = Arc::new(AtomicUsize::new(0));
-    let (_d1, db) = open_with(
-        GkSqliteConfig::builder()
-            .read_mode(GkReadMode::Custom(Arc::new(GkCounting(seen.clone()))))
-            .build()
-            .unwrap(),
-    );
-    for _ in 0..5 {
-        block_on(db.read(|_| Ok(()))).unwrap();
-    }
-    assert_eq!(seen.load(Ordering::SeqCst), 5);
-
-    // BRANCH: a refusing executor means the calling thread runs the job
-    let (_d2, db) = open_with(
-        GkSqliteConfig::builder()
-            .read_mode(GkReadMode::Custom(Arc::new(GkRefusing)))
-            .build()
-            .unwrap(),
-    );
-    let me = thread::current().id();
-    let ran_on = block_on(db.read(|_| Ok(thread::current().id()))).unwrap();
-    assert_eq!(ran_on, me);
-
-    // BRANCH: a job the executor drops resolves to ReaderUnavailable, not a hang
-    let (_d3, db) = open_with(
-        GkSqliteConfig::builder()
-            .read_mode(GkReadMode::Custom(Arc::new(GkDropping)))
-            .build()
-            .unwrap(),
-    );
-    let fut: GkSqliteFuture<()> = db.read(|_| Ok(()));
+    assert_eq!(ns, (0..50).collect::<Vec<i64>>());
+    // BRANCH: concrete records
+    let recs =
+        block_on(db.query_records_async("SELECT v, n FROM t WHERE n < ?1 ORDER BY n", (3i64,)))
+            .unwrap();
+    assert_eq!(recs.len(), 3);
+    assert_eq!(recs[2].values[1], GkSqliteValue::Integer(2));
+    // BRANCH: write with RETURNING goes through the writer
+    let ret =
+        block_on(db.query_records_async("INSERT INTO t (v, n) VALUES ('r', 99) RETURNING id", ()))
+            .unwrap();
+    assert_eq!(ret.len(), 1);
+    // BRANCH: errors
     assert!(matches!(
-        block_on(fut),
-        Err(GkSqliteErrorEnum::ReaderUnavailable)
+        block_on(db.execute_async("BEGIN", ())),
+        Err(GkSqliteErrorEnum::UseTransactionApi)
+    ));
+    assert!(matches!(
+        block_on(db.query_row_async("INSERT INTO t (n) VALUES (1)", (), |r| r.get::<_, i64>(0))),
+        Err(GkSqliteErrorEnum::InvalidInput(_))
+    ));
+    assert!(
+        block_on(db.query_row_async("SELECT nope FROM missing", (), |r| r.get::<_, i64>(0)))
+            .is_err()
+    );
+}
+
+#[test]
+fn an_async_read_runs_on_the_calling_thread_before_the_method_returns() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    // The closure borrows a local: it cannot outlive the call or move to another thread.
+    let mut ran_on = None;
+    let mut future = db.read(|_| {
+        ran_on = Some(thread::current().id());
+        Ok(())
+    });
+    assert_eq!(ran_on, Some(thread::current().id()));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        Pin::new(&mut future).poll(&mut cx),
+        Poll::Ready(Ok(()))
     ));
 }
 
 #[test]
 fn async_write_then_read_sees_the_write_from_many_threads() {
-    let config = GkSqliteConfig::builder()
-        .reader_pool(GkReaderPoolConfig::default().with_threads(4))
-        .build()
-        .unwrap();
-    let (_dir, db) = open_with(config);
+    let (_dir, db) = open_with(GkSqliteConfig::default());
     block_on(db.execute_async("CREATE TABLE t (id INTEGER PRIMARY KEY, th INTEGER)", ())).unwrap();
     let db = Arc::new(db);
     let handles: Vec<_> = (0..4i64)
@@ -438,77 +320,66 @@ fn async_write_then_read_sees_the_write_from_many_threads() {
 }
 
 #[test]
-fn futures_resolve_on_a_tokio_runtime() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
+fn many_writes_in_flight_all_complete_by_polling() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    block_on(db.execute_async("CREATE TABLE t (n INTEGER)", ())).unwrap();
+    // All sent before the first poll; then completed in reverse order.
+    let writes: Vec<_> = (0..200i64)
+        .map(|i| db.execute_async("INSERT INTO t (n) VALUES (?1)", (i,)))
+        .collect();
+    for write in writes.into_iter().rev() {
+        assert_eq!(block_on(write).unwrap().rows, 1);
+    }
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM t", (), |r| r.get(0))
         .unwrap();
-    let config = GkSqliteConfig::builder()
-        .reader_pool(GkReaderPoolConfig::default().with_threads(2))
-        .build()
-        .unwrap();
-    let (_dir, db) = open_with(config);
-    let db = Arc::new(db);
-    rt.block_on(async {
-        tokio::time::timeout(LIMIT, async {
-            db.execute_async("CREATE TABLE t (n INTEGER)", ())
-                .await
-                .unwrap();
-            let tasks: Vec<_> = (0..32i64)
-                .map(|i| {
-                    let db = db.clone();
-                    tokio::spawn(async move {
-                        db.execute_async("INSERT INTO t (n) VALUES (?1)", (i,))
-                            .await
-                            .unwrap();
-                        db.query_row_async("SELECT COUNT(*) FROM t", (), |r| r.get::<_, i64>(0))
-                            .await
-                            .unwrap()
-                    })
-                })
-                .collect();
-            for t in tasks {
-                assert!(t.await.unwrap() >= 1);
-            }
-        })
-        .await
-        .expect("tokio test timed out");
-    });
+    assert_eq!(count, 200);
 }
 
-#[cfg(feature = "tokio")]
+// ==== Writer thread options ====
+
 #[test]
-fn tokio_executor_runs_reads_on_the_blocking_pool() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .max_blocking_threads(2)
-        .enable_all()
-        .build()
+fn writer_thread_options_name_the_thread_and_run_the_hooks() {
+    let started = Arc::new(AtomicUsize::new(0));
+    let stopped = Arc::new(AtomicUsize::new(0));
+    let (on_start, on_stop) = (started.clone(), stopped.clone());
+    let options = GkThreadOptions::default()
+        .named("my-writer")
+        .stack_size(512 * 1024)
+        .on_start(Arc::new(move |_| {
+            on_start.fetch_add(1, Ordering::SeqCst);
+        }))
+        .on_stop(Arc::new(move |_| {
+            on_stop.fetch_add(1, Ordering::SeqCst);
+        }));
+    let (_dir, db) = open_with(
+        GkSqliteConfig::builder()
+            .writer_thread(options)
+            .build()
+            .unwrap(),
+    );
+    let name = db
+        .transaction(|_| Ok(thread::current().name().map(str::to_owned)))
         .unwrap();
-    let executor = adaptif_gatotkaca_sqlite::GkTokioExecutor::new(rt.handle().clone());
-    let config = GkSqliteConfig::builder()
-        .read_mode(GkReadMode::Custom(Arc::new(executor)))
-        .build()
+    assert_eq!(name.as_deref(), Some("my-writer-0"));
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+    // Dropping the database joins the writer, so the stop hook has run.
+    drop(db);
+    assert_eq!(stopped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_stop_hook_runs_when_the_thread_panics() {
+    let stopped = Arc::new(AtomicUsize::new(0));
+    let on_stop = stopped.clone();
+    let options = GkThreadOptions::default().on_stop(Arc::new(move |_| {
+        on_stop.fetch_add(1, Ordering::SeqCst);
+    }));
+    let handle = options
+        .spawn_thread(0, || panic!("expected by the test"))
         .unwrap();
-    let (_dir, db) = open_with(config);
-    rt.block_on(async {
-        tokio::time::timeout(LIMIT, async {
-            db.execute_async("CREATE TABLE t (n INTEGER)", ())
-                .await
-                .unwrap();
-            db.execute_async("INSERT INTO t VALUES (5)", ())
-                .await
-                .unwrap();
-            let n: i64 = db
-                .query_row_async("SELECT n FROM t", (), |r| r.get(0))
-                .await
-                .unwrap();
-            assert_eq!(n, 5);
-        })
-        .await
-        .expect("timed out");
-    });
+    assert!(handle.join().is_err());
+    assert_eq!(stopped.load(Ordering::SeqCst), 1);
 }
 
 // ==== Writer regressions ====
@@ -548,17 +419,10 @@ fn non_autocommit_flushes_by_age_while_the_queue_stays_busy() {
 
 #[test]
 fn dropping_a_db_with_an_open_session_does_not_hang() {
-    for kind in kinds() {
-        let (_dir, db) = open_with(
-            GkSqliteConfig::builder()
-                .writer_channel(kind)
-                .build()
-                .unwrap(),
-        );
-        db.execute("CREATE TABLE t (x INTEGER)", ()).unwrap();
-        let _session = db.begin_session().unwrap();
-        bounded(move || drop(db));
-    }
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute("CREATE TABLE t (x INTEGER)", ()).unwrap();
+    let _session = db.begin_session().unwrap();
+    bounded(move || drop(db));
 }
 
 #[test]
