@@ -18,10 +18,10 @@ Callers see a unified connection-like API (`GkSqliteDb`). Internally, queries an
 
 ## Key Architectural Principles
 
-- **Zero Lock Primitives**: Strictly no `Mutex`, `RwLock`, `Condvar`, `parking_lot`, or `once_cell`. All concurrency is orchestrated via atomic counters (`Arc<AtomicU64>`), the lock-free writer queue, a lock-free reply oneshot (`reply_channel`) and the lock-free reader pool (`GkReaderPool`, built on `GkTreiberMpmc`).
-- **Low-Allocation Hot Path** (a write still allocates its SQL `Arc` and one reply `Arc`; a `&'static str` SQL through the async API skips the copy):
+- **Zero Lock Primitives**: Strictly no `Mutex`, `RwLock`, `Condvar`, `parking_lot`, or `once_cell`. All concurrency is orchestrated via atomic counters (`Arc<AtomicU64>`), the lock-free writer queue, a lock-free reply oneshot (the `adaptif-gatotkaca-utils` oneshot) and the lock-free reader pool (`GkReaderPool`, built on `GkTreiberMpmc`).
+- **Low-Allocation Hot Path** (a write still allocates its SQL `Arc`; a `&'static str` SQL through the async API skips the copy):
   - Statements use structured command enums (`GkSqliteWriteCommand`, `GkSqliteReadCommand`) rather than arbitrary heap-boxed closures (`Box<dyn FnOnce...>`); the closure-based paths are `transaction` and the `read` / `*_async` jobs. SQL text travels as `GkSqlText`: a `&'static str` is carried without a copy.
-  - A reply is one `Arc` allocation (`reply_channel`).
+  - Replies to the writer protocol use oneshot nodes from a per-thread `GkTreiberPool` (64 per thread and reply type, then the heap), and reader-pool jobs use pooled queue nodes.
   - Small parameters (up to 4 arguments) and small strings (up to 24 bytes) use inline stack storage via `GkSqliteParams` (`SmallVec<[GkSqliteValue; 4]>`) and `CompactString` (SSO).
 - **Native Query Classification**:
   - Statements are classified directly via SQLite's native `sqlite3_stmt_readonly` on the thread-local reader (`GkSqliteReader`).
@@ -30,13 +30,13 @@ Callers see a unified connection-like API (`GkSqliteDb`). Internally, queries an
 - **Prepared Statements Everywhere**:
   - Reader and writer connections keep 256 cached statements (`STATEMENT_CACHE_CAPACITY`; rusqlite's default of 16 thrashes quickly).
   - The writer's control statements (`BEGIN IMMEDIATE`, `COMMIT`, and `SAVEPOINT`/`RELEASE`/`ROLLBACK TO` for multi-statement commands) run through that cache with constant SQL text (the savepoint is always `gk_sp`). A single `Execute` runs without a savepoint: SQLite already undoes a failed single statement.
-  - `execute_many`, `RETURNING` writes and the writer-side read fallbacks use `prepare_cached`.
+  - `execute_many`, `RETURNING` writes and the writer-side reads use `prepare_cached`.
   - SQL keyword checks (`BEGIN`/`COMMIT`/..., `PRAGMA ...`) compare ASCII case-insensitively in place instead of allocating an uppercased copy. `RETURNING` is detected from the prepared statement's column count, not by scanning the text.
   - `query_row`/`query_map` no longer clone and convert the parameters up front; they are converted once, on whichever path runs.
 - **Causal Read-Your-Writes Consistency**:
   - Each write receives a monotonically increasing sequence token from the writer (`GkSqliteWriteOutcome`).
-  - Writer strictly commits to the WAL and publishes the sequence with `Release` memory ordering *before* sending channel acknowledgments.
-  - Reader threads check their thread-local token against `committed.load(Acquire)`. Under normal operation, the token is already globally visible, requiring 0ns wait time. If a future token is queried, a low-latency snooze/spin loop using `crossbeam_utils::Backoff` awaits satisfaction up to a configurable deadline (default 5ms), falling back to the writer thread without hanging.
+  - The writer commits to the WAL and publishes the sequence with `Release` memory ordering *before* it replies. A caller that holds an acknowledgement can therefore read its write at once: reads never wait and never fall back to the writer.
+- **Sleep and wake, no polling**: an idle writer and idle readers sleep until a producer wakes them.
 
 ---
 
@@ -172,7 +172,7 @@ db.session_execute(session, "INSERT INTO users (name) VALUES (?1)", ("heidi",))?
 let outcome = db.end_session(session, true)?;   // true = commit, false = roll back
 ```
 
-Writes that arrive on other threads while a session is open queue behind it. Keep sessions short. Dropping or closing the database rolls back an open session.
+Writes that arrive while a session is open queue behind it, including `INSERT ... RETURNING` through `query_*`. So use the `session_*` methods for the session's own statements: a plain write from the thread that holds the session waits for it, and fails when the session is rolled back as idle. Keep sessions short. Plain `query_*` calls do not see a session's uncommitted writes; use `session_query_*`. A session ends by itself, with a rollback, when it is idle for 15 s, when SQLite rolls its transaction back (for example `INSERT OR ROLLBACK`), or when the database is dropped or closed.
 
 ### Checklist when adding it to a project
 
@@ -214,8 +214,7 @@ Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`. `open`
 |---|---|---|
 | `writer_channel` | `Treiber` | `GkTreiberChannel` from `adaptif-gatotkaca-utils`: one sender per producing thread (created on its first write), FIFO per producer. It is the only writer channel. |
 | `busy_timeout` | 5 s | SQLite busy timeout on every connection; also bounds how long queued sessions wait. |
-| `read_timeout` | 5 ms | How long a read spins for its thread's last write token before falling back to the writer. |
-| `autocommit_mode` | `true` | Group-commit each drained batch (`false` batches until the queue is empty or `max_batch`). |
+| `autocommit_mode` | `true` | Group-commit each drained batch (`false` also puts transaction closures into the batch; a batch ends when the queue is empty, at `max_batch`, or after 5 ms). |
 | `writer_queue_size` | 1024 | Bound **per producing thread** (about 237 KiB of preallocated slab per thread at 1024 messages (`GkSqliteMsg` is 224 bytes); lower it for many producer threads). |
 | `writer_pragmas` | WAL, `synchronous=NORMAL` | `GkSqlitePragmas`: typed `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint`, `journal_size_limit`, `foreign_keys`, `locking_mode`, `query_only`, plus validated `extra` name/value pairs. Values are validated because `PRAGMA` text cannot bind parameters. |
 | `reader_pragmas` | `query_only`, 256 MB mmap, 64 MB cache | `GkSqlitePragmas::reader_low_memory()` for small footprints. |
@@ -245,7 +244,7 @@ let recs = db.query_records_async("INSERT INTO users (name) VALUES ('C') RETURNI
 let v = db.read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?)).await?;
 ```
 
-The work starts when the method is called; dropping the future does not cancel it. An acknowledged write is already committed, so `await` a write before the read that must see it (async reads do not wait on the thread-local token).
+The work starts when the method is called; dropping the future does not cancel it. An acknowledged write is already committed, so `await` a write before the read that must see it.
 
 Methods:
 
@@ -323,7 +322,7 @@ Builder methods: `with_threads`, `with_thread`, `with_max_lanes`, `with_spin_pol
 - `threads()`: worker count.
 - `pending()`: jobs submitted and not yet taken by a worker. Approximate.
 - `is_shutdown()`: whether `shutdown` has been called on any handle.
-- `shutdown()`: stops accepting jobs, lets workers finish what is queued, and joins them. Safe to call more than once. The pool also shuts down when the last handle is dropped.
+- `shutdown()`: stops accepting jobs, lets workers finish what is queued, and joins them. Safe to call more than once. The pool also shuts down when the last handle is dropped. Called from one of the pool's own jobs, it does not wait for that worker or for others doing the same, so queued jobs may run after it returns. Don't let jobs of two pools shut each other down: that deadlocks.
 
 #### Behaviour to plan for
 
@@ -391,7 +390,7 @@ Measured with `--release` on one laptop (8 logical CPUs, macOS, aarch64), no oth
 | Mixed, 1 writer + 1 reader: reads / writes | 212k / 89k | 208k / 131k | 1.02x / 0.68x |
 
 What this says:
-- **Reads match plain rusqlite with one connection per thread** (within about 3%): routing, classification and the read-your-writes check cost almost nothing. You get that without managing connections, and against the common shared-`Mutex<Connection>` pattern reads are several times faster.
+- **Reads match plain rusqlite with one connection per thread** (within about 3%): routing and classification cost almost nothing. You get that without managing connections, and against the common shared-`Mutex<Connection>` pattern reads are several times faster.
 - **Concurrent writers are faster** (1.2x to 2.2x): the writer thread group-commits whatever queued up while it was busy, and callers never fight over the SQLite write lock.
 - **A single in-process writer is slower than calling rusqlite directly** (0.70x), and so is the writer in the mixed runs (0.5x to 0.7x): every write is a handoff to the writer thread and back, and with busy reader threads on every core that wakeup waits for a core. If one thread does all your writing and nothing else competes, direct rusqlite autocommit is faster; what you buy here is that many threads can write and read without locks, plus the async API.
 - Batching 1000 inserts per explicit transaction in rusqlite reaches about 3.0M inserts/s, but those inserts are not individually acknowledged; it is a ceiling, not a like-for-like comparison. Use `execute_many` or `transaction` for that pattern here.
@@ -421,7 +420,7 @@ All tests live in `tests/`; every Rust file is an explicit `[[test]]` target (`a
 
 | Target | File | What |
 |---|---|---|
-| `sqlite_routing` | `tests/test_sqlite_routing.rs` | the routing/consistency invariants (13 tests) |
+| `sqlite_routing` | `tests/test_sqlite_routing.rs` | the routing/consistency invariants (12 tests) |
 | `sqlite_bench_write_path` | `tests/bench_write_path.rs` | write-path measurement; an in-tests bench, `#[ignore]`d: `cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` |
 | `sqlite_api_surface` | `tests/api_surface.rs` | compile test: every public path of this crate (including `FastU64Map` from `adaptif-gatotkaca-utils`) still resolves |
 | `sqlite_features` | `tests/test_sqlite_features.rs` | writer channel kinds, pragmas, connection hook, read modes, async API, executors, tokio |

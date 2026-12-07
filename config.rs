@@ -120,7 +120,6 @@ pub struct GkSqliteConfig {
     pub writer_queue_size: usize,
     /// Which channel carries writes to the writer thread (default: the gatotkaca Treiber channel).
     pub writer_channel: GkChannelKind,
-    pub read_timeout: Duration,
     pub autocommit_mode: bool,
     /// Pragmas applied to the writer connection (default: WAL + `synchronous=NORMAL`).
     pub writer_pragmas: GkSqlitePragmas,
@@ -140,7 +139,6 @@ impl Default for GkSqliteConfig {
             busy_timeout: Duration::from_secs(5),
             writer_queue_size: 1024,
             writer_channel: GkChannelKind::Treiber,
-            read_timeout: Duration::from_millis(5),
             autocommit_mode: true,
             writer_pragmas: GkSqlitePragmas::writer_default(),
             reader_pragmas: GkSqlitePragmas::reader_default(),
@@ -251,11 +249,6 @@ impl GkSqliteConfigBuilder {
 
     pub fn writer_channel(mut self, v: GkChannelKind) -> Self {
         self.config.writer_channel = v;
-        self
-    }
-
-    pub fn read_timeout(mut self, v: Duration) -> Self {
-        self.config.read_timeout = v;
         self
     }
 

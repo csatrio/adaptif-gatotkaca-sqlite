@@ -35,10 +35,10 @@
 //! # Disconnect
 //!
 //! The raw channel reports `DISCONNECTED` when every `GkSender` is gone, but the thread-local senders here outlive any
-//! [`GkWriterTx`]. The queue therefore counts [`GkWriterTx`] handles itself: [`GkWriterRx::recv`] returns
-//! [`GkQueueError::DISCONNECTED`] once every handle (and clone) is dropped and the queue is drained. For the Treiber
-//! backend the receiver notices this within [`TREIBER_DISCONNECT_POLL`] while idle. The receiver also owns one
-//! keep-alive sender so the raw channel never reports a disconnect before the first producer sent.
+//! [`GkWriterTx`]. The handles therefore close the queue themselves: when the last one (and every clone) is dropped,
+//! it sends an end marker through a sender of its own, which wakes a sleeping receiver at once. [`GkWriterRx::recv`]
+//! then drains what is left and returns [`GkQueueError::DISCONNECTED`]. That sender also keeps the raw channel from
+//! reporting a disconnect before the first producer sent.
 
 // ============================================================================
 // Import Definition
@@ -54,9 +54,9 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 // ============================================================================
@@ -68,9 +68,6 @@ pub const DEFAULT_WRITER_QUEUE_CAPACITY: usize = 1024;
 
 /// Most nodes one producing thread may own in the Treiber backend (the capacity is clamped to this).
 pub const TREIBER_MAX_SLAB_NODES: usize = 65_536;
-
-/// Longest an idle Treiber receiver sleeps before it checks whether every [`GkWriterTx`] is gone.
-pub const TREIBER_DISCONNECT_POLL: Duration = Duration::from_millis(25);
 
 static QUEUE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -193,13 +190,30 @@ impl GkWriterQueueConfig {
 // Shared State Definition
 // ============================================================================
 
-/// State shared by every handle of one queue. Touched only on handle creation, clone and drop, never per message.
+/// State shared by the ends of one queue and its thread-local senders. Never touched per message.
 struct GkQueueShared {
     id: u64,
     /// Set when the receiver drops; the thread-local sweep frees senders of closed queues.
     closed: AtomicBool,
-    /// Live [`GkWriterTx`] handles.
-    senders: AtomicUsize,
+}
+
+/// What a [`GkWriterTx`] and its clones share. It is dropped with the last of them, which closes the queue.
+struct GkTxState<T: Send + 'static> {
+    channel: GkTreiberChannel<Option<T>>,
+    shared: Arc<GkQueueShared>,
+    /// Sends the end marker (`None`). Only `drop` touches it.
+    closer: GkSender<Option<T>>,
+}
+
+// SAFETY: `closer` is the one field that is not `Sync`, and it is reached only through `&mut self` in `drop`.
+unsafe impl<T: Send + 'static> Sync for GkTxState<T> {}
+
+impl<T: Send + 'static> Drop for GkTxState<T> {
+    fn drop(&mut self) {
+        // Everything the handles sent happens before this send, so the receiver that gets the marker sees it all.
+        // `Err`: the receiver is gone, so there is nobody to tell.
+        let _ = self.closer.send(None);
+    }
 }
 
 // ============================================================================
@@ -216,41 +230,27 @@ thread_local! {
     static SENDERS: RefCell<SqliteFastU64Map<GkTlsSender>> = RefCell::new(SqliteFastU64Map::new());
 }
 
-/// What the thread-local send path did with the value left in the caller's slot.
-enum GkTlsOutcome {
-    /// Sent; the slot is empty.
-    Sent,
-    /// The receiver is gone; the value is still in the slot.
-    Closed,
-    /// No thread-local sender could be used (re-entrant call, or thread-local storage already destroyed); the value
-    /// is still in the slot.
-    Unusable,
-}
-
+/// Sends the value in `slot`. When the receiver is gone, the value is back in `slot`.
 #[inline(always)]
-fn send_with<T: Send + 'static>(sender: &mut GkSender<T>, slot: &mut Option<T>) -> GkTlsOutcome {
-    // BRANCH: the slot always holds the value here
-    let Some(value) = slot.take() else {
-        return GkTlsOutcome::Closed;
-    };
+fn send_slot<T: Send + 'static>(sender: &mut GkSender<Option<T>>, slot: &mut Option<T>) {
     // BRANCH: the receiver is gone, take the value back
-    if let Err(back) = sender.send(value) {
-        *slot = Some(back);
-        return GkTlsOutcome::Closed;
+    if let Some(value) = slot.take()
+        && let Err(back) = sender.send(Some(value))
+    {
+        *slot = back;
     }
-    GkTlsOutcome::Sent
 }
 
-/// First send of this thread to this queue: sweep dead queues, create the sender, send.
+/// First send of this thread to this queue: sweep dead queues, create the sender, send. `false` when no sender could
+/// be created.
 #[cold]
 #[inline(never)]
 fn create_and_send<T: Send + 'static>(
     map: &mut SqliteFastU64Map<GkTlsSender>,
-    channel: &GkTreiberChannel<T>,
-    shared: &Arc<GkQueueShared>,
+    state: &GkTxState<T>,
     slot: &mut Option<T>,
     dead: &mut Vec<GkTlsSender>,
-) -> GkTlsOutcome {
+) -> bool {
     // Dead entries leave the map here but are dropped by the caller after the borrow ends: dropping a sender with a
     // closed receiver drops queued messages, and a message's `Drop` may send again on this thread.
     dead.extend(
@@ -258,60 +258,51 @@ fn create_and_send<T: Send + 'static>(
             .map(|(_, entry)| entry),
     );
     // BRANCH: the receiver is gone or the channel has no memory
-    let Ok(mut sender) = channel.sender() else {
-        return GkTlsOutcome::Closed;
+    let Ok(mut sender) = state.channel.sender() else {
+        return false;
     };
-    let outcome = send_with(&mut sender, slot);
+    send_slot(&mut sender, slot);
     map.insert(
-        shared.id,
+        state.shared.id,
         GkTlsSender {
-            shared: shared.clone(),
+            shared: state.shared.clone(),
             sender: Box::new(sender),
         },
     );
-    outcome
+    true
 }
 
 #[inline]
-fn send_treiber<T: Send + 'static>(
-    channel: &GkTreiberChannel<T>,
-    shared: &Arc<GkQueueShared>,
-    value: T,
-) -> Result<(), T> {
-    let id = shared.id;
+fn send_treiber<T: Send + 'static>(state: &GkTxState<T>, value: T) -> Result<(), T> {
     let mut slot = Some(value);
     let mut dead: Vec<GkTlsSender> = Vec::new();
-    let outcome = SENDERS.try_with(|cell| {
+    let handled = SENDERS.try_with(|cell| {
         // BRANCH: the map is borrowed already (a send re-entered from inside a send on this thread)
         let Ok(mut map) = cell.try_borrow_mut() else {
-            return GkTlsOutcome::Unusable;
+            return false;
         };
-        // BRANCH: this thread already has a sender for the queue (the hot path)
-        if let Some(entry) = map.get_mut(&id) {
-            return match entry.sender.downcast_mut::<GkSender<T>>() {
-                Some(sender) => send_with(sender, &mut slot),
-                // BRANCH: ids are unique, so the type always matches
-                None => GkTlsOutcome::Unusable,
-            };
+        let Some(entry) = map.get_mut(&state.shared.id) else {
+            return create_and_send(&mut map, state, &mut slot, &mut dead);
+        };
+        // BRANCH: this thread already has a sender for the queue (the hot path; ids are unique, so the type matches)
+        match entry.sender.downcast_mut::<GkSender<Option<T>>>() {
+            Some(sender) => {
+                send_slot(sender, &mut slot);
+                true
+            }
+            None => false,
         }
-        create_and_send(&mut map, channel, shared, &mut slot, &mut dead)
     });
     // The borrow is over: dead senders may run message destructors now.
     drop(dead);
-    match outcome {
-        // BRANCH: delivered
-        Ok(GkTlsOutcome::Sent) => Ok(()),
-        // BRANCH: the receiver is gone
-        Ok(GkTlsOutcome::Closed) => slot.map_or(Ok(()), Err),
-        // BRANCH: no thread-local sender: use a short-lived one. Dropping it delivers what it sent.
-        Ok(GkTlsOutcome::Unusable) | Err(_) => match slot {
-            Some(value) => match channel.sender() {
-                Ok(mut sender) => sender.send(value),
-                Err(_) => Err(value),
-            },
-            None => Ok(()),
-        },
+    // BRANCH: no thread-local sender: use a short-lived one. Dropping it delivers what it sent.
+    if !matches!(handled, Ok(true))
+        && let Ok(mut sender) = state.channel.sender()
+    {
+        send_slot(&mut sender, &mut slot);
     }
+    // A value still here was refused.
+    slot.map_or(Ok(()), Err)
 }
 
 // ============================================================================
@@ -320,8 +311,7 @@ fn send_treiber<T: Send + 'static>(
 
 /// The producing end of a writer queue: `Clone + Send + Sync`, usable from any thread.
 pub struct GkWriterTx<T: Send + 'static> {
-    channel: GkTreiberChannel<T>,
-    shared: Arc<GkQueueShared>,
+    state: Arc<GkTxState<T>>,
 }
 
 impl<T: Send + 'static> GkWriterTx<T> {
@@ -329,13 +319,13 @@ impl<T: Send + 'static> GkWriterTx<T> {
     /// the receiver is gone (and, for Treiber, when the channel has no memory for a new thread's sender).
     #[inline]
     pub fn send(&self, value: T) -> Result<(), T> {
-        send_treiber(&self.channel, &self.shared, value)
+        send_treiber(&self.state, value)
     }
 
     /// Frees the calling thread's sender (and its slab) for this queue. Messages it already sent are still delivered.
     /// Other threads keep theirs until they exit or sweep. Does nothing when the thread has none.
     pub fn release_thread_sender(&self) {
-        let id = self.shared.id;
+        let id = self.state.shared.id;
         let removed = SENDERS
             .try_with(|cell| {
                 cell.try_borrow_mut()
@@ -355,31 +345,22 @@ impl<T: Send + 'static> GkWriterTx<T> {
 
     /// The unique id of the queue.
     pub fn queue_id(&self) -> u64 {
-        self.shared.id
+        self.state.shared.id
     }
 }
 
 impl<T: Send + 'static> Clone for GkWriterTx<T> {
     fn clone(&self) -> Self {
-        self.shared.senders.fetch_add(1, Ordering::Relaxed);
         Self {
-            channel: self.channel.clone(),
-            shared: self.shared.clone(),
+            state: self.state.clone(),
         }
-    }
-}
-
-impl<T: Send + 'static> Drop for GkWriterTx<T> {
-    fn drop(&mut self) {
-        // Release: everything this handle's thread sent is visible to a receiver that sees the count reach 0.
-        self.shared.senders.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 impl<T: Send + 'static> fmt::Debug for GkWriterTx<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GkWriterTx")
-            .field("queue_id", &self.shared.id)
+            .field("queue_id", &self.queue_id())
             .field("kind", &self.kind())
             .finish()
     }
@@ -391,10 +372,9 @@ impl<T: Send + 'static> fmt::Debug for GkWriterTx<T> {
 
 /// The single receiving end of a writer queue. `Send`, not `Sync`; dropping it closes the queue.
 pub struct GkWriterRx<T: Send + 'static> {
-    receiver: GkReceiver<T>,
-    /// Keeps the raw channel's sender count above 0, so it never reports a disconnect before the first producer
-    /// thread sent. Declared after `receiver`, so it is dropped after it.
-    _keepalive: GkSender<T>,
+    receiver: GkReceiver<Option<T>>,
+    /// The end marker arrived: every [`GkWriterTx`] is gone.
+    ended: bool,
     shared: Arc<GkQueueShared>,
 }
 
@@ -402,22 +382,38 @@ impl<T: Send + 'static> GkWriterRx<T> {
     /// Waits for the next message. [`GkQueueError::DISCONNECTED`] once every [`GkWriterTx`] is dropped and the queue
     /// is empty.
     pub fn recv(&mut self) -> Result<T, GkQueueError> {
-        recv_treiber(&mut self.receiver, &self.shared, None)
+        // BRANCH: still open: sleep until a message or the end marker arrives
+        if !self.ended {
+            match self.receiver.recv()? {
+                Some(value) => return Ok(value),
+                None => self.ended = true,
+            }
+        }
+        self.try_recv().ok_or(GkQueueError::DISCONNECTED)
     }
 
     /// Like [`recv`](Self::recv) but gives up with [`GkQueueError::TIMEOUT`] after `timeout`.
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<T, GkQueueError> {
-        recv_treiber(
-            &mut self.receiver,
-            &self.shared,
-            Some(Instant::now() + timeout),
-        )
+        // BRANCH: still open: sleep until a message, the end marker or the deadline
+        if !self.ended {
+            match self.receiver.recv_timeout(timeout)? {
+                Some(value) => return Ok(value),
+                None => self.ended = true,
+            }
+        }
+        self.try_recv().ok_or(GkQueueError::DISCONNECTED)
     }
 
     /// The next message if one is ready.
     #[inline]
     pub fn try_recv(&mut self) -> Option<T> {
-        self.receiver.try_recv()
+        loop {
+            match self.receiver.try_recv()? {
+                Some(value) => return Some(value),
+                // BRANCH: the end marker, which can overtake other threads' messages: keep looking
+                None => self.ended = true,
+            }
+        }
     }
 
     /// The backend of this queue.
@@ -447,43 +443,6 @@ impl<T: Send + 'static> fmt::Debug for GkWriterRx<T> {
     }
 }
 
-/// Treiber receive: the raw receiver sleeps in slices so it can notice that every [`GkWriterTx`] is gone (the raw
-/// channel only knows its own senders, which live as long as their threads).
-fn recv_treiber<T: Send + 'static>(
-    receiver: &mut GkReceiver<T>,
-    shared: &GkQueueShared,
-    deadline: Option<Instant>,
-) -> Result<T, GkQueueError> {
-    // BRANCH: a message is ready (the hot path, no clock read)
-    if let Some(value) = receiver.try_recv() {
-        return Ok(value);
-    }
-    loop {
-        // BRANCH: every handle is gone; whatever they sent before is visible now
-        if shared.senders.load(Ordering::Acquire) == 0 {
-            return receiver.try_recv().ok_or(GkQueueError::DISCONNECTED);
-        }
-        let slice = match deadline {
-            // BRANCH: no deadline, sleep a whole slice
-            None => TREIBER_DISCONNECT_POLL,
-            Some(deadline) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                // BRANCH: out of time; one last look
-                if left.is_zero() {
-                    return receiver.try_recv().ok_or(GkQueueError::TIMEOUT);
-                }
-                left.min(TREIBER_DISCONNECT_POLL)
-            }
-        };
-        match receiver.recv_timeout(slice) {
-            Ok(value) => return Ok(value),
-            // BRANCH: nothing yet; check the handles and the deadline again
-            Err(GkTreiberChannelError::TIMEOUT) => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-}
-
 // ============================================================================
 // Construction
 // ============================================================================
@@ -500,22 +459,25 @@ pub fn writer_queue<T: Send + 'static>(
     let shared = Arc::new(GkQueueShared {
         id: QUEUE_ID.fetch_add(1, Ordering::Relaxed),
         closed: AtomicBool::new(false),
-        senders: AtomicUsize::new(1),
     });
     let raw = GkTreiberChannelConfig::DEFAULT
         .with_bounded(true)
         .with_slab_nodes(config.capacity.clamp(1, TREIBER_MAX_SLAB_NODES));
-    let channel = GkTreiberChannel::<T>::with_config(raw)?;
-    let keepalive = channel.sender()?;
+    let channel = GkTreiberChannel::<Option<T>>::with_config(raw)?;
+    let closer = channel.sender()?;
     let receiver = channel.receiver()?;
+    let state = GkTxState {
+        channel,
+        shared: shared.clone(),
+        closer,
+    };
     Ok((
         GkWriterTx {
-            channel,
-            shared: shared.clone(),
+            state: Arc::new(state),
         },
         GkWriterRx {
             receiver,
-            _keepalive: keepalive,
+            ended: false,
             shared,
         },
     ))

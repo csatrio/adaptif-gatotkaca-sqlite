@@ -3,9 +3,9 @@
 //! # Moving parts
 //!
 //! - **Submit** ([`GkReaderExecutor::spawn`]): the calling thread owns one [`GkMpmcLane`] per pool, kept in a
-//!   thread-local [`FastU64Map`] keyed by the pool's id and created on the first submit. A submit boxes the job into a
-//!   `GkJobNode`, pushes it on the lane (one `SeqCst` CAS), then does one `SeqCst` read-modify-write on the pool's
-//!   `state` word and, if that shows a sleeping worker, wakes exactly one.
+//!   thread-local [`FastU64Map`] keyed by the pool's id and created on the first submit, with a `GkTreiberPool` of
+//!   job nodes beside it. A submit moves the job into a `GkJobNode`, pushes it on the lane (one `SeqCst` CAS), then
+//!   does a `SeqCst` fence, reads the pool's `state` word and, if that shows a sleeping worker, wakes exactly one.
 //! - **Workers** loop on [`GkTreiberMpmc::try_reap`], run every job of a reaped chain, spin `spin_polls` empty polls
 //!   when the queue runs dry, and only then sleep.
 //! - **Shutdown** sets a flag in `state`, unparks everyone, lets the workers drain what is queued and joins them.
@@ -24,22 +24,21 @@
 //! 5. on waking, clear its bit and remove its sleeper (so the bit and the counter are always the worker's own to
 //!    undo; whoever claims a sleeper only clears the bit), then go back to polling.
 //!
-//! A submitter does: `push` (`SeqCst` CAS), then `state.fetch_add(0, SeqCst)`, and wakes one sleeper if the value it
-//! read has `sleepers > 0`.
+//! A submitter does: `push` (`SeqCst` CAS), `fence(SeqCst)`, then a relaxed load of `state`, and wakes one sleeper if
+//! the value it read has `sleepers > 0`. A submit therefore never writes the shared word's cache line.
 //!
-//! Take any push `P` and any worker `S` going to sleep. Both sit in the single `SeqCst` order. Either `P`'s CAS comes
-//! before `S`'s fence, and then the `has_work` load of step 4 sees the job; or `S`'s fence (and so its step 2) comes
-//! before `P`'s CAS, and then `P`'s RMW on `state`, which comes after the CAS, reads a value that includes `S`'s
-//! registration (RMWs on one word always read the latest write). So `P` sees `sleepers > 0`, and because step 1 comes
-//! before step 2, it finds a bit to claim. Claiming is a CAS that clears the bit; the winner unparks that worker. A
-//! `park`/`unpark` pair cannot lose a wake-up either: `unpark` before `park` leaves a token, so the `park` returns at
-//! once (the price is an occasional spurious wake-up, which is harmless: the worker re-polls and sleeps again).
+//! Take any push `P` and any worker `S` going to sleep. The two fences sit in the single `SeqCst` order. Either `P`'s
+//! fence comes first, and then the `has_work` load of step 4 sees the job; or `S`'s fence comes first, and then `P`'s
+//! load sees `S`'s registration, both the count and the bit. So `P` finds a bit to claim. Claiming is a CAS that clears
+//! the bit; the winner unparks that worker. A `park`/`unpark` pair cannot lose a wake-up either: `unpark` before `park`
+//! leaves a token, so the `park` returns at once (the price is an occasional spurious wake-up, which is harmless: the
+//! worker re-polls and sleeps again).
 //!
 //! Two ways a claim can be "wasted" on a worker that is not really asleep, and why they cost nothing:
 //!
-//! - *The claimed worker is already leaving* (step 5, or its step 4 found work). It is still counted in `state`
-//!   until its own decrement, and `P`'s RMW came before that decrement, so `P`'s job is visible to the worker's next
-//!   poll. Another job in another lane that the worker does not take is covered by the cascade: a worker that gets a
+//! - *The claimed worker is already leaving* (step 5, or its step 4 found work). `P` read it as still counted, so
+//!   `P`'s fence came before its decrement, and the fence that ends step 5 makes `P`'s job visible to its next poll.
+//!   Another job in another lane that the worker does not take is covered by the cascade: a worker that gets a
 //!   chain while `sleepers > 0` and the queue still `has_work()` wakes one more sleeper.
 //! - *Two submitters see the same single sleeper.* The second finds no bit and wakes nobody; the claimed worker is
 //!   awake and polls every lane, so it finds both jobs (or cascades).
@@ -68,9 +67,8 @@
 //!
 //! # Allocation
 //!
-//! A submit allocates the job node (one `Box<GkJobNode>`); the job itself is the caller's `Box<dyn FnOnce>`, so a job
-//! costs two allocations. The lane is taken from the queue without allocating. A single-allocation node would need a
-//! type-erased, variable-sized node (unsafe layout code), which was left out for correctness first.
+//! The job is the caller's `Box<dyn FnOnce>`. Its queue node comes from the submitting thread's `GkTreiberPool`, which
+//! allocates blocks of nodes, so a warm submit allocates nothing beyond the job. A worker's drop sends the node home.
 //!
 //! # Counters
 //!
@@ -84,7 +82,8 @@ use crate::FastU64Map;
 use crate::executor::{GkReadJob, GkReaderExecutor, GkThreadOptions};
 
 use adaptif_gatotkaca_utils::{
-    GkMpmcChain, GkMpmcLane, GkTreiberMpmc, GkTreiberMpmcConfig, TreiberNode,
+    GkMpmcChain, GkMpmcLane, GkPoolBox, GkTreiberMpmc, GkTreiberMpmcConfig, GkTreiberPool,
+    TreiberNode,
 };
 use crossbeam_utils::CachePadded;
 
@@ -92,7 +91,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread;
 use std::time::Duration;
@@ -277,14 +276,14 @@ impl GkReaderPoolConfig {
 
 // ==== Job Node Definition ====
 
-/// One queued job: the intrusive link of the queue and the boxed closure.
+/// One queued job: the intrusive link of the queue and the boxed closure. Always the value of a [`GkPoolBox`].
 struct GkJobNode {
     next: AtomicPtr<GkJobNode>,
-    job: Option<GkReadJob>,
+    job: GkReadJob,
 }
 
 impl TreiberNode for GkJobNode {
-    type Value = Option<GkReadJob>;
+    type Value = GkReadJob;
 
     #[inline(always)]
     fn next(&self) -> &AtomicPtr<Self> {
@@ -295,18 +294,26 @@ impl TreiberNode for GkJobNode {
     fn value(&self) -> &Self::Value {
         &self.job
     }
+
+    /// A job still queued when the queue is dropped: drop it and send its node home.
+    unsafe fn drop_node(ptr: *mut Self) {
+        // BRANCH: a null pointer is ignored
+        if let Some(node) = NonNull::new(ptr) {
+            // Safety: a queued node is the raw pointer of a `GkPoolBox` (see `push`), handed back once.
+            drop(unsafe { GkPoolBox::from_raw(node) });
+        }
+    }
 }
 
-/// Takes the job out of a node the queue handed to us and frees the node.
+/// Takes the job out of a node the queue handed to us and sends the node home.
 ///
 /// # Safety
-/// `node` must come from `Box::into_raw` of a `GkJobNode` in [`GkPoolInner::submit`], and the caller must own it (it was
-/// reaped, drained or never pushed): nothing else may touch it afterwards.
+/// `node` must come from [`GkPoolInner::push`], and the caller must own it (it was reaped or drained): nothing else
+/// may touch it afterwards.
 #[inline]
-unsafe fn open_node(node: NonNull<GkJobNode>) -> Option<GkReadJob> {
+unsafe fn open_node(node: NonNull<GkJobNode>) -> GkReadJob {
     // Safety: forwarded from this function's contract.
-    let node = unsafe { Box::from_raw(node.as_ptr()) };
-    node.job
+    GkPoolBox::into_inner(unsafe { GkPoolBox::from_raw(node) }).job
 }
 
 // ==== Submit-side Lanes Definition ====
@@ -314,6 +321,8 @@ unsafe fn open_node(node: NonNull<GkJobNode>) -> Option<GkReadJob> {
 /// This thread's lane into one pool.
 struct GkLaneEntry {
     lane: GkMpmcLane<GkJobNode>,
+    /// Where this thread's job nodes come from. Nodes still queued outlive the entry.
+    nodes: GkTreiberPool<GkJobNode>,
     /// To tell, when the thread meets a new pool, which entries belong to pools that are gone or shut down.
     owner: Weak<GkPoolInner>,
 }
@@ -334,6 +343,8 @@ struct GkWorkerSlot {
     thread: OnceLock<thread::Thread>,
     /// A `Box<JoinHandle>` for the first `shutdown` to take.
     join: AtomicPtr<thread::JoinHandle<()>>,
+    /// Set once a job on this worker has called `shutdown`. Never cleared.
+    stopping: AtomicBool,
 }
 
 /// Everything the handles and the workers share.
@@ -397,89 +408,72 @@ impl GkPoolInner {
         }
 
         let mut slot = Some(job);
-        let pushed = LANES.try_with(|cell| {
+        // `Err`: this thread's locals are already destroyed. The job stays in `slot`.
+        let _ = LANES.try_with(|cell| {
             let mut lanes = cell.borrow_mut();
-            // BRANCH: this thread already has a lane into this pool
-            if let Some(entry) = lanes.get_mut(&self.id) {
-                return Some(Self::push(entry, &mut slot));
-            }
-            // First submit from this thread: drop lanes of pools that are gone or shut down, then take one.
-            lanes.retain(|_, entry| entry.owner.upgrade().is_some_and(|pool| !pool.is_closed()));
-            // BRANCH: no free lane (TOO_MANY_LANES): the caller keeps the job
-            let lane = self.queue.lane().ok()?;
-            let entry = lanes.entry(self.id).or_insert(GkLaneEntry {
-                lane,
-                owner: self.me.clone(),
-            });
-            Some(Self::push(entry, &mut slot))
-        });
-        let node = match pushed {
-            Ok(Some(node)) => node,
-            // BRANCH: lanes exhausted, or this thread's locals are already destroyed: nothing was queued
-            _ => {
-                self.pending.fetch_sub(1, Ordering::Relaxed);
-                return match slot {
-                    Some(job) => Err(job),
-                    None => Ok(()),
+            // BRANCH: first submit from this thread: drop lanes of pools that are gone or shut down, then take one
+            if !lanes.contains_key(&self.id) {
+                lanes
+                    .retain(|_, entry| entry.owner.upgrade().is_some_and(|pool| !pool.is_closed()));
+                // BRANCH: no free lane (TOO_MANY_LANES): the caller keeps the job
+                let Ok(lane) = self.queue.lane() else {
+                    return;
                 };
+                lanes.insert(
+                    self.id,
+                    GkLaneEntry {
+                        lane,
+                        nodes: GkTreiberPool::new(),
+                        owner: self.me.clone(),
+                    },
+                );
             }
-        };
-
-        // The wake-up handshake: the push above was a SeqCst CAS; this is the SeqCst RMW after it (see module docs).
-        let seen = self.state.fetch_add(0, Ordering::SeqCst);
-        // BRANCH: the pool closed around our push: workers may be gone, so take the job back unless one has it
-        if seen & CLOSED != 0 {
-            return self.take_back(node);
+            if let Some(entry) = lanes.get_mut(&self.id)
+                && let Some(job) = slot.take()
+            {
+                Self::push(entry, job);
+            }
+        });
+        // BRANCH: nothing was queued
+        if let Some(job) = slot {
+            self.pending.fetch_sub(1, Ordering::Relaxed);
+            return Err(job);
         }
-        // BRANCH: at least one registered sleeper: wake one
-        if seen >> 1 > 0 {
+
+        // The wake-up handshake (see module docs): the push was a SeqCst CAS; fence, then look.
+        fence(Ordering::SeqCst);
+        let seen = self.state.load(Ordering::Relaxed);
+        // BRANCH: the pool closed around our push: the workers may be gone, so run what is queued here
+        if seen & CLOSED != 0 {
+            self.run_leftovers();
+        } else if seen >> 1 > 0 {
+            // BRANCH: at least one registered sleeper: wake one
             self.wake_one();
         }
         Ok(())
     }
 
-    /// Boxes the job into a node and pushes it on `entry`'s lane. Returns the node's address (only compared, never
-    /// dereferenced, by the caller).
+    /// Moves the job into a node and pushes it on `entry`'s lane.
     #[inline]
-    fn push(entry: &mut GkLaneEntry, slot: &mut Option<GkReadJob>) -> *mut GkJobNode {
-        let node = Box::into_raw(Box::new(GkJobNode {
+    fn push(entry: &mut GkLaneEntry, job: GkReadJob) {
+        let node = GkJobNode {
             next: AtomicPtr::new(ptr::null_mut()),
-            job: slot.take(),
-        }));
-        // Safety: a fresh node, in no other queue. A node that is never run is freed by `drop_node` (the default,
-        // `Box::from_raw`), which matches the `Box::into_raw` above.
-        unsafe { entry.lane.push(NonNull::new_unchecked(node)) };
-        node
+            job,
+        };
+        // BRANCH: the pool has no memory for another block: a node of its own from the heap
+        let node = entry.nodes.alloc(node).unwrap_or_else(GkPoolBox::new);
+        // Safety: a fresh node, in no other queue. Whoever the queue hands it to turns it back into its box once
+        // (`open_node`, or `drop_node` for a job never run).
+        unsafe { entry.lane.push(GkPoolBox::into_raw(node)) };
     }
 
-    /// The pool closed after we pushed `ours`. Reaps back what is still in this thread's lane: our job is returned
-    /// (`Err`) and older jobs of this thread run inline here. If a worker already took `ours`, it runs it (`Ok`).
-    fn take_back(&self, ours: *mut GkJobNode) -> Result<(), GkReadJob> {
-        let mut taken: Vec<NonNull<GkJobNode>> = Vec::new();
-        let _ = LANES.try_with(|cell| {
-            // BRANCH: our lane is there (we just pushed through it)
-            if let Some(entry) = cell.borrow_mut().get_mut(&self.id) {
-                entry.lane.drain(|node| taken.push(node));
-            }
-        });
-        let mut mine = None;
-        for node in taken {
-            let is_ours = node.as_ptr() == ours;
-            // Safety: drained from the lane, so ours; every node in it came from `push`.
-            let job = unsafe { open_node(node) };
+    /// Runs every job no worker has taken, on this thread. For a closed pool.
+    fn run_leftovers(&self) {
+        self.queue.drain(|node| {
             self.pending.fetch_sub(1, Ordering::Relaxed);
-            // BRANCH: our own job goes back to the caller; the others were accepted earlier and must still run
-            match job {
-                Some(job) if is_ours => mine = Some(job),
-                Some(job) => Self::run(job),
-                None => {}
-            }
-        }
-        // BRANCH: a worker (or the shutdown's final drain) already took it
-        match mine {
-            Some(job) => Err(job),
-            None => Ok(()),
-        }
+            // Safety: drained from the queue, so ours.
+            Self::run(unsafe { open_node(node) });
+        });
     }
 
     /// Claims one registered sleeper (clears its bit) and unparks it. Lock-free; the lowest worker index first, so a
@@ -519,7 +513,7 @@ impl GkPoolInner {
 
     // ---- workers ----
 
-    fn worker_main(self: Arc<Self>, index: usize) {
+    fn worker_main(&self, index: usize) {
         // Before the first registration, so a claimed bit always has a thread behind it.
         let _ = self.workers[index].thread.set(thread::current());
         let mut after_timed_sleep = false;
@@ -545,6 +539,8 @@ impl GkPoolInner {
             let closed = self.state.load(Ordering::SeqCst) & CLOSED != 0;
             // BRANCH: closed: one last reap, then leave
             if closed {
+                // Pairs with the fence of a submitter that did not see CLOSED: its job is visible to this reap.
+                fence(Ordering::SeqCst);
                 // BRANCH: a late chain
                 if let Some(chain) = self.queue.try_reap() {
                     self.run_chain(chain, false);
@@ -554,7 +550,6 @@ impl GkPoolInner {
             }
             after_timed_sleep = self.sleep(index);
         }
-        self.live.fetch_sub(1, Ordering::Release);
     }
 
     /// Runs the jobs of one reaped chain.
@@ -580,10 +575,7 @@ impl GkPoolInner {
             } else {
                 taken += 1;
             }
-            // BRANCH: always set; the option only exists so the job can be moved out of the node
-            if let Some(job) = job {
-                Self::run(job);
-            }
+            Self::run(job);
         }
         // BRANCH: unbounded queue: one subtract for the whole chain
         if taken > 0 {
@@ -612,52 +604,69 @@ impl GkPoolInner {
         // The bit may already be cleared by whoever claimed us; the counter is always ours to undo.
         word.fetch_and(!bit, Ordering::SeqCst);
         self.state.fetch_sub(SLEEPER, Ordering::SeqCst);
+        // Pairs with the fence of a submitter that still counted us (see module docs).
+        fence(Ordering::SeqCst);
         timed
     }
 
     // ---- shutdown ----
 
     /// Closes the pool, wakes and joins the workers, and runs what they left behind. Idempotent.
+    ///
+    /// Called by a job of this pool, it cannot wait for its own worker, nor for another whose job is shutting the pool
+    /// down too (the two would wait for each other). It waits for the rest, and leaves what is still queued to the
+    /// worker loops.
     fn shutdown(&self) {
         self.state.fetch_or(CLOSED, Ordering::SeqCst);
-        // Pairs with the SeqCst RMW + fence in `sleep` and the `OnceLock` set of a starting worker: a worker either
-        // sees CLOSED before it parks or has its thread visible here.
+        // Pairs with the SeqCst RMW + fence in `sleep`, the fence in `submit` and the `OnceLock` set of a starting
+        // worker: a worker either sees CLOSED before it parks or has its thread visible here.
         fence(Ordering::SeqCst);
         let me = thread::current().id();
-        let mut on_worker = false;
+        // The worker whose job called this, if one did.
+        let caller = self
+            .workers
+            .iter()
+            .find(|slot| slot.thread.get().is_some_and(|thread| thread.id() == me));
+        // BRANCH: say so before looking at the others. Of two workers here at once, at least one then sees the other
+        // (both accesses are SeqCst), and a worker only joins one that did not say so before it looked: no cycle.
+        if let Some(slot) = caller {
+            slot.stopping.store(true, Ordering::SeqCst);
+        }
+        let skipped =
+            |slot: &GkWorkerSlot| caller.is_some() && slot.stopping.load(Ordering::SeqCst);
         for slot in self.workers.iter() {
-            // BRANCH: this is a worker thread (a job dropped the last handle): it cannot join itself
+            // BRANCH: the worker has started
             if let Some(thread) = slot.thread.get() {
-                on_worker |= thread.id() == me;
                 thread.unpark();
             }
         }
         for slot in self.workers.iter() {
+            // BRANCH: leave its handle for a shutdown from outside the pool
+            if skipped(slot) {
+                continue;
+            }
             let handle = slot.join.swap(ptr::null_mut(), Ordering::AcqRel);
             // BRANCH: the first shutdown takes the handle
             if !handle.is_null() {
                 // Safety: stored by `GkReaderPool::new` from `Box::into_raw`, and the swap made us its only owner.
                 let handle = unsafe { Box::from_raw(handle) };
-                // BRANCH: never join ourselves
+                // BRANCH: never join ourselves (a start hook runs before the worker knows its thread)
                 if handle.thread().id() != me {
                     let _ = handle.join();
                 }
             }
         }
-        // Another shutdown may have taken the handles; wait until the workers have all exited.
-        let own = usize::from(on_worker);
-        while self.live.load(Ordering::Acquire) > own {
+        // Another shutdown may have taken the handles; wait until those workers have exited.
+        while self.live.load(Ordering::Acquire)
+            > self.workers.iter().filter(|slot| skipped(slot)).count()
+        {
             thread::sleep(Duration::from_micros(50));
         }
-        // Nothing should be left, but a late push may have slipped past the workers' last reap: run it here.
-        self.queue.drain(|node| {
-            self.pending.fetch_sub(1, Ordering::Relaxed);
-            // Safety: drained from the queue, so ours.
-            // BRANCH: always set
-            if let Some(job) = unsafe { open_node(node) } {
-                Self::run(job);
-            }
-        });
+        // BRANCH: from outside the pool, run what a late push left behind. Not from a job: running a job inside a job
+        // would borrow this thread's reader connection a second time.
+        if caller.is_none() {
+            self.run_leftovers();
+        }
     }
 }
 
@@ -665,12 +674,21 @@ impl Drop for GkPoolInner {
     fn drop(&mut self) {
         for slot in self.workers.iter_mut() {
             let handle = *slot.join.get_mut();
-            // BRANCH: a handle nobody joined (the pool was dropped without a shutdown, which cannot normally happen)
+            // BRANCH: never joined, because only jobs of the pool shut it down: detach the thread
             if !handle.is_null() {
                 // Safety: from `Box::into_raw`, and `&mut self` makes us the only owner.
                 drop(unsafe { Box::from_raw(handle) });
             }
         }
+    }
+}
+
+/// Counts a worker out when its thread ends, also when a start hook panics before the worker ran.
+struct GkLiveWorker(Arc<GkPoolInner>);
+
+impl Drop for GkLiveWorker {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -712,6 +730,7 @@ impl GkReaderPool {
                 .map(|_| GkWorkerSlot {
                     thread: OnceLock::new(),
                     join: AtomicPtr::new(ptr::null_mut()),
+                    stopping: AtomicBool::new(false),
                 })
                 .collect(),
             threads,
@@ -727,10 +746,10 @@ impl GkReaderPool {
         });
         for index in 0..threads {
             inner.live.fetch_add(1, Ordering::Relaxed);
-            let worker = Arc::clone(&inner);
+            let worker = GkLiveWorker(Arc::clone(&inner));
             match config
                 .thread
-                .spawn_thread(index, move || worker.worker_main(index))
+                .spawn_thread(index, move || worker.0.worker_main(index))
             {
                 Ok(handle) => {
                     let handle = Box::into_raw(Box::new(handle));
@@ -738,7 +757,6 @@ impl GkReaderPool {
                 }
                 // BRANCH: the OS refused a thread: stop the ones already running
                 Err(_) => {
-                    inner.live.fetch_sub(1, Ordering::Relaxed);
                     inner.shutdown();
                     return Err(GkReaderPoolError::SPAWN_FAILED);
                 }
@@ -764,7 +782,11 @@ impl GkReaderPool {
     }
 
     /// Stops accepting jobs, lets the workers run everything already queued, and joins them. Idempotent; callable from
-    /// any handle. Called from inside a job (a worker thread), it does not wait for that worker itself.
+    /// any handle.
+    ///
+    /// Called from inside a job of this pool, it does not wait for that worker, nor for other workers whose jobs are
+    /// also shutting the pool down, so jobs still queued may run after it returns. Two pools whose jobs shut each other
+    /// down still deadlock.
     pub fn shutdown(&self) {
         self.inner.shutdown();
     }

@@ -852,3 +852,70 @@ fn bench_throughput_and_latency() {
         );
     }
 }
+
+#[test]
+fn shutdown_returns_when_the_start_hook_panicked() {
+    let config = GkReaderPoolConfig::default()
+        .with_threads(2)
+        .with_thread(GkThreadOptions::default().on_start(Arc::new(|_| panic!("start hook"))));
+    let pool = GkReaderPool::new(config).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        pool.shutdown();
+        done_tx.send(()).unwrap();
+    });
+    done_rx.recv_timeout(LIMIT).expect("shutdown hung");
+}
+
+#[test]
+fn jobs_that_shut_their_pool_down_at_the_same_time_do_not_deadlock() {
+    const WORKERS: usize = 3;
+    for round in 0..50 {
+        let pool = pool_with(WORKERS);
+        let together = Arc::new(Barrier::new(WORKERS));
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..WORKERS {
+            let (inner, together, tx) = (pool.clone(), together.clone(), tx.clone());
+            let job: GkReadJob = Box::new(move || {
+                together.wait();
+                inner.shutdown();
+                tx.send(()).unwrap();
+            });
+            assert!(pool.spawn(job).is_ok());
+        }
+        for _ in 0..WORKERS {
+            // BRANCH: hung; leak the pool so that the failure is reported instead of its drop hanging too
+            if rx.recv_timeout(LIMIT).is_err() {
+                std::mem::forget(pool);
+                panic!("shutdown from the workers hung in round {round}");
+            }
+        }
+        pool.shutdown();
+    }
+}
+
+#[test]
+fn a_job_queued_behind_a_shutting_down_job_runs_after_it_not_inside_it() {
+    let pool = pool_with(1);
+    let inner = pool.clone();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (tx, rx) = mpsc::channel();
+    let in_first = Arc::new(AtomicBool::new(false));
+    let (flag, report) = (in_first.clone(), tx.clone());
+    let first: GkReadJob = Box::new(move || {
+        go_rx.recv().unwrap();
+        flag.store(true, Ordering::SeqCst);
+        inner.shutdown();
+        flag.store(false, Ordering::SeqCst);
+        report.send("first").unwrap();
+    });
+    let second: GkReadJob = Box::new(move || {
+        let nested = in_first.load(Ordering::SeqCst);
+        tx.send(if nested { "nested" } else { "second" }).unwrap();
+    });
+    assert!(pool.spawn(first).is_ok());
+    assert!(pool.spawn(second).is_ok());
+    go_tx.send(()).unwrap();
+    assert_eq!(rx.recv_timeout(LIMIT), Ok("first"));
+    assert_eq!(rx.recv_timeout(LIMIT), Ok("second"));
+}

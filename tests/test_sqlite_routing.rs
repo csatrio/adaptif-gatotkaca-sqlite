@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 fn create_temp_db_path(prefix: &str) -> PathBuf {
@@ -463,50 +463,6 @@ fn test_11_shutdown_flushes_all_queued_writes() {
         .expect("count");
 
     assert_eq!(actual, count as i64);
-    cleanup_temp_db(&db_path);
-}
-
-/// Test 12: Read with unsatisfiable token falls back to writer after deadline without hanging.
-#[test]
-fn test_12_unsatisfiable_token_fallback_without_hang() {
-    let db_path = create_temp_db_path("t12");
-    let path_str = db_path.to_str().unwrap();
-
-    let mut config = GkSqliteConfig::default();
-    config.read_timeout = Duration::from_millis(5); // 5ms deadline
-    let db = GkSqliteDb::open(path_str, config).expect("open db");
-
-    db.execute(
-        "CREATE TABLE token_test (id INTEGER PRIMARY KEY, name TEXT);",
-        (),
-    )
-    .expect("create table");
-    db.execute(
-        "INSERT INTO token_test (name) VALUES ('fallback_success');",
-        (),
-    )
-    .expect("insert");
-
-    // Manually force thread's last token to an unsatisfiable sequence in the distant future
-    adaptif_gatotkaca_sqlite::set_last_token(db.id(), 9_999_999);
-
-    let start = Instant::now();
-    // Query should spin until 5ms timeout, then fall back to writer connection without hanging!
-    let name: String = db
-        .query_row("SELECT name FROM token_test WHERE id = 1;", (), |r| {
-            r.get(0)
-        })
-        .expect("fallback query to writer");
-
-    let elapsed = start.elapsed();
-    assert_eq!(name, "fallback_success");
-    // Verify it didn't hang indefinitely (should take around 5-50ms)
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "Query took too long: {:?}",
-        elapsed
-    );
-
     cleanup_temp_db(&db_path);
 }
 

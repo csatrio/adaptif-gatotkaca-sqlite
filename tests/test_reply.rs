@@ -141,7 +141,6 @@ fn value_sent_before_wait() {
     bounded(LIMIT, || {
         let (tx, rx) = reply_channel::<u64>();
         tx.send(7);
-        assert!(rx.is_ready());
         assert_eq!(rx.wait(), Ok(7));
     });
 }
@@ -163,7 +162,6 @@ fn sender_dropped_before_wait() {
     bounded(LIMIT, || {
         let (tx, rx) = reply_channel::<u32>();
         drop(tx);
-        assert!(rx.is_ready());
         assert_eq!(rx.wait(), Err(GkReplyError::DISCONNECTED));
     });
 }
@@ -241,13 +239,10 @@ fn wait_timeout_then_late_sender_drop_is_quiet() {
 fn try_take_states() {
     bounded(LIMIT, || {
         let (tx, mut rx) = reply_channel::<u32>();
-        assert!(!rx.is_ready());
         assert_eq!(rx.try_take(), Ok(None));
         assert_eq!(rx.try_take(), Ok(None));
         tx.send(5);
-        assert!(rx.is_ready());
         assert_eq!(rx.try_take(), Ok(Some(5)));
-        assert!(!rx.is_ready());
         assert_eq!(rx.try_take(), Err(GkReplyError::DISCONNECTED));
 
         let (tx, mut rx) = reply_channel::<u32>();

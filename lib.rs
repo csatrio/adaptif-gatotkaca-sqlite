@@ -39,7 +39,7 @@ pub use writer::*;
 
 use queue::{GkWriterQueueConfig, GkWriterTx};
 use reply::reply_channel;
-use rusqlite::{Row, types::ValueRef};
+use rusqlite::Row;
 use smallvec::SmallVec;
 use std::{
     sync::Arc,
@@ -208,26 +208,13 @@ impl GkSqliteDb {
                 })
             })
         } else {
-            let (reply_tx, reply_rx) = reply_channel();
             let cmd = GkSqliteWriteCommand::Execute {
                 sql: GkSqlText::from_copy(sql),
                 params: params_vec,
             };
-
             self.inner
                 .writer
-                .sender()
-                .send(GkSqliteMsg::Write {
-                    cmd,
-                    reply: reply_tx,
-                })
-                .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-
-            let outcome = reply_rx
-                .wait()
-                .map_err(|_| GkSqliteErrorEnum::WriterDead)??;
-            set_last_token(self.inner.id, outcome.seq);
-            Ok(outcome)
+                .call(|reply| GkSqliteMsg::Write { cmd, reply })
         }
     }
 
@@ -250,30 +237,17 @@ impl GkSqliteDb {
                 })
             })
         } else {
-            let (reply_tx, reply_rx) = reply_channel();
             let cmd = GkSqliteWriteCommand::ExecuteBatch {
                 sql: GkSqlText::from_copy(sql),
             };
-
             self.inner
                 .writer
-                .sender()
-                .send(GkSqliteMsg::Write {
-                    cmd,
-                    reply: reply_tx,
-                })
-                .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-
-            let outcome = reply_rx
-                .wait()
-                .map_err(|_| GkSqliteErrorEnum::WriterDead)??;
-            set_last_token(self.inner.id, outcome.seq);
-            Ok(outcome)
+                .call(|reply| GkSqliteMsg::Write { cmd, reply })
         }
     }
 
     /// Executes a read query expecting a single row on a thread-local reader connection.
-    /// If read-your-writes token is not satisfied within deadline, falls back to writer thread.
+    /// A write this thread was acknowledged for is already committed, so the read sees it.
     pub fn query_row<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteErrorEnum>
     where
         P: Into<GkSqliteParams> + Clone,
@@ -284,20 +258,7 @@ impl GkSqliteDb {
 
         if !is_readonly {
             // Write statement returning data (e.g. INSERT ... RETURNING) -> route to writer
-            return self.query_row_fallback(sql, params.into(), f);
-        }
-
-        let min_seq = get_last_token(self.inner.id);
-
-        // Check if token deadline is satisfied
-        if min_seq > 0
-            && !self
-                .inner
-                .committed
-                .wait_for(min_seq, self.inner.config.read_timeout)
-        {
-            // Read fallback to writer thread
-            return self.query_row_fallback(sql, params.into(), f);
+            return self.query_row_on_writer(sql, params.into(), f);
         }
 
         // Execute directly on thread-local reader connection
@@ -326,18 +287,7 @@ impl GkSqliteDb {
         let is_readonly = self.classify_statement(sql)?;
 
         if !is_readonly {
-            return self.query_map_fallback(sql, params.into(), f);
-        }
-
-        let min_seq = get_last_token(self.inner.id);
-
-        if min_seq > 0
-            && !self
-                .inner
-                .committed
-                .wait_for(min_seq, self.inner.config.read_timeout)
-        {
-            return self.query_map_fallback(sql, params.into(), f);
+            return self.query_map_on_writer(sql, params.into(), f);
         }
 
         self.inner.with_reader(|conn| {
@@ -351,7 +301,7 @@ impl GkSqliteDb {
         })
     }
 
-    fn query_row_fallback<T, F>(
+    fn query_row_on_writer<T, F>(
         &self,
         sql: &str,
         params: GkSqliteParams,
@@ -360,24 +310,14 @@ impl GkSqliteDb {
     where
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
-        let (reply_tx, reply_rx) = reply_channel();
         let cmd = GkSqliteReadCommand::QueryRow {
             sql: GkSqlText::from_copy(sql),
             params,
         };
-
-        self.inner
+        let records = self
+            .inner
             .writer
-            .sender()
-            .send(GkSqliteMsg::ReadFallback {
-                cmd,
-                reply: reply_tx,
-            })
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-
-        let records = reply_rx
-            .wait()
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)??;
+            .call(|reply| GkSqliteMsg::ReadFallback { cmd, reply })?;
         let record = records
             .into_iter()
             .next()
@@ -421,7 +361,7 @@ impl GkSqliteDb {
         })
     }
 
-    fn query_map_fallback<T, F>(
+    fn query_map_on_writer<T, F>(
         &self,
         sql: &str,
         params: GkSqliteParams,
@@ -430,24 +370,14 @@ impl GkSqliteDb {
     where
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
     {
-        let (reply_tx, reply_rx) = reply_channel();
         let cmd = GkSqliteReadCommand::QueryAll {
             sql: GkSqlText::from_copy(sql),
             params,
         };
-
-        self.inner
+        let records = self
+            .inner
             .writer
-            .sender()
-            .send(GkSqliteMsg::ReadFallback {
-                cmd,
-                reply: reply_tx,
-            })
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-
-        let records = reply_rx
-            .wait()
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)??;
+            .call(|reply| GkSqliteMsg::ReadFallback { cmd, reply })?;
         if records.is_empty() {
             return Ok(Vec::new());
         }
@@ -480,55 +410,23 @@ impl GkSqliteDb {
     }
 
     /// Executes a read query returning concrete row records.
-    /// If read-your-writes token is not satisfied within deadline, falls back to writer thread.
     pub fn query_records(
         &self,
         sql: &str,
         params: impl Into<GkSqliteParams>,
     ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum> {
         let params_val = params.into();
-        let is_readonly = self.classify_statement(sql)?;
 
         // BRANCH: Write statement returning data (e.g. INSERT RETURNING) routes to writer
-        if !is_readonly {
-            let (reply_tx, reply_rx) = reply_channel();
+        if !self.classify_statement(sql)? {
             let cmd = GkSqliteReadCommand::QueryAll {
                 sql: GkSqlText::from_copy(sql),
                 params: params_val,
             };
-            self.inner
-                .writer
-                .sender()
-                .send(GkSqliteMsg::ReadFallback {
-                    cmd,
-                    reply: reply_tx,
-                })
-                .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-            return reply_rx.wait().map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-        }
-
-        let min_seq = get_last_token(self.inner.id);
-        // BRANCH: Check if token deadline is satisfied, fallback to writer if deadline exceeded
-        if min_seq > 0
-            && !self
+            return self
                 .inner
-                .committed
-                .wait_for(min_seq, self.inner.config.read_timeout)
-        {
-            let (reply_tx, reply_rx) = reply_channel();
-            let cmd = GkSqliteReadCommand::QueryAll {
-                sql: GkSqlText::from_copy(sql),
-                params: params_val,
-            };
-            self.inner
                 .writer
-                .sender()
-                .send(GkSqliteMsg::ReadFallback {
-                    cmd,
-                    reply: reply_tx,
-                })
-                .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-            return reply_rx.wait().map_err(|_| GkSqliteErrorEnum::WriterDead)?;
+                .call(|reply| GkSqliteMsg::ReadFallback { cmd, reply });
         }
 
         // BRANCH: Execute directly on thread-local reader connection
@@ -551,9 +449,7 @@ impl GkSqliteDb {
         R: Send + 'static,
     {
         let (res_tx, res_rx) = reply_channel();
-        let (reply_tx, reply_rx) = reply_channel();
-
-        let closure_box = Box::new(move |conn: &mut rusqlite::Connection| {
+        let closure = Box::new(move |conn: &mut rusqlite::Connection| {
             let res = f(conn)?;
             res_tx.send(res);
             Ok(())
@@ -561,29 +457,14 @@ impl GkSqliteDb {
 
         self.inner
             .writer
-            .sender()
-            .send(GkSqliteMsg::TransactionClosure {
-                closure: closure_box,
-                reply: reply_tx,
-            })
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-
-        let outcome = reply_rx
-            .wait()
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)??;
-        set_last_token(self.inner.id, outcome.seq);
-        let ret = res_rx.wait().map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-        Ok(ret)
+            .call(|reply| GkSqliteMsg::TransactionClosure { closure, reply })?;
+        res_rx.wait().map_err(|_| GkSqliteErrorEnum::WriterDead)
     }
 
     pub fn begin_session(&self) -> Result<u64, GkSqliteErrorEnum> {
-        let (reply_tx, reply_rx) = reply_channel();
         self.inner
             .writer
-            .sender()
-            .send(GkSqliteMsg::BeginSession { reply: reply_tx })
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-        reply_rx.wait().map_err(|_| GkSqliteErrorEnum::WriterDead)?
+            .call(|reply| GkSqliteMsg::BeginSession { reply })
     }
 
     pub fn session_execute(
@@ -592,25 +473,15 @@ impl GkSqliteDb {
         sql: &str,
         params: impl Into<GkSqliteParams>,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
-        let (reply_tx, reply_rx) = reply_channel();
         let cmd = GkSqliteWriteCommand::Execute {
             sql: GkSqlText::from_copy(sql),
             params: params.into(),
         };
-        self.inner
-            .writer
-            .sender()
-            .send(GkSqliteMsg::SessionExecute {
-                session_id,
-                cmd,
-                reply: reply_tx,
-            })
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-        let outcome = reply_rx
-            .wait()
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)??;
-        set_last_token(self.inner.id, outcome.seq);
-        Ok(outcome)
+        self.inner.writer.call(|reply| GkSqliteMsg::SessionExecute {
+            session_id,
+            cmd,
+            reply,
+        })
     }
 
     pub fn session_execute_insert(
@@ -628,24 +499,14 @@ impl GkSqliteDb {
         session_id: u64,
         sql: &str,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
-        let (reply_tx, reply_rx) = reply_channel();
         let cmd = GkSqliteWriteCommand::ExecuteBatch {
             sql: GkSqlText::from_copy(sql),
         };
-        self.inner
-            .writer
-            .sender()
-            .send(GkSqliteMsg::SessionExecute {
-                session_id,
-                cmd,
-                reply: reply_tx,
-            })
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-        let outcome = reply_rx
-            .wait()
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)??;
-        set_last_token(self.inner.id, outcome.seq);
-        Ok(outcome)
+        self.inner.writer.call(|reply| GkSqliteMsg::SessionExecute {
+            session_id,
+            cmd,
+            reply,
+        })
     }
 
     pub fn session_query_map<T, P, F>(
@@ -659,23 +520,15 @@ impl GkSqliteDb {
         P: Into<GkSqliteParams> + Clone,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
     {
-        let (reply_tx, reply_rx) = reply_channel();
         let cmd = GkSqliteReadCommand::QueryAll {
             sql: GkSqlText::from_copy(sql),
             params: params.into(),
         };
-        self.inner
-            .writer
-            .sender()
-            .send(GkSqliteMsg::SessionQuery {
-                session_id,
-                cmd,
-                reply: reply_tx,
-            })
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-        let records = reply_rx
-            .wait()
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)??;
+        let records = self.inner.writer.call(|reply| GkSqliteMsg::SessionQuery {
+            session_id,
+            cmd,
+            reply,
+        })?;
         if records.is_empty() {
             return Ok(Vec::new());
         }
@@ -711,21 +564,15 @@ impl GkSqliteDb {
         sql: &str,
         params: impl Into<GkSqliteParams>,
     ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum> {
-        let (reply_tx, reply_rx) = reply_channel();
         let cmd = GkSqliteReadCommand::QueryAll {
             sql: GkSqlText::from_copy(sql),
             params: params.into(),
         };
-        self.inner
-            .writer
-            .sender()
-            .send(GkSqliteMsg::SessionQuery {
-                session_id,
-                cmd,
-                reply: reply_tx,
-            })
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-        reply_rx.wait().map_err(|_| GkSqliteErrorEnum::WriterDead)?
+        self.inner.writer.call(|reply| GkSqliteMsg::SessionQuery {
+            session_id,
+            cmd,
+            reply,
+        })
     }
 
     pub fn session_query_row<T, P, F>(
@@ -739,23 +586,15 @@ impl GkSqliteDb {
         P: Into<GkSqliteParams> + Clone,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
-        let (reply_tx, reply_rx) = reply_channel();
         let cmd = GkSqliteReadCommand::QueryRow {
             sql: GkSqlText::from_copy(sql),
             params: params.into(),
         };
-        self.inner
-            .writer
-            .sender()
-            .send(GkSqliteMsg::SessionQuery {
-                session_id,
-                cmd,
-                reply: reply_tx,
-            })
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-        let records = reply_rx
-            .wait()
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)??;
+        let records = self.inner.writer.call(|reply| GkSqliteMsg::SessionQuery {
+            session_id,
+            cmd,
+            reply,
+        })?;
         let record = records
             .into_iter()
             .next()
@@ -801,17 +640,13 @@ impl GkSqliteDb {
         session_id: u64,
         action: GkSavepointAction,
     ) -> Result<(), GkSqliteErrorEnum> {
-        let (reply_tx, reply_rx) = reply_channel();
         self.inner
             .writer
-            .sender()
-            .send(GkSqliteMsg::SessionSavepoint {
+            .call(|reply| GkSqliteMsg::SessionSavepoint {
                 session_id,
                 action,
-                reply: reply_tx,
+                reply,
             })
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-        reply_rx.wait().map_err(|_| GkSqliteErrorEnum::WriterDead)?
     }
 
     pub fn end_session(
@@ -819,21 +654,11 @@ impl GkSqliteDb {
         session_id: u64,
         commit: bool,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
-        let (reply_tx, reply_rx) = reply_channel();
-        self.inner
-            .writer
-            .sender()
-            .send(GkSqliteMsg::EndSession {
-                session_id,
-                commit,
-                reply: Some(reply_tx),
-            })
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-        let outcome = reply_rx
-            .wait()
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)??;
-        set_last_token(self.inner.id, outcome.seq);
-        Ok(outcome)
+        self.inner.writer.call(|reply| GkSqliteMsg::EndSession {
+            session_id,
+            commit,
+            reply: Some(reply),
+        })
     }
 
     pub fn execute_insert(
@@ -850,7 +675,6 @@ impl GkSqliteDb {
         sql: &str,
         params_vec: Vec<GkSqliteParams>,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
-        let (reply_tx, reply_rx) = reply_channel();
         let sql_arc = GkSqlText::from_copy(sql);
         let statements = params_vec
             .into_iter()
@@ -859,17 +683,7 @@ impl GkSqliteDb {
         let cmd = GkSqliteWriteCommand::TransactionStatements { statements };
         self.inner
             .writer
-            .sender()
-            .send(GkSqliteMsg::Write {
-                cmd,
-                reply: reply_tx,
-            })
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-        let outcome = reply_rx
-            .wait()
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)??;
-        set_last_token(self.inner.id, outcome.seq);
-        Ok(outcome)
+            .call(|reply| GkSqliteMsg::Write { cmd, reply })
     }
 
     #[inline(always)]
@@ -912,21 +726,7 @@ pub(crate) fn records_from_conn(
     while let Some(row) = rows.next()? {
         let mut values = SmallVec::with_capacity(col_count);
         for i in 0..col_count {
-            let val = match row.get_ref(i)? {
-                // BRANCH: Null value
-                ValueRef::Null => GkSqliteValue::Null,
-                // BRANCH: Integer value
-                ValueRef::Integer(n) => GkSqliteValue::Integer(n),
-                // BRANCH: Real float value
-                ValueRef::Real(r) => GkSqliteValue::Real(r),
-                // BRANCH: Text string value
-                ValueRef::Text(t) => {
-                    let s = std::str::from_utf8(t).unwrap_or("");
-                    GkSqliteValue::Text(GkCompactStr::new(s))
-                }
-                // BRANCH: Blob bytes value
-                ValueRef::Blob(b) => GkSqliteValue::Blob(SmallVec::from_slice(b)),
-            };
+            let val = sql_value_from_ref(row.get_ref(i)?)?;
             values.push(val);
         }
         results.push(GkSqliteRowRecord {

@@ -574,3 +574,115 @@ fn writes_queued_behind_an_open_session_are_answered_when_the_db_closes() {
     assert!(result.is_err());
     let _ = session;
 }
+
+/// One row with id 1, for statements that collide with it.
+fn open_seeded() -> (tempfile::TempDir, GkSqliteDb) {
+    let (dir, db) = open_with(GkSqliteConfig::default());
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    (dir, db)
+}
+
+fn ids(db: &GkSqliteDb) -> Vec<i64> {
+    db.query_map("SELECT id FROM t ORDER BY id", (), |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn a_write_is_not_reported_failed_after_an_earlier_one_rolled_the_batch_back() {
+    let (_dir, db) = open_seeded();
+    // Hold the writer in a closure so the three writes below queue up and share one batch.
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = db.clone();
+    let holding = thread::spawn(move || {
+        holder.transaction(move |_| {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        })
+    });
+    started_rx.recv().unwrap();
+    let before = db.execute_async("INSERT INTO t VALUES (2)", ());
+    let rolling_back = db.execute_async("INSERT OR ROLLBACK INTO t VALUES (1)", ());
+    let after = db.execute_async("INSERT INTO t VALUES (3)", ());
+    release_tx.send(()).unwrap();
+    holding.join().unwrap().unwrap();
+
+    assert!(block_on(before).is_err(), "rolled back with the batch");
+    assert!(block_on(rolling_back).is_err());
+    assert!(block_on(after).is_ok(), "ran in a new transaction");
+    assert_eq!(ids(&db), [1, 3]);
+}
+
+#[test]
+fn a_session_ends_when_sqlite_rolls_its_transaction_back() {
+    let (_dir, db) = open_seeded();
+    let session = db.begin_session().unwrap();
+    db.session_execute(session, "INSERT INTO t VALUES (2)", ())
+        .unwrap();
+    assert!(
+        db.session_execute(session, "INSERT OR ROLLBACK INTO t VALUES (1)", ())
+            .is_err()
+    );
+    // Without a transaction this would be committed on its own.
+    assert!(matches!(
+        db.session_execute(session, "INSERT INTO t VALUES (3)", ()),
+        Err(GkSqliteErrorEnum::InvalidInput(_))
+    ));
+    db.execute("INSERT INTO t VALUES (4)", ()).unwrap();
+    assert_eq!(ids(&db), [1, 4]);
+}
+
+#[test]
+fn plain_reads_do_not_see_an_open_session() {
+    let (_dir, db) = open_seeded();
+    let session = db.begin_session().unwrap();
+    db.session_execute(session, "INSERT INTO t VALUES (2)", ())
+        .unwrap();
+    assert_eq!(ids(&db), [1]);
+    db.end_session(session, true).unwrap();
+    assert_eq!(ids(&db), [1, 2]);
+}
+
+#[test]
+fn text_that_is_not_utf8_is_an_error_not_an_empty_string() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    let sql = "SELECT CAST(x'ff' AS TEXT)";
+    assert!(db.query_records(sql, ()).is_err());
+    assert!(block_on(db.query_records_async(sql, ())).is_err());
+}
+
+#[test]
+fn a_returning_write_waits_for_an_open_session_instead_of_joining_it() {
+    for commit in [false, true] {
+        let (_dir, db) = open_seeded();
+        let session = db.begin_session().unwrap();
+        // Both arrive while the session holds the writer, and keep their order.
+        let plain = db.execute_async("INSERT INTO t VALUES (2)", ());
+        let returning = db.query_records_async("INSERT INTO t VALUES (3) RETURNING id", ());
+        db.end_session(session, commit).unwrap();
+        block_on(plain).unwrap();
+        assert_eq!(
+            block_on(returning).unwrap()[0].values[0],
+            GkSqliteValue::Integer(3)
+        );
+        assert_eq!(ids(&db), [1, 2, 3], "commit = {commit}");
+    }
+}
+
+#[test]
+fn a_pragma_read_does_not_wait_for_an_open_session() {
+    let (_dir, db) = open_seeded();
+    let session = db.begin_session().unwrap();
+    // The router sends these to the writer. They write nothing, so the session's own thread must not block on them.
+    for sql in [
+        "PRAGMA user_version",
+        "PRAGMA synchronous",
+        "PRAGMA journal_mode;",
+    ] {
+        db.query_records(sql, ()).unwrap();
+    }
+    db.end_session(session, true).unwrap();
+}

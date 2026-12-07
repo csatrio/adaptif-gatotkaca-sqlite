@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+Moves to the oneshot, node pool and wake-up handshake of `adaptif-gatotkaca-utils` 0.18.1.
+
+### Breaking
+- `GkSqliteConfig::read_timeout`, the builder's `read_timeout`, `GkSqliteCommitCounter::wait_for`, `get_last_token` and `set_last_token` are gone. The writer publishes the commit before it replies, so an acknowledged write was always visible already and the wait never ran for one.
+- Plain `query_*` calls no longer see the uncommitted writes of a session that the same thread wrote to. Before, they waited `read_timeout` and then read through the writer connection. Use `session_query_*`.
+- `queue::TREIBER_DISCONNECT_POLL` is gone: nothing polls.
+- `reply::GkReplyReceiver::is_ready` is gone. Use `try_take`.
+- Reading `TEXT` that is not valid UTF-8 through `query_records` / `query_records_async` is an error. Before, it silently returned an empty string.
+
+### Changed
+- The reply channel is the library's oneshot. Writer-protocol replies take their node from a per-thread `GkTreiberPool`; reader-pool jobs take their queue node from one too.
+- Dropping the last `GkWriterTx` wakes the receiver at once. An idle writer no longer wakes every 25 ms.
+- A reader-pool submit reads the pool's state word after a fence instead of writing it.
+- Writer batches no longer wait on a timer: a batch is committed when the queue is drained. In non-autocommit mode it is also committed before any message that is not a write or a transaction closure, and a full or 5 ms old batch is still committed while writes keep coming.
+- Writes queued behind a session that is rolled back for being idle now run (unless they waited longer than `busy_timeout`). Before, they all failed with `Timeout`.
+
+### Fixed
+- When SQLite rolled a whole batch back (`OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk), later writes of that batch ran outside a transaction, were committed, and were still reported as failed.
+- The same inside a session: later session statements were committed on their own. The session now ends.
+- `GkReaderPool::shutdown` no longer hangs when a worker's `on_start` hook panicked.
+- Jobs of one pool that call `shutdown` at the same time no longer deadlock. A `shutdown` from inside a job also no longer runs queued jobs inside that job; they run on the workers, possibly after it returns.
+- `INSERT ... RETURNING` and other writes sent through `query_*` while a session was open ran inside the session's transaction, so its rollback undid them after they had been reported as done. They now wait for the session, like `execute`. A session's own statements must use the `session_*` methods.
+- A queued session whose `BEGIN` failed after an idle-session rollback was reported as `WriterDead` instead of the SQLite error.
+
 ### Removed
 - The `crossbeam-channel` feature, the `crossbeam-channel` dependency (also the dev-dependency), the `crossbeam_channel` re-export and `GkChannelKind::Crossbeam` are gone. `GkChannelKind` has one variant, `Treiber` (the default). Code that enabled the feature must drop it. The crossbeam code paths in `queue.rs` are removed, and the benchmarks lose their crossbeam comparisons (the `std-threads-pool` strategy and the crossbeam rows of `test_reply`).
 - The Python tests (`tests/python`), the dev-only pyo3 shim (`tests/pyshim`) and `scripts/build-pyshim.sh` are gone. `scripts/standalone-check.sh` no longer builds the shim or runs the Python runner, and it reads the `cargo metadata` output with `jq` instead of a Python script. The `.gitignore` entries for Python and the shim were removed with them.

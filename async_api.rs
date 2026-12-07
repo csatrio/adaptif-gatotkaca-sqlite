@@ -62,6 +62,16 @@ impl<T: Send> GkSqliteFuture<T> {
         }
     }
 
+    /// The future of a message sent to the writer thread.
+    fn from_writer(
+        sent: Result<GkReplyReceiver<Result<T, GkSqliteErrorEnum>>, GkSqliteErrorEnum>,
+    ) -> Self {
+        match sent {
+            Ok(rx) => Self::pending(rx, GkDeadKind::Writer),
+            Err(e) => Self::ready(Err(e)),
+        }
+    }
+
     /// Blocks the calling thread until the result is available.
     pub fn wait(self) -> Result<T, GkSqliteErrorEnum> {
         // BRANCH: already finished, or wait on the reply
@@ -170,16 +180,12 @@ impl GkSqliteDb {
                 })
             });
         }
-        let (reply_tx, reply_rx) = reply_channel();
-        let msg = GkSqliteMsg::Write {
-            cmd: GkSqliteWriteCommand::Execute { sql, params },
-            reply: reply_tx,
-        };
-        // BRANCH: queue the write, or report a dead writer
-        match self.inner.writer.sender().send(msg) {
-            Ok(()) => GkSqliteFuture::pending(reply_rx, GkDeadKind::Writer),
-            Err(_) => GkSqliteFuture::ready(Err(GkSqliteErrorEnum::WriterDead)),
-        }
+        let cmd = GkSqliteWriteCommand::Execute { sql, params };
+        GkSqliteFuture::from_writer(
+            self.inner
+                .writer
+                .submit(|reply| GkSqliteMsg::Write { cmd, reply }),
+        )
     }
 
     /// Async single-row query. The statement must be read-only (use `execute_async` or
@@ -245,16 +251,12 @@ impl GkSqliteDb {
         if readonly {
             return self.read(move |conn| records_from_conn(conn, &sql, &params));
         }
-        let (reply_tx, reply_rx) = reply_channel();
-        let msg = GkSqliteMsg::ReadFallback {
-            cmd: GkSqliteReadCommand::QueryAll { sql, params },
-            reply: reply_tx,
-        };
-        // BRANCH: queue on the writer, or report a dead writer
-        match self.inner.writer.sender().send(msg) {
-            Ok(()) => GkSqliteFuture::pending(reply_rx, GkDeadKind::Writer),
-            Err(_) => GkSqliteFuture::ready(Err(GkSqliteErrorEnum::WriterDead)),
-        }
+        let cmd = GkSqliteReadCommand::QueryAll { sql, params };
+        GkSqliteFuture::from_writer(
+            self.inner
+                .writer
+                .submit(|reply| GkSqliteMsg::ReadFallback { cmd, reply }),
+        )
     }
 
     fn require_readonly(&self, sql: &str) -> Result<(), GkSqliteErrorEnum> {

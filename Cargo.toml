@@ -110,6 +110,5 @@ strip = "symbols"
 unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
-# `undocumented_unsafe_blocks` is not enabled yet: `reply.rs` (the `unsafe impl Send`) has no SAFETY comment of its own.
-# Add one, then enable the lint here.
 missing_safety_doc = "deny"
+undocumented_unsafe_blocks = "deny"

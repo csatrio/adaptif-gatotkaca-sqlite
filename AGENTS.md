@@ -16,12 +16,6 @@ README; rules for working on the code belong here.
 - The toolchain is pinned in `rust-toolchain.toml`. Don't change the pin in an unrelated change.
 - `Cargo.lock` is git-ignored, so every fresh checkout resolves dependencies again.
 
-## Known flaky test
-
-`dead_writer_reports_writer_dead_instead_of_hanging` (`tests/test_sqlite_features.rs`) sometimes waits out its 20 s
-limit and fails: about 2 runs in 10 on the 0.15 baseline. If it fails, rerun it and say which run failed. Don't report
-the gate as green on a run where it failed.
-
 ## Code rules
 
 - No `Mutex`, `RwLock`, `Condvar`, `parking_lot` or `once_cell` on the read or write path. Concurrency uses atomics,
@@ -50,7 +44,7 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `reader.rs`: the thread-local read connection.
 - `router.rs`: read and write classification.
 - `queue.rs`: the writer queue (the Treiber channel).
-- `reply.rs`: the lock-free reply oneshot.
+- `reply.rs`: the reply oneshot (the `adaptif-gatotkaca-utils` oneshot, with pooled nodes).
 - `counter.rs`: values, parameters, the write outcome and the commit counter.
 - `executor.rs`: `GkReaderExecutor`, `GkReadJob` and the inline executor.
 - `pool.rs`: `GkReaderPool`.
@@ -65,8 +59,6 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 
 - Lint levels live in the `[lints]` tables of `Cargo.toml`. Don't silence a lint with `#[allow]` or a flag. Fix the
   code, or say why it can't be fixed.
-- `undocumented_unsafe_blocks` is not enabled yet: `reply.rs` has an `unsafe impl Send` without a SAFETY comment of
-  its own. Add that comment, then enable the lint in `Cargo.toml`.
 - `missing_docs` is not enabled: about 135 public items have no docs. Enabling it means documenting them first.
 - Formatting is rustfmt at the default width. `rustfmt.toml` sets only the edition. Don't reformat the tree in an
   unrelated change.

@@ -2,7 +2,8 @@
 // Import Definition
 // ============================================================================
 
-use crate::reply::{GkReplySender, reply_channel};
+use crate::records_from_conn;
+use crate::reply::{GkPooledReply, GkReplyReceiver, GkReplySender, reply_channel};
 use crate::{
     config::GkConnectionOptions,
     counter::{
@@ -49,6 +50,22 @@ type GkTransactionBody = Box<dyn FnOnce(&mut Connection) -> Result<(), GkSqliteE
 type GkWriteReply = GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>;
 /// A session waiting for the writer: id, reply channel, time queued.
 type GkPendingSession = (u64, GkReplySender<Result<u64, GkSqliteErrorEnum>>, Instant);
+
+/// A write that arrived while a session held the writer.
+enum GkQueuedWrite {
+    /// A write command, to run in a batch.
+    Command(GkSqliteWriteCommand, GkWriteReply),
+    /// A writing statement that returns rows (`INSERT ... RETURNING`), to run on its own.
+    Returning(
+        GkSqliteReadCommand,
+        GkReplySender<Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum>>,
+    ),
+}
+
+/// A session left idle this long is rolled back. A session is a plain id, so nothing else ends one its owner forgot.
+const SESSION_IDLE_LIMIT: Duration = Duration::from_secs(15);
+/// Non-autocommit mode: a batch open this long is committed even though more writes are queued.
+const MAX_BATCH_AGE: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone)]
 pub enum GkSqliteWriteCommand {
@@ -202,20 +219,42 @@ impl GkSqliteWriterHandle {
         &self.committed
     }
 
-    pub fn set_autocommit_mode(&self, enabled: bool) -> Result<(), GkSqliteErrorEnum> {
-        let arg = if enabled { 1 } else { 0 };
-        let (reply_tx, reply_rx) = reply_channel();
+    /// Sends the message `msg` builds around a reply sender, and returns where the reply arrives.
+    pub(crate) fn submit<R: GkPooledReply>(
+        &self,
+        msg: impl FnOnce(GkReplySender<R>) -> GkSqliteMsg,
+    ) -> Result<GkReplyReceiver<R>, GkSqliteErrorEnum> {
+        let (reply_tx, reply_rx) = R::channel();
         self.sender
-            .send(GkSqliteMsg::Control {
-                cmd: CTL_SET_AUTOCOMMIT,
-                arg,
-                reply: Some(reply_tx),
-            })
+            .send(msg(reply_tx))
             .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-        reply_rx
+        Ok(reply_rx)
+    }
+
+    /// [`submit`](Self::submit), then blocks for the reply.
+    pub(crate) fn call<T>(
+        &self,
+        msg: impl FnOnce(GkReplySender<Result<T, GkSqliteErrorEnum>>) -> GkSqliteMsg,
+    ) -> Result<T, GkSqliteErrorEnum>
+    where
+        Result<T, GkSqliteErrorEnum>: GkPooledReply,
+    {
+        self.submit(msg)?
             .wait()
             .map_err(|_| GkSqliteErrorEnum::WriterDead)?
-            .map(|_| ())
+    }
+
+    fn control(&self, cmd: u32, arg: u64) -> Result<(), GkSqliteErrorEnum> {
+        self.call(|reply| GkSqliteMsg::Control {
+            cmd,
+            arg,
+            reply: Some(reply),
+        })
+        .map(|_| ())
+    }
+
+    pub fn set_autocommit_mode(&self, enabled: bool) -> Result<(), GkSqliteErrorEnum> {
+        self.control(CTL_SET_AUTOCOMMIT, u64::from(enabled))
     }
 
     #[inline(always)]
@@ -224,18 +263,7 @@ impl GkSqliteWriterHandle {
     }
 
     pub fn checkpoint(&self) -> Result<(), GkSqliteErrorEnum> {
-        let (reply_tx, reply_rx) = reply_channel();
-        self.sender
-            .send(GkSqliteMsg::Control {
-                cmd: CTL_CHECKPOINT,
-                arg: 0,
-                reply: Some(reply_tx),
-            })
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)?;
-        reply_rx
-            .wait()
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)?
-            .map(|_| ())
+        self.control(CTL_CHECKPOINT, 0)
     }
 
     pub fn shutdown(&mut self) -> Result<(), GkSqliteErrorEnum> {
@@ -345,6 +373,319 @@ fn open_writer_connection(
     Ok(conn)
 }
 
+/// The writer thread's state: the connection, the open batch of writes and the session lease.
+struct GkWriter {
+    conn: Connection,
+    committed: GkSqliteCommitCounter,
+    /// The last sequence number handed out; ahead of `committed` while a transaction is open.
+    seq: u64,
+    busy_timeout: Duration,
+    max_batch: usize,
+    /// Writes waiting for the batch's COMMIT.
+    acks: Vec<GkSqlitePendingAck>,
+    /// Writes taken into the open batch, failed ones included. 0: no batch is open.
+    batch_len: usize,
+    batch_start: Instant,
+    /// The session holding the writer: its id and when it was last used.
+    session: Option<(u64, Instant)>,
+    next_session_id: u64,
+    pending_sessions: VecDeque<GkPendingSession>,
+    /// Writes that arrived while a session held the writer, with the time each was queued.
+    pending_writes: VecDeque<(GkQueuedWrite, Instant)>,
+}
+
+impl GkWriter {
+    /// Takes one more write into the batch, opening its transaction first.
+    fn join_batch(&mut self) -> rusqlite::Result<()> {
+        // BRANCH: the first write of a batch
+        if self.batch_len == 0 {
+            exec_cached(&self.conn, "BEGIN IMMEDIATE")?;
+            self.batch_start = Instant::now();
+        }
+        self.batch_len += 1;
+        Ok(())
+    }
+
+    fn write(&mut self, cmd: GkSqliteWriteCommand, reply: GkWriteReply) {
+        // BRANCH: no transaction, no write
+        if let Err(e) = self.join_batch() {
+            reply.send(Err(GkSqliteErrorEnum::SqliteError(e)));
+            return;
+        }
+        let result = execute_write_isolated(&mut self.conn, cmd);
+        self.settle(result, reply);
+    }
+
+    fn transaction(&mut self, closure: GkTransactionBody, reply: GkWriteReply) {
+        // BRANCH: no transaction or no savepoint, no closure
+        if let Err(e) = self.join_batch().and_then(|()| sp_begin(&self.conn)) {
+            reply.send(Err(GkSqliteErrorEnum::SqliteError(e)));
+            return;
+        }
+        let result = match closure(&mut self.conn) {
+            Ok(()) => {
+                let _ = sp_release(&self.conn);
+                Ok((0, self.conn.last_insert_rowid()))
+            }
+            Err(e) => {
+                let _ = sp_rollback(&self.conn);
+                Err(e)
+            }
+        };
+        self.settle(result, reply);
+    }
+
+    /// Files the result of one batched write: an error is answered now, a success with the COMMIT.
+    fn settle(&mut self, result: Result<(usize, i64), GkSqliteErrorEnum>, reply: GkWriteReply) {
+        // BRANCH: SQLite ends the whole transaction on some failures (`OR ROLLBACK`, `RAISE(ROLLBACK)`, a full
+        // disk). The earlier writes of the batch are gone with it.
+        if self.conn.is_autocommit() {
+            const REASON: &str = "the transaction of this batch was rolled back";
+            self.fail_batch(rusqlite::ffi::SQLITE_ABORT, REASON);
+            reply.send(Err(match result {
+                Err(e) => e,
+                Ok(_) => write_failure(rusqlite::ffi::SQLITE_ABORT, REASON),
+            }));
+            return;
+        }
+        match result {
+            Ok((rows, last_insert_rowid)) => {
+                self.seq += 1;
+                self.acks.push(GkSqlitePendingAck {
+                    reply,
+                    rows,
+                    seq: self.seq,
+                    last_insert_rowid,
+                });
+            }
+            Err(e) => reply.send(Err(e)),
+        }
+    }
+
+    /// Commits the open batch and acknowledges its writes. Does nothing without one.
+    fn flush(&mut self) {
+        // BRANCH: no batch (a session's transaction is not a batch)
+        if self.batch_len == 0 {
+            return;
+        }
+        match exec_cached(&self.conn, "COMMIT") {
+            Ok(()) => {
+                self.batch_len = 0;
+                // Order matters: COMMIT, publish `committed`, then reply.
+                if let Some(last) = self.acks.last() {
+                    self.committed.store(last.seq, Ordering::Release);
+                }
+                for ack in self.acks.drain(..) {
+                    ack.reply.send(Ok(GkSqliteWriteOutcome {
+                        rows: ack.rows,
+                        seq: ack.seq,
+                        last_insert_rowid: ack.last_insert_rowid,
+                    }));
+                }
+            }
+            Err(e) => {
+                log::error!("SQLite COMMIT failed: {:?}; rolling back", e);
+                self.fail_batch(
+                    rusqlite::ffi::SQLITE_BUSY,
+                    &format!("Commit failed: {:?}", e),
+                );
+            }
+        }
+    }
+
+    /// Ends the batch without committing and fails the writes waiting for it.
+    fn fail_batch(&mut self, code: i32, reason: &str) {
+        self.rollback();
+        self.batch_len = 0;
+        for ack in self.acks.drain(..) {
+            ack.reply.send(Err(write_failure(code, reason)));
+        }
+    }
+
+    /// Undoes the open transaction, if SQLite has not done so itself.
+    fn rollback(&mut self) {
+        // BRANCH: still in a transaction
+        if !self.conn.is_autocommit()
+            && let Err(e) = exec_cached(&self.conn, "ROLLBACK")
+        {
+            log::error!("SQLite ROLLBACK failed: {:?}", e);
+        }
+        self.seq = self.committed.load(Ordering::Acquire);
+    }
+
+    /// Leases the writer to session `id`. `false` when its transaction cannot start (the caller is told why).
+    fn start_session(
+        &mut self,
+        id: u64,
+        reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
+    ) -> bool {
+        match exec_cached(&self.conn, "BEGIN IMMEDIATE") {
+            Ok(()) => {
+                self.session = Some((id, Instant::now()));
+                reply.send(Ok(id));
+                true
+            }
+            Err(e) => {
+                reply.send(Err(GkSqliteErrorEnum::SqliteError(e)));
+                false
+            }
+        }
+    }
+
+    fn begin_session(&mut self, reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>) {
+        // Expire queued sessions that waited too long (they are in queue order, oldest first)
+        let expired = self
+            .pending_sessions
+            .iter()
+            .take_while(|(_, _, queued_at)| queued_at.elapsed() > self.busy_timeout)
+            .count();
+        for (_, reply, _) in self.pending_sessions.drain(..expired) {
+            reply.send(Err(GkSqliteErrorEnum::Timeout));
+        }
+        let id = self.next_session_id;
+        self.next_session_id += 1;
+        // BRANCH: the writer is free, or the session waits for its turn
+        if self.session.is_none() {
+            self.start_session(id, reply);
+        } else {
+            self.pending_sessions.push_back((id, reply, Instant::now()));
+        }
+    }
+
+    /// The session is over (its transaction already ended): hand the writer to the next queued session, or else run
+    /// the writes that waited.
+    fn release_session(&mut self) {
+        self.session = None;
+        while let Some((id, reply, queued_at)) = self.pending_sessions.pop_front() {
+            // BRANCH: expired, started, or failed to start (try the next one)
+            if queued_at.elapsed() > self.busy_timeout {
+                reply.send(Err(GkSqliteErrorEnum::Timeout));
+            } else if self.start_session(id, reply) {
+                return;
+            }
+        }
+        while let Some((write, queued_at)) = self.pending_writes.pop_front() {
+            let expired = queued_at.elapsed() > self.busy_timeout;
+            match write {
+                GkQueuedWrite::Command(_, reply) if expired => {
+                    reply.send(Err(GkSqliteErrorEnum::Timeout));
+                }
+                GkQueuedWrite::Returning(_, reply) if expired => {
+                    reply.send(Err(GkSqliteErrorEnum::Timeout));
+                }
+                GkQueuedWrite::Command(cmd, reply) => self.write(cmd, reply),
+                GkQueuedWrite::Returning(cmd, reply) => {
+                    // It runs outside a batch, after the writes queued before it are committed.
+                    self.flush();
+                    reply.send(execute_read_command(&self.conn, cmd));
+                }
+            }
+        }
+    }
+
+    /// Whether the statement of `cmd` changes the database. Not every command on the read path does: the router also
+    /// sends some `PRAGMA` reads to the writer.
+    fn writes(&self, cmd: &GkSqliteReadCommand) -> bool {
+        let (GkSqliteReadCommand::QueryRow { sql, .. } | GkSqliteReadCommand::QueryAll { sql, .. }) =
+            cmd;
+        let text = sql.trim().trim_end_matches(';').trim_end();
+        // BRANCH: SQLite calls reading the journal mode a write
+        if text.eq_ignore_ascii_case("PRAGMA journal_mode") {
+            return false;
+        }
+        // A statement that does not prepare is treated as a write: it reports its error when its turn comes.
+        self.conn
+            .prepare_cached(sql)
+            .map_or(true, |statement| !statement.readonly())
+    }
+
+    /// Whether `id` holds the writer; marks it as used if so.
+    fn touch_session(&mut self, id: u64) -> bool {
+        match &mut self.session {
+            Some((active, used)) if *active == id => {
+                *used = Instant::now();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Runs a statement of session `id` and replies. A failure on which SQLite rolled the transaction back ends the
+    /// session, so that its later statements cannot run outside a transaction.
+    fn in_session<T>(
+        &mut self,
+        id: u64,
+        reply: GkReplySender<Result<T, GkSqliteErrorEnum>>,
+        run: impl FnOnce(&mut Self) -> Result<T, GkSqliteErrorEnum>,
+    ) {
+        // BRANCH: not the active session
+        if !self.touch_session(id) {
+            reply.send(Err(invalid_session()));
+            return;
+        }
+        let result = run(self);
+        let lost = result.is_err() && self.conn.is_autocommit();
+        reply.send(result);
+        // BRANCH: the session's transaction is gone
+        if lost {
+            self.rollback();
+            self.release_session();
+        }
+    }
+
+    fn end_session(&mut self, id: u64, commit: bool, reply: Option<GkWriteReply>) {
+        // BRANCH: not the active session
+        if !self.touch_session(id) {
+            if let Some(r) = reply {
+                r.send(Err(invalid_session()));
+            }
+            return;
+        }
+        let last_insert_rowid = self.conn.last_insert_rowid();
+        let outcome = if commit {
+            match exec_cached(&self.conn, "COMMIT") {
+                Ok(()) => {
+                    self.seq += 1;
+                    self.committed.store(self.seq, Ordering::Release);
+                    Ok(GkSqliteWriteOutcome {
+                        rows: 0,
+                        seq: self.seq,
+                        last_insert_rowid,
+                    })
+                }
+                Err(e) => {
+                    log::error!("SQLite session COMMIT failed: {:?}; rolling back", e);
+                    self.rollback();
+                    Err(GkSqliteErrorEnum::SqliteError(e))
+                }
+            }
+        } else {
+            self.rollback();
+            Ok(GkSqliteWriteOutcome {
+                rows: 0,
+                seq: self.seq,
+                last_insert_rowid: 0,
+            })
+        };
+        if let Some(r) = reply {
+            r.send(outcome);
+        }
+        self.release_session();
+    }
+}
+
+fn invalid_session() -> GkSqliteErrorEnum {
+    GkSqliteErrorEnum::InvalidInput("Invalid or expired session ID")
+}
+
+/// The error of a write that was lost with its transaction.
+fn write_failure(code: i32, reason: &str) -> GkSqliteErrorEnum {
+    GkSqliteErrorEnum::SqliteError(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(code),
+        Some(reason.to_owned()),
+    ))
+}
+
 fn run_writer_loop(
     path: &str,
     mut receiver: GkWriterRx<GkSqliteMsg>,
@@ -354,7 +695,7 @@ fn run_writer_loop(
     ready_tx: GkReplySender<Result<(), GkSqliteErrorEnum>>,
 ) {
     let busy_timeout = options.busy_timeout;
-    let mut conn = match open_writer_connection(path, &options) {
+    let conn = match open_writer_connection(path, &options) {
         // BRANCH: Successfully opened write connection
         Ok(c) => {
             ready_tx.send(Ok(()));
@@ -368,522 +709,174 @@ fn run_writer_loop(
         }
     };
 
-    let mut current_seq = committed.load(Ordering::Acquire);
-    let mut max_batch: usize = 64;
-    let max_age: Duration = Duration::from_millis(5);
-    let mut pending_acks: Vec<GkSqlitePendingAck> = Vec::with_capacity(max_batch);
+    let mut writer = GkWriter {
+        conn,
+        seq: committed.load(Ordering::Acquire),
+        committed,
+        busy_timeout,
+        max_batch: 64,
+        acks: Vec::with_capacity(64),
+        batch_len: 0,
+        batch_start: Instant::now(),
+        session: None,
+        next_session_id: 1,
+        pending_sessions: VecDeque::new(),
+        pending_writes: VecDeque::new(),
+    };
 
-    let mut in_transaction = false;
-    let mut txn_start: Instant = Instant::now();
+    loop {
+        // BRANCH: an idle session is rolled back, however busy the queue is
+        if let Some((id, used)) = writer.session
+            && used.elapsed() >= SESSION_IDLE_LIMIT
+        {
+            log::warn!(
+                "SQLite session {id} was idle for {:?}; rolling back",
+                used.elapsed()
+            );
+            writer.rollback();
+            writer.release_session();
+            continue;
+        }
 
-    let mut active_session: Option<u64> = None;
-    let mut active_session_info: Option<(u64, Instant)> = None;
-    let mut pending_sessions: VecDeque<GkPendingSession> = VecDeque::new();
-    let mut pending_writes: VecDeque<(GkSqliteWriteCommand, GkWriteReply, Instant)> =
-        VecDeque::new();
-    let mut next_session_id: u64 = 1;
-    let session_watchdog_timeout: Duration = Duration::from_secs(15);
-    let mut buffered_msg: Option<GkSqliteMsg> = None;
-
-    'main_loop: loop {
-        let is_autocommit = autocommit_mode.load(Ordering::Relaxed) != 0;
-
-        let msg = if let Some(m) = buffered_msg.take() {
-            // BRANCH: a peeked message is waiting; the age limit still applies to the open transaction
-            if in_transaction && active_session.is_none() && txn_start.elapsed() >= max_age {
-                flush_transaction(
-                    &mut conn,
-                    &committed,
-                    &mut current_seq,
-                    &mut in_transaction,
-                    &mut pending_acks,
-                );
-            }
-            m
-        } else if let Some((_, session_start)) = active_session_info {
-            let elapsed = session_start.elapsed();
-            if elapsed >= session_watchdog_timeout {
-                log::warn!(
-                    "SQLite session {:?} timed out after {:?}; rolling back",
-                    active_session,
-                    elapsed
-                );
-                let _ = exec_cached(&conn, "ROLLBACK");
-                active_session = None;
-                active_session_info = None;
-
-                // Pop next queued session
-                while let Some((sid, s_reply, s_start)) = pending_sessions.pop_front() {
-                    if s_start.elapsed() > busy_timeout {
-                        s_reply.send(Err(GkSqliteErrorEnum::Timeout));
-                        continue;
+        let msg = match receiver.try_recv() {
+            Some(msg) => msg,
+            None => {
+                // The queue is drained: commit and acknowledge, then sleep until a producer wakes us.
+                writer.flush();
+                let received = match writer.session {
+                    // BRANCH: wake up in time to roll an idle session back
+                    Some((_, used)) => {
+                        receiver.recv_timeout(SESSION_IDLE_LIMIT.saturating_sub(used.elapsed()))
                     }
-                    if let Ok(()) = exec_cached(&conn, "BEGIN IMMEDIATE") {
-                        active_session = Some(sid);
-                        active_session_info = Some((sid, Instant::now()));
-                        s_reply.send(Ok(sid));
-                        break;
-                    }
+                    None => receiver.recv(),
+                };
+                match received {
+                    Ok(msg) => msg,
+                    Err(GkQueueError::TIMEOUT) => continue,
+                    Err(_) => break,
                 }
-                // BRANCH: writes buffered during the dead session were never executed; fail them instead of leaving callers blocked
-                if active_session.is_none() {
-                    while let Some((_, w_reply, _)) = pending_writes.pop_front() {
-                        w_reply.send(Err(GkSqliteErrorEnum::Timeout));
-                    }
-                }
-                continue 'main_loop;
-            }
-            let remaining = session_watchdog_timeout - elapsed;
-            match receiver.recv_timeout(remaining) {
-                Ok(m) => m,
-                Err(GkQueueError::TIMEOUT) => continue 'main_loop,
-                Err(_) => {
-                    let _ = exec_cached(&conn, "ROLLBACK");
-                    break 'main_loop;
-                }
-            }
-        } else if in_transaction {
-            let elapsed = txn_start.elapsed();
-            if elapsed >= max_age {
-                flush_transaction(
-                    &mut conn,
-                    &committed,
-                    &mut current_seq,
-                    &mut in_transaction,
-                    &mut pending_acks,
-                );
-                continue 'main_loop;
-            }
-            let remaining = max_age - elapsed;
-            match receiver.recv_timeout(remaining) {
-                Ok(m) => m,
-                Err(GkQueueError::TIMEOUT) => {
-                    flush_transaction(
-                        &mut conn,
-                        &committed,
-                        &mut current_seq,
-                        &mut in_transaction,
-                        &mut pending_acks,
-                    );
-                    continue 'main_loop;
-                }
-                Err(_) => {
-                    flush_transaction(
-                        &mut conn,
-                        &committed,
-                        &mut current_seq,
-                        &mut in_transaction,
-                        &mut pending_acks,
-                    );
-                    break 'main_loop;
-                }
-            }
-        } else {
-            match receiver.recv() {
-                Ok(m) => m,
-                Err(_) => break 'main_loop,
             }
         };
 
+        let autocommit = autocommit_mode.load(Ordering::Relaxed) != 0;
+        let is_closure = matches!(msg, GkSqliteMsg::TransactionClosure { .. });
+        // Only writes share a transaction (and closures, outside autocommit mode): anything else runs after the
+        // batch is committed.
+        if !(matches!(msg, GkSqliteMsg::Write { .. }) || (is_closure && !autocommit)) {
+            writer.flush();
+        }
+
         match msg {
             GkSqliteMsg::Write { cmd, reply } => {
-                if active_session.is_some() {
-                    // Buffer write while session transaction is open
-                    pending_writes.push_back((cmd, reply, Instant::now()));
-                    continue 'main_loop;
-                }
-
-                if !in_transaction {
-                    if let Err(e) = exec_cached(&conn, "BEGIN IMMEDIATE") {
-                        reply.send(Err(GkSqliteErrorEnum::SqliteError(e)));
-                        continue 'main_loop;
-                    }
-                    in_transaction = true;
-                    txn_start = Instant::now();
-                }
-
-                match execute_write_isolated(&mut conn, cmd) {
-                    Ok((rows, last_id)) => {
-                        current_seq += 1;
-                        pending_acks.push(GkSqlitePendingAck {
-                            reply,
-                            rows,
-                            seq: current_seq,
-                            last_insert_rowid: last_id,
-                        });
-                    }
-                    Err(e) => {
-                        reply.send(Err(e));
-                    }
-                }
-
-                if is_autocommit {
-                    buffered_msg = drain_and_flush_autocommit(
-                        &mut conn,
-                        &mut receiver,
-                        &committed,
-                        &mut current_seq,
-                        &mut in_transaction,
-                        &mut pending_acks,
-                        max_batch,
-                    );
-                } else if pending_acks.len() >= max_batch || {
-                    // BRANCH: peek for a queued message; flush only when the queue is empty
-                    buffered_msg = receiver.try_recv();
-                    buffered_msg.is_none()
-                } {
-                    flush_transaction(
-                        &mut conn,
-                        &committed,
-                        &mut current_seq,
-                        &mut in_transaction,
-                        &mut pending_acks,
-                    );
-                }
-            }
-            GkSqliteMsg::BeginSession { reply } => {
-                // Expire timed-out pending sessions
-                while let Some((_, _, s_start)) = pending_sessions.front() {
-                    if s_start.elapsed() > busy_timeout {
-                        let (_, s_reply, _) = pending_sessions.pop_front().unwrap();
-                        s_reply.send(Err(GkSqliteErrorEnum::Timeout));
-                    } else {
-                        break;
-                    }
-                }
-
-                if active_session.is_none() {
-                    if in_transaction {
-                        flush_transaction(
-                            &mut conn,
-                            &committed,
-                            &mut current_seq,
-                            &mut in_transaction,
-                            &mut pending_acks,
-                        );
-                    }
-                    match exec_cached(&conn, "BEGIN IMMEDIATE") {
-                        Ok(()) => {
-                            let sid = next_session_id;
-                            next_session_id += 1;
-                            active_session = Some(sid);
-                            active_session_info = Some((sid, Instant::now()));
-                            reply.send(Ok(sid));
-                        }
-                        Err(e) => {
-                            reply.send(Err(GkSqliteErrorEnum::SqliteError(e)));
-                        }
-                    }
+                // BRANCH: buffer the write while a session holds the writer
+                if writer.session.is_some() {
+                    writer
+                        .pending_writes
+                        .push_back((GkQueuedWrite::Command(cmd, reply), Instant::now()));
                 } else {
-                    let sid = next_session_id;
-                    next_session_id += 1;
-                    pending_sessions.push_back((sid, reply, Instant::now()));
+                    writer.write(cmd, reply);
                 }
             }
+            GkSqliteMsg::TransactionClosure { closure, reply } => {
+                // BRANCH: a closure cannot wait behind a session
+                if writer.session.is_some() {
+                    reply.send(Err(GkSqliteErrorEnum::Timeout));
+                } else {
+                    writer.transaction(closure, reply);
+                }
+            }
+            GkSqliteMsg::BeginSession { reply } => writer.begin_session(reply),
             GkSqliteMsg::SessionExecute {
                 session_id,
                 cmd,
                 reply,
-            } => {
-                if active_session != Some(session_id) {
-                    reply.send(Err(GkSqliteErrorEnum::InvalidInput(
-                        "Invalid or expired session ID",
-                    )));
-                } else {
-                    active_session_info = Some((session_id, Instant::now()));
-                    match execute_write_command(&mut conn, cmd) {
-                        Ok((rows, last_id)) => {
-                            current_seq += 1;
-                            reply.send(Ok(GkSqliteWriteOutcome {
-                                rows,
-                                seq: current_seq,
-                                last_insert_rowid: last_id,
-                            }));
-                        }
-                        Err(e) => {
-                            reply.send(Err(e));
-                        }
-                    }
-                }
-            }
+            } => writer.in_session(session_id, reply, |writer| {
+                let (rows, last_insert_rowid) = execute_write_command(&mut writer.conn, cmd)?;
+                writer.seq += 1;
+                Ok(GkSqliteWriteOutcome {
+                    rows,
+                    seq: writer.seq,
+                    last_insert_rowid,
+                })
+            }),
             GkSqliteMsg::SessionQuery {
                 session_id,
                 cmd,
                 reply,
-            } => {
-                if active_session != Some(session_id) {
-                    reply.send(Err(GkSqliteErrorEnum::InvalidInput(
-                        "Invalid or expired session ID",
-                    )));
-                } else {
-                    active_session_info = Some((session_id, Instant::now()));
-                    let res = execute_read_command(&conn, cmd);
-                    reply.send(res);
-                }
-            }
+            } => writer.in_session(session_id, reply, |writer| {
+                execute_read_command(&writer.conn, cmd)
+            }),
             GkSqliteMsg::SessionSavepoint {
                 session_id,
                 action,
                 reply,
-            } => {
-                if active_session != Some(session_id) {
-                    reply.send(Err(GkSqliteErrorEnum::InvalidInput(
-                        "Invalid or expired session ID",
-                    )));
-                } else {
-                    active_session_info = Some((session_id, Instant::now()));
-                    let sql = match &action {
-                        GkSavepointAction::Savepoint(name) => {
-                            format!("SAVEPOINT \"{}\";", name.replace('"', "\"\""))
-                        }
-                        GkSavepointAction::RollbackTo(name) => {
-                            format!("ROLLBACK TO \"{}\";", name.replace('"', "\"\""))
-                        }
-                        GkSavepointAction::Release(name) => {
-                            format!("RELEASE \"{}\";", name.replace('"', "\"\""))
-                        }
-                    };
-                    let res = conn
-                        .execute_batch(&sql)
-                        .map_err(GkSqliteErrorEnum::SqliteError);
-                    reply.send(res);
-                }
-            }
+            } => writer.in_session(session_id, reply, |writer| {
+                let (verb, name) = match &action {
+                    GkSavepointAction::Savepoint(name) => ("SAVEPOINT", name),
+                    GkSavepointAction::RollbackTo(name) => ("ROLLBACK TO", name),
+                    GkSavepointAction::Release(name) => ("RELEASE", name),
+                };
+                let sql = format!("{verb} \"{}\";", name.replace('"', "\"\""));
+                Ok(writer.conn.execute_batch(&sql)?)
+            }),
             GkSqliteMsg::EndSession {
                 session_id,
                 commit,
                 reply,
-            } => {
-                if active_session != Some(session_id) {
-                    if let Some(r) = reply {
-                        r.send(Err(GkSqliteErrorEnum::InvalidInput(
-                            "Invalid or expired session ID",
-                        )));
-                    }
-                } else {
-                    let last_id = conn.last_insert_rowid();
-                    let outcome = if commit {
-                        match exec_cached(&conn, "COMMIT") {
-                            Ok(()) => {
-                                current_seq += 1;
-                                committed.store(current_seq, Ordering::Release);
-                                Ok(GkSqliteWriteOutcome {
-                                    rows: 0,
-                                    seq: current_seq,
-                                    last_insert_rowid: last_id,
-                                })
-                            }
-                            Err(e) => {
-                                log::error!("SQLite session COMMIT failed: {:?}; rolling back", e);
-                                let _ = exec_cached(&conn, "ROLLBACK");
-                                current_seq = committed.load(Ordering::Acquire);
-                                Err(GkSqliteErrorEnum::SqliteError(e))
-                            }
-                        }
-                    } else {
-                        let _ = exec_cached(&conn, "ROLLBACK");
-                        current_seq = committed.load(Ordering::Acquire);
-                        Ok(GkSqliteWriteOutcome {
-                            rows: 0,
-                            seq: current_seq,
-                            last_insert_rowid: 0,
-                        })
-                    };
-
-                    if let Some(r) = reply {
-                        r.send(outcome);
-                    }
-
-                    active_session = None;
-                    active_session_info = None;
-
-                    // Transition: check pending_sessions first
-                    let mut started_new_session = false;
-                    while let Some((sid, s_reply, s_start)) = pending_sessions.pop_front() {
-                        if s_start.elapsed() > busy_timeout {
-                            s_reply.send(Err(GkSqliteErrorEnum::Timeout));
-                            continue;
-                        }
-                        match exec_cached(&conn, "BEGIN IMMEDIATE") {
-                            Ok(()) => {
-                                active_session = Some(sid);
-                                active_session_info = Some((sid, Instant::now()));
-                                s_reply.send(Ok(sid));
-                                started_new_session = true;
-                                break;
-                            }
-                            Err(e) => {
-                                s_reply.send(Err(GkSqliteErrorEnum::SqliteError(e)));
-                            }
-                        }
-                    }
-
-                    // If no session is active, drain pending_writes!
-                    if !started_new_session && !pending_writes.is_empty() {
-                        let mut begin_failed = false;
-                        // BRANCH: open the transaction the drained writes will share
-                        if !in_transaction {
-                            match exec_cached(&conn, "BEGIN IMMEDIATE") {
-                                Ok(()) => {
-                                    in_transaction = true;
-                                    txn_start = Instant::now();
-                                }
-                                Err(e) => {
-                                    log::error!("SQLite BEGIN after session failed: {:?}", e);
-                                    begin_failed = true;
-                                }
-                            }
-                        }
-                        // BRANCH: without a transaction nothing may run; answer every buffered write with a busy error
-                        if begin_failed {
-                            while let Some((_, w_reply, _)) = pending_writes.pop_front() {
-                                w_reply.send(Err(GkSqliteErrorEnum::SqliteError(
-                                    rusqlite::Error::SqliteFailure(
-                                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                                        Some("could not begin a transaction for writes queued behind a session".to_owned()),
-                                    ),
-                                )));
-                            }
-                        }
-                        while let Some((cmd, w_reply, w_start)) = pending_writes.pop_front() {
-                            if w_start.elapsed() > busy_timeout {
-                                w_reply.send(Err(GkSqliteErrorEnum::Timeout));
-                                continue;
-                            }
-                            match execute_write_isolated(&mut conn, cmd) {
-                                Ok((rows, last_id)) => {
-                                    current_seq += 1;
-                                    pending_acks.push(GkSqlitePendingAck {
-                                        reply: w_reply,
-                                        rows,
-                                        seq: current_seq,
-                                        last_insert_rowid: last_id,
-                                    });
-                                }
-                                Err(e) => {
-                                    w_reply.send(Err(e));
-                                }
-                            }
-                        }
-                        if is_autocommit {
-                            flush_transaction(
-                                &mut conn,
-                                &committed,
-                                &mut current_seq,
-                                &mut in_transaction,
-                                &mut pending_acks,
-                            );
-                        }
-                    }
-                }
-            }
-            GkSqliteMsg::TransactionClosure { closure, reply } => {
-                if active_session.is_some() {
-                    reply.send(Err(GkSqliteErrorEnum::Timeout));
-                    continue 'main_loop;
-                }
-
-                if !in_transaction {
-                    if let Err(e) = exec_cached(&conn, "BEGIN IMMEDIATE") {
-                        reply.send(Err(GkSqliteErrorEnum::SqliteError(e)));
-                        continue 'main_loop;
-                    }
-                    in_transaction = true;
-                    txn_start = Instant::now();
-                }
-
-                if let Err(e) = sp_begin(&conn) {
-                    reply.send(Err(GkSqliteErrorEnum::SqliteError(e)));
-                    continue 'main_loop;
-                }
-
-                let closure_result = closure(&mut conn);
-                match closure_result {
-                    Ok(()) => {
-                        let _ = sp_release(&conn);
-                        current_seq += 1;
-                        let last_id = conn.last_insert_rowid();
-                        pending_acks.push(GkSqlitePendingAck {
-                            reply,
-                            rows: 0,
-                            seq: current_seq,
-                            last_insert_rowid: last_id,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = sp_rollback(&conn);
-                        reply.send(Err(e));
-                    }
-                }
-
-                if is_autocommit || pending_acks.len() >= max_batch || {
-                    // BRANCH: peek for a queued message; flush only when the queue is empty
-                    buffered_msg = receiver.try_recv();
-                    buffered_msg.is_none()
-                } {
-                    flush_transaction(
-                        &mut conn,
-                        &committed,
-                        &mut current_seq,
-                        &mut in_transaction,
-                        &mut pending_acks,
-                    );
-                }
-            }
+            } => writer.end_session(session_id, commit, reply),
             GkSqliteMsg::ReadFallback { cmd, reply } => {
-                let res = execute_read_command(&conn, cmd);
-                reply.send(res);
+                // BRANCH: a write must not join a session's transaction, where a rollback would undo it
+                if writer.session.is_some() && writer.writes(&cmd) {
+                    writer
+                        .pending_writes
+                        .push_back((GkQueuedWrite::Returning(cmd, reply), Instant::now()));
+                } else {
+                    reply.send(execute_read_command(&writer.conn, cmd));
+                }
             }
             GkSqliteMsg::Control { cmd, arg, reply } => {
-                if active_session.is_some() {
-                    // BRANCH: shutdown rolls the open session back and exits; other controls wait for it to end
+                // BRANCH: shutdown rolls the open session back and exits; other controls wait for it to end
+                if writer.session.is_some() {
                     if cmd == CTL_SHUTDOWN {
-                        let _ = exec_cached(&conn, "ROLLBACK");
-                        active_session = None;
-                        active_session_info = None;
+                        writer.rollback();
+                        writer.session = None;
                     } else {
                         if let Some(r) = reply {
                             r.send(Err(GkSqliteErrorEnum::Timeout));
                         }
-                        continue 'main_loop;
+                        continue;
                     }
                 }
-
-                // Ensure pending work is committed before executing control command
-                if in_transaction {
-                    flush_transaction(
-                        &mut conn,
-                        &committed,
-                        &mut current_seq,
-                        &mut in_transaction,
-                        &mut pending_acks,
-                    );
-                }
-
                 if handle_control_command(
-                    &mut conn,
-                    &committed,
+                    &mut writer.conn,
+                    &writer.committed,
                     &autocommit_mode,
-                    &mut max_batch,
+                    &mut writer.max_batch,
                     cmd,
                     arg,
                     reply,
                 ) {
-                    break 'main_loop;
+                    break;
                 }
             }
         }
+
+        // BRANCH: an autocommit closure stands alone; a batch ends when it is full or, outside autocommit, old
+        if (is_closure && autocommit)
+            || writer.batch_len >= writer.max_batch
+            || (!autocommit
+                && writer.batch_len > 0
+                && writer.batch_start.elapsed() >= MAX_BATCH_AGE)
+        {
+            writer.flush();
+        }
     }
 
-    // Final shutdown flush
-    if in_transaction {
-        flush_transaction(
-            &mut conn,
-            &committed,
-            &mut current_seq,
-            &mut in_transaction,
-            &mut pending_acks,
-        );
+    // BRANCH: an open session is rolled back, an open batch committed
+    if writer.session.is_some() {
+        writer.rollback();
+    } else {
+        writer.flush();
     }
 }
 
@@ -941,98 +934,6 @@ fn handle_control_command(
                 )));
             }
             false
-        }
-    }
-}
-
-fn drain_and_flush_autocommit(
-    conn: &mut Connection,
-    receiver: &mut GkWriterRx<GkSqliteMsg>,
-    committed: &GkSqliteCommitCounter,
-    current_seq: &mut u64,
-    in_transaction: &mut bool,
-    pending_acks: &mut Vec<GkSqlitePendingAck>,
-    max_batch: usize,
-) -> Option<GkSqliteMsg> {
-    let mut next_msg = None;
-    while pending_acks.len() < max_batch {
-        // BRANCH: Drain available writes in autocommit batch
-        match receiver.try_recv() {
-            Some(GkSqliteMsg::Write { cmd, reply }) => match execute_write_isolated(conn, cmd) {
-                Ok((rows, last_id)) => {
-                    *current_seq += 1;
-                    pending_acks.push(GkSqlitePendingAck {
-                        reply,
-                        rows,
-                        seq: *current_seq,
-                        last_insert_rowid: last_id,
-                    });
-                }
-                Err(e) => {
-                    reply.send(Err(e));
-                }
-            },
-            Some(other) => {
-                next_msg = Some(other);
-                break;
-            }
-            None => break,
-        }
-    }
-
-    flush_transaction(conn, committed, current_seq, in_transaction, pending_acks);
-
-    next_msg
-}
-
-fn flush_transaction(
-    conn: &mut Connection,
-    committed: &GkSqliteCommitCounter,
-    current_seq: &mut u64,
-    in_transaction: &mut bool,
-    pending_acks: &mut Vec<GkSqlitePendingAck>,
-) {
-    if !*in_transaction {
-        return;
-    }
-
-    if pending_acks.is_empty() {
-        let _ = exec_cached(conn, "COMMIT");
-        *in_transaction = false;
-        return;
-    }
-
-    // Crucial Implementation Order:
-    // 1. tx.commit()?
-    // 2. committed.store(seq, Ordering::Release)
-    // 3. Send WriteOutcome across reply channel.
-    match exec_cached(conn, "COMMIT") {
-        Ok(()) => {
-            let last_seq = pending_acks.last().map(|a| a.seq).unwrap_or(*current_seq);
-            committed.store(last_seq, Ordering::Release);
-            for ack in pending_acks.drain(..) {
-                ack.reply.send(Ok(GkSqliteWriteOutcome {
-                    rows: ack.rows,
-                    seq: ack.seq,
-                    last_insert_rowid: ack.last_insert_rowid,
-                }));
-            }
-            *in_transaction = false;
-        }
-        Err(e) => {
-            log::error!("SQLite COMMIT failed: {:?}; rolling back", e);
-            let _ = exec_cached(conn, "ROLLBACK");
-            // Reset local sequence counter to last successfully committed sequence
-            *current_seq = committed.load(Ordering::Acquire);
-            for ack in pending_acks.drain(..) {
-                ack.reply.send(Err(GkSqliteErrorEnum::SqliteError(
-                    rusqlite::Error::SqliteFailure(
-                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                        Some(format!("Commit failed: {:?}", e)),
-                    ),
-                )));
-            }
-            *in_transaction = false;
         }
     }
 }
@@ -1115,34 +1016,13 @@ fn execute_read_command(
                 ))
             }
         }
-        GkSqliteReadCommand::QueryAll { sql, params } => {
-            let mut stmt = conn.prepare_cached(&sql)?;
-            let col_names: Arc<[Arc<str>]> = stmt
-                .column_names()
-                .map(Arc::from)
-                .collect::<Vec<_>>()
-                .into();
-            let col_count = col_names.len();
-            let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
-            let mut records = Vec::new();
-            while let Some(row) = rows.next()? {
-                let mut values = SmallVec::with_capacity(col_count);
-                for i in 0..col_count {
-                    let val_ref = row.get_ref(i)?;
-                    values.push(sql_value_from_ref(val_ref)?);
-                }
-                records.push(GkSqliteRowRecord {
-                    column_names: Arc::clone(&col_names),
-                    values,
-                });
-            }
-            drop(rows);
-            Ok(records)
-        }
+        GkSqliteReadCommand::QueryAll { sql, params } => records_from_conn(conn, &sql, &params),
     }
 }
 
-fn sql_value_from_ref(val_ref: ValueRef<'_>) -> Result<GkSqliteValue, GkSqliteErrorEnum> {
+pub(crate) fn sql_value_from_ref(
+    val_ref: ValueRef<'_>,
+) -> Result<GkSqliteValue, GkSqliteErrorEnum> {
     match val_ref {
         ValueRef::Null => Ok(GkSqliteValue::Null),
         ValueRef::Integer(i) => Ok(GkSqliteValue::Integer(i)),

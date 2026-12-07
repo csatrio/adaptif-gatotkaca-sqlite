@@ -4,14 +4,11 @@
 
 pub use compact_str::CompactString;
 pub type GkCompactStr = CompactString;
-use crate::{SqliteFastU64Map, crossbeam_utils::Backoff};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Null, ToSql, ToSqlOutput, ValueRef};
 use smallvec::SmallVec;
 use std::{
-    cell::RefCell,
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant},
 };
 
 // ============================================================================
@@ -286,46 +283,4 @@ impl GkSqliteCommitCounter {
     pub fn store(&self, val: u64, ordering: Ordering) {
         self.inner.store(val, ordering);
     }
-
-    /// Spin and snooze using crossbeam_utils::Backoff until counter >= min_seq or deadline expires.
-    pub fn wait_for(&self, min_seq: u64, timeout: Duration) -> bool {
-        // BRANCH: Skip wait if min_seq is already satisfied
-        if self.load(Ordering::Acquire) >= min_seq {
-            return true;
-        }
-
-        let backoff = Backoff::new();
-        let deadline = Instant::now() + timeout;
-
-        while self.load(Ordering::Acquire) < min_seq {
-            // BRANCH: Check deadline expiration
-            if Instant::now() >= deadline {
-                return false;
-            }
-            if backoff.is_completed() {
-                std::thread::yield_now();
-            } else {
-                backoff.snooze();
-            }
-        }
-        true
-    }
-}
-
-// ============================================================================
-// Thread-Local Last Write Token
-// ============================================================================
-
-thread_local! {
-    static LAST_TOKENS: RefCell<SqliteFastU64Map<u64>> = RefCell::new(SqliteFastU64Map::new());
-}
-
-pub fn get_last_token(db_id: u64) -> u64 {
-    LAST_TOKENS.with(|cell| cell.borrow().get(&db_id).copied().unwrap_or(0))
-}
-
-pub fn set_last_token(db_id: u64, token: u64) {
-    LAST_TOKENS.with(|cell| {
-        cell.borrow_mut().insert(db_id, token);
-    });
 }
