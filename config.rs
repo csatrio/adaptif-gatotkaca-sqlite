@@ -2,7 +2,10 @@
 // Import Definition
 // ============================================================================
 
-use crate::{error::GkSqliteErrorEnum, pragma::GkSqlitePragmas, thread_options::GkThreadOptions};
+use crate::{
+    erased::erased_closure, error::GkSqliteErrorEnum, pragma::GkSqlitePragmas,
+    thread_options::GkThreadOptions,
+};
 use rusqlite::Connection;
 use std::{fmt, sync::Arc, time::Duration};
 
@@ -19,26 +22,24 @@ pub enum GkConnectionRole {
     Reader,
 }
 
-/// The shape of a connection hook.
-type GkConnectionHookFn =
-    Arc<dyn Fn(&Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync>;
+erased_closure!(struct GkHookBody: Fn(conn: &Connection, role: GkConnectionRole) -> rusqlite::Result<()>);
 
 /// Callback run once on every freshly opened connection, after the pragmas are applied.
 /// Use it to register custom SQL functions, collations or extensions.
 #[derive(Clone)]
-pub struct GkConnectionHook(GkConnectionHookFn);
+pub struct GkConnectionHook(Arc<GkHookBody>);
 
 impl GkConnectionHook {
     pub fn new<F>(f: F) -> Self
     where
         F: Fn(&Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
     {
-        Self(Arc::new(f))
+        Self(Arc::new(GkHookBody::new(f)))
     }
 
     #[inline]
     pub fn call(&self, conn: &Connection, role: GkConnectionRole) -> rusqlite::Result<()> {
-        (self.0)(conn, role)
+        self.0.call(conn, role)
     }
 }
 

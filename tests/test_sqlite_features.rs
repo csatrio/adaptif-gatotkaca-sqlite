@@ -346,12 +346,12 @@ fn writer_thread_options_name_the_thread_and_run_the_hooks() {
     let options = GkThreadOptions::default()
         .named("my-writer")
         .stack_size(512 * 1024)
-        .on_start(Arc::new(move |_| {
+        .on_start(move |_| {
             on_start.fetch_add(1, Ordering::SeqCst);
-        }))
-        .on_stop(Arc::new(move |_| {
+        })
+        .on_stop(move |_| {
             on_stop.fetch_add(1, Ordering::SeqCst);
-        }));
+        });
     let (_dir, db) = open_with(
         GkSqliteConfig::builder()
             .writer_thread(options)
@@ -372,14 +372,54 @@ fn writer_thread_options_name_the_thread_and_run_the_hooks() {
 fn the_stop_hook_runs_when_the_thread_panics() {
     let stopped = Arc::new(AtomicUsize::new(0));
     let on_stop = stopped.clone();
-    let options = GkThreadOptions::default().on_stop(Arc::new(move |_| {
+    let options = GkThreadOptions::default().on_stop(move |_| {
         on_stop.fetch_add(1, Ordering::SeqCst);
-    }));
+    });
     let handle = options
         .spawn_thread(0, || panic!("expected by the test"))
         .unwrap();
     assert!(handle.join().is_err());
     assert_eq!(stopped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn closures_given_to_the_database_are_freed() {
+    let held = Arc::new(());
+    let (hook, start, run, refused) = (held.clone(), held.clone(), held.clone(), held.clone());
+    let config = GkSqliteConfig::builder()
+        .on_connection_open(move |_, _| {
+            let _ = &hook;
+            Ok(())
+        })
+        .writer_thread(GkThreadOptions::default().on_start(move |_| {
+            let _ = &start;
+        }))
+        .build()
+        .unwrap();
+    let (_dir, db) = open_with(config);
+
+    db.transaction(move |_| {
+        let _ = &run;
+        Ok(())
+    })
+    .unwrap();
+    // The writer refuses a transaction while a session is open, and never runs it.
+    let session = db.begin_session().unwrap();
+    let outcome = db.transaction(move |_| {
+        let _ = &refused;
+        Ok(())
+    });
+    assert!(matches!(outcome, Err(GkSqliteErrorEnum::Timeout)));
+    // Answered after the refused message has been dealt with.
+    db.end_session(session, false).unwrap();
+    assert_eq!(
+        Arc::strong_count(&held),
+        3,
+        "only the two hooks still hold it"
+    );
+
+    drop(db);
+    assert_eq!(Arc::strong_count(&held), 1);
 }
 
 // ==== Writer regressions ====

@@ -368,6 +368,8 @@ fn apply_maps_validation_failure_to_invalid_input_without_touching_connection() 
     assert_eq!(int(&conn, "synchronous"), 2, "nothing may be applied");
 }
 
+fn implements_error<E: std::error::Error>(_: &E) {}
+
 #[test]
 fn error_type_surface() {
     assert_eq!(std::mem::size_of::<GkPragmaError>(), 1);
@@ -379,6 +381,6 @@ fn error_type_surface() {
         GkPragmaError::FORBIDDEN,
     ] {
         assert_eq!(e.to_string(), e.message());
-        let _: &dyn std::error::Error = &e;
+        implements_error(&e);
     }
 }

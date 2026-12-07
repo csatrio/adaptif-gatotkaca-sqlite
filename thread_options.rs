@@ -2,6 +2,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::erased::erased_closure;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
@@ -11,8 +12,10 @@ use std::thread;
 // Thread Options Definition
 // ============================================================================
 
-/// A hook called on a new thread with the thread's index.
-pub type GkThreadHook = Arc<dyn Fn(usize) + Send + Sync + 'static>;
+erased_closure!(
+    /// A hook called on a new thread with the thread's index.
+    struct GkThreadHook: Fn(index: usize)
+);
 
 /// How the writer thread is created: name, stack size and start/stop hooks. The writer has index 0.
 ///
@@ -22,14 +25,12 @@ pub type GkThreadHook = Arc<dyn Fn(usize) + Send + Sync + 'static>;
 ///
 /// ```text
 /// use adaptif_gatotkaca_sqlite::thread_options::GkThreadOptions;
-/// use std::sync::Arc;
-///
 /// let options = GkThreadOptions::default()
 ///     .named("my-writer")
 ///     .stack_size(512 * 1024)
-///     .on_start(Arc::new(|index| {
+///     .on_start(|index| {
 ///         let _ = index; // pin to a core here
-///     }));
+///     });
 /// let handle = options.spawn_thread(3, || {}).unwrap();
 /// handle.join().unwrap();
 /// ```
@@ -37,8 +38,8 @@ pub type GkThreadHook = Arc<dyn Fn(usize) + Send + Sync + 'static>;
 pub struct GkThreadOptions {
     prefix: String,
     stack_size: Option<usize>,
-    on_start: Option<GkThreadHook>,
-    on_stop: Option<GkThreadHook>,
+    on_start: Option<Arc<GkThreadHook>>,
+    on_stop: Option<Arc<GkThreadHook>>,
 }
 
 impl Default for GkThreadOptions {
@@ -78,14 +79,20 @@ impl GkThreadOptions {
     }
 
     /// Sets the hook run on the new thread, with its index, before its work.
-    pub fn on_start(mut self, hook: GkThreadHook) -> Self {
-        self.on_start = Some(hook);
+    pub fn on_start<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(usize) + Send + Sync + 'static,
+    {
+        self.on_start = Some(Arc::new(GkThreadHook::new(hook)));
         self
     }
 
     /// Sets the hook run on the thread, with its index, after its work (also when that unwinds).
-    pub fn on_stop(mut self, hook: GkThreadHook) -> Self {
-        self.on_stop = Some(hook);
+    pub fn on_stop<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(usize) + Send + Sync + 'static,
+    {
+        self.on_stop = Some(Arc::new(GkThreadHook::new(hook)));
         self
     }
 
@@ -121,7 +128,7 @@ impl GkThreadOptions {
             };
             // BRANCH: a start hook was configured
             if let Some(hook) = on_start {
-                hook(index);
+                hook.call(index);
             }
             f();
         })
@@ -130,7 +137,7 @@ impl GkThreadOptions {
 
 /// Runs the stop hook when the thread's work ends, normally or by unwinding.
 struct GkStopGuard {
-    hook: Option<GkThreadHook>,
+    hook: Option<Arc<GkThreadHook>>,
     index: usize,
 }
 
@@ -138,7 +145,7 @@ impl Drop for GkStopGuard {
     fn drop(&mut self) {
         // BRANCH: a stop hook was configured
         if let Some(hook) = self.hook.take() {
-            hook(self.index);
+            hook.call(self.index);
         }
     }
 }

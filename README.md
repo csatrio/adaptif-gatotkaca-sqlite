@@ -21,7 +21,7 @@ Callers see a unified connection-like handle (`GkSqliteDb`) with two APIs, a syn
 
 - **Zero Lock Primitives**: Strictly no `Mutex`, `RwLock`, `Condvar`, `parking_lot`, or `once_cell`. All concurrency is orchestrated via atomic counters (`Arc<AtomicU64>`), the lock-free writer queue (`GkTreiberChannel`, many producers and one consumer) and a lock-free reply oneshot (the `adaptif-gatotkaca-utils` oneshot).
 - **Low-Allocation Hot Path** (a write still allocates its SQL `Arc`; a `&'static str` SQL through the async API skips the copy):
-  - Statements use structured command enums (`GkSqliteWriteCommand`, `GkSqliteReadCommand`) rather than arbitrary heap-boxed closures (`Box<dyn FnOnce...>`); the closure-based path is `transaction`. SQL text travels as `GkSqlText`: a `&'static str` is carried without a copy.
+  - Statements use structured command enums (`GkSqliteWriteCommand`, `GkSqliteReadCommand`) rather than arbitrary heap-boxed closures; the closure-based path is `transaction`. The crate stores closures without trait objects. SQL text travels as `GkSqlText`: a `&'static str` is carried without a copy.
   - Replies to the writer protocol use oneshot nodes from a per-thread `GkTreiberPool` (64 per thread and reply type, then the heap).
   - Small parameters (up to 4 arguments) and small strings (up to 24 bytes) use inline stack storage via `GkSqliteParams` (`SmallVec<[GkSqliteValue; 4]>`) and `CompactString` (SSO).
 - **Native Query Classification**:

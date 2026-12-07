@@ -10,6 +10,8 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
 - `read` and the read-only `*_async` calls run on the calling thread before they return, as `GkReadMode::Inline` (the default) did. Their closures no longer need `Send + 'static`. To keep a long read off an async runtime's threads, wrap it in the runtime's blocking call.
 - `GkChannelKind`, `GkSqliteConfig::writer_channel`, the builder's `writer_channel`, `GkWriterQueueConfig::kind` / `with_kind` and the `kind()` methods of `GkWriterTx` / `GkWriterRx` are gone: there is one writer channel.
 - The `treiber-channel` feature is gone, so the crate has no Cargo features. A manifest that names it must drop it.
+- `GkThreadOptions::on_start` / `on_stop` take the closure itself instead of an `Arc` of it, and `thread_options::GkThreadHook` is gone.
+- `GkSqliteMsg::TransactionClosure` carries a `GkTransactionBody` (build it with `GkTransactionBody::new`) instead of a boxed closure.
 - The `executor` module is now `thread_options`; `GkThreadOptions` is still exported from the crate root.
 - `GkSqliteFuture::wait` is gone: the future is driven by `poll` only. Use the synchronous method to block.
 - Polling a `GkSqliteFuture` that already completed from a read panics, as std's `Ready` does.
@@ -20,6 +22,7 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
 - Reading `TEXT` that is not valid UTF-8 through `query_records` / `query_records_async` is an error. Before, it silently returned an empty string.
 
 ### Changed
+- No trait objects, except in the signature of `std::error::Error::source`: stored closures and the writer queue's thread-local senders are held as a pointer with functions compiled for the concrete type.
 - The reply channel is the library's oneshot. Writer-protocol replies take their node from a per-thread `GkTreiberPool`.
 - Dropping the last `GkWriterTx` wakes the receiver at once. An idle writer no longer wakes every 25 ms.
 - Writer batches no longer wait on a timer: a batch is committed when the queue is drained. In non-autocommit mode it is also committed before any message that is not a write or a transaction closure, and a full or 5 ms old batch is still committed while writes keep coming.

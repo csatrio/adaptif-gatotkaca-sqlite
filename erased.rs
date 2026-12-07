@@ -1,0 +1,187 @@
+//! Closures whose type the crate cannot name (a caller's hook or transaction), stored without a trait object.
+//!
+//! [`erased_closure!`] writes out, for one signature, the boxed closure and the functions that call and free it. Those
+//! functions are generic, so each is compiled for the concrete closure type.
+
+// ============================================================================
+// Macro Definition
+// ============================================================================
+
+/// Defines a struct that holds any closure of one signature, with `new(closure)` and `call(args)`.
+///
+/// `Fn` gives a `Send + Sync` holder that can be called any number of times; `FnOnce` gives a `Send` holder that
+/// `call` consumes. The methods have the visibility of the struct.
+macro_rules! erased_closure {
+    // The fields, the constructor's body and `Drop`: the same for both kinds.
+    (@holder $(#[$meta:meta])* $vis:vis $name:ident ($($arg:ident: $ty:ty),*) -> $ret:ty) => {
+        $(#[$meta])*
+        $vis struct $name {
+            /// The `Box<F>` that `new` leaked.
+            data: ::std::ptr::NonNull<()>,
+            call_fn: unsafe fn(::std::ptr::NonNull<()>, $($ty),*) -> $ret,
+            drop_fn: unsafe fn(::std::ptr::NonNull<()>),
+        }
+
+        impl Drop for $name {
+            fn drop(&mut self) {
+                // SAFETY: `data` and `drop_fn` were made together in `new`, and nothing has freed the box.
+                unsafe { (self.drop_fn)(self.data) }
+            }
+        }
+    };
+
+    (@drop_fn) => {
+        /// # Safety
+        /// `data` is a leaked `Box<F>`, and is not used again.
+        unsafe fn drop_erased<F>(data: ::std::ptr::NonNull<()>) {
+            // SAFETY: the caller's contract.
+            drop(unsafe { Box::from_raw(data.cast::<F>().as_ptr()) });
+        }
+    };
+
+    ($(#[$meta:meta])* $vis:vis struct $name:ident: Fn($($arg:ident: $ty:ty),*) -> $ret:ty) => {
+        erased_closure!(@holder $(#[$meta])* $vis $name ($($arg: $ty),*) -> $ret);
+
+        // SAFETY: the only thing held is an `F`, which `new` requires to be `Send + Sync`.
+        unsafe impl Send for $name {}
+        // SAFETY: as above; `call` reaches the `F` only by shared reference.
+        unsafe impl Sync for $name {}
+
+        impl $name {
+            $vis fn new<F>(f: F) -> Self
+            where
+                F: Fn($($ty),*) -> $ret + Send + Sync + 'static,
+            {
+                /// # Safety
+                /// `data` is a live leaked `Box<F>`.
+                unsafe fn call_erased<F: Fn($($ty),*) -> $ret>(
+                    data: ::std::ptr::NonNull<()>,
+                    $($arg: $ty),*
+                ) -> $ret {
+                    // SAFETY: the caller's contract.
+                    let f = unsafe { data.cast::<F>().as_ref() };
+                    f($($arg),*)
+                }
+                erased_closure!(@drop_fn);
+                Self {
+                    data: ::std::ptr::NonNull::from(Box::leak(Box::new(f))).cast(),
+                    call_fn: call_erased::<F>,
+                    drop_fn: drop_erased::<F>,
+                }
+            }
+
+            $vis fn call(&self, $($arg: $ty),*) -> $ret {
+                // SAFETY: `data` holds the `F` that `call_fn` was compiled for, and lives as long as `self`.
+                unsafe { (self.call_fn)(self.data, $($arg),*) }
+            }
+        }
+    };
+
+    // `Fn` that returns nothing.
+    ($(#[$meta:meta])* $vis:vis struct $name:ident: Fn($($arg:ident: $ty:ty),*)) => {
+        erased_closure!($(#[$meta])* $vis struct $name: Fn($($arg: $ty),*) -> ());
+    };
+
+    ($(#[$meta:meta])* $vis:vis struct $name:ident: FnOnce($($arg:ident: $ty:ty),*) -> $ret:ty) => {
+        erased_closure!(@holder $(#[$meta])* $vis $name ($($arg: $ty),*) -> $ret);
+
+        // SAFETY: the only thing held is an `F`, which `new` requires to be `Send`.
+        unsafe impl Send for $name {}
+
+        impl $name {
+            $vis fn new<F>(f: F) -> Self
+            where
+                F: FnOnce($($ty),*) -> $ret + Send + 'static,
+            {
+                /// # Safety
+                /// `data` is a leaked `Box<F>`, and is not used again.
+                unsafe fn call_erased<F: FnOnce($($ty),*) -> $ret>(
+                    data: ::std::ptr::NonNull<()>,
+                    $($arg: $ty),*
+                ) -> $ret {
+                    // SAFETY: the caller's contract. The local box frees the closure, also when it panics.
+                    let f = unsafe { Box::from_raw(data.cast::<F>().as_ptr()) };
+                    f($($arg),*)
+                }
+                erased_closure!(@drop_fn);
+                Self {
+                    data: ::std::ptr::NonNull::from(Box::leak(Box::new(f))).cast(),
+                    call_fn: call_erased::<F>,
+                    drop_fn: drop_erased::<F>,
+                }
+            }
+
+            $vis fn call(self, $($arg: $ty),*) -> $ret {
+                // `call_fn` takes the box over, so `Drop` must not run.
+                let this = ::std::mem::ManuallyDrop::new(self);
+                // SAFETY: `data` holds the `F` that `call_fn` was compiled for, and this is its last use.
+                unsafe { (this.call_fn)(this.data, $($arg),*) }
+            }
+        }
+    };
+}
+
+pub(crate) use erased_closure;
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+// These need no SQLite, so Miri can run them: `cargo +nightly miri test --lib`.
+#[cfg(test)]
+mod tests {
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::Arc,
+    };
+
+    erased_closure!(struct GkShared: Fn(out: &mut Vec<u8>, byte: u8) -> usize);
+    erased_closure!(struct GkOnce: FnOnce(out: &mut Vec<u8>) -> usize);
+
+    #[test]
+    fn a_shared_closure_runs_repeatedly_and_keeps_its_captures_until_dropped() {
+        let held = Arc::new(7u8);
+        let captured = held.clone();
+        let erased = GkShared::new(move |out, byte| {
+            out.push(byte + *captured);
+            out.len()
+        });
+        let mut out = Vec::new();
+        assert_eq!(erased.call(&mut out, 1), 1);
+        assert_eq!(erased.call(&mut out, 2), 2);
+        assert_eq!(out, [8, 9]);
+        assert_eq!(Arc::strong_count(&held), 2);
+        drop(erased);
+        assert_eq!(Arc::strong_count(&held), 1);
+    }
+
+    #[test]
+    fn a_once_closure_frees_its_captures_once_whether_run_dropped_or_panicking() {
+        let held = Arc::new(());
+        let mut out = Vec::new();
+
+        let captured = held.clone();
+        let run = GkOnce::new(move |out| {
+            drop(captured);
+            out.push(1);
+            out.len()
+        });
+        assert_eq!(run.call(&mut out), 1);
+        assert_eq!(Arc::strong_count(&held), 1);
+
+        let captured = held.clone();
+        drop(GkOnce::new(move |_| Arc::strong_count(&captured)));
+        assert_eq!(Arc::strong_count(&held), 1);
+
+        let captured = held.clone();
+        let panics = GkOnce::new(move |_| panic!("expected by the test: {captured:?}"));
+        assert!(catch_unwind(AssertUnwindSafe(|| panics.call(&mut out))).is_err());
+        assert_eq!(Arc::strong_count(&held), 1);
+    }
+
+    #[test]
+    fn a_closure_without_captures_works() {
+        let erased = GkOnce::new(|out| out.len());
+        assert_eq!(erased.call(&mut vec![1, 2]), 2);
+    }
+}

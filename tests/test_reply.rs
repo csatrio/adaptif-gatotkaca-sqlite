@@ -5,7 +5,6 @@
 use adaptif_gatotkaca_sqlite::reply::*;
 
 use std::{
-    any::Any,
     future::Future,
     pin::Pin,
     sync::{
@@ -123,8 +122,10 @@ fn error_codes_and_display() {
         GkReplyError::TIMEOUT.to_string(),
         GkReplyError::TIMEOUT.message()
     );
-    let boxed: Box<dyn std::error::Error> = Box::new(GkReplyError::DISCONNECTED);
-    assert!(!boxed.to_string().is_empty());
+    fn text<E: std::error::Error>(error: E) -> String {
+        error.to_string()
+    }
+    assert!(!text(GkReplyError::DISCONNECTED).is_empty());
     assert_eq!(std::mem::size_of::<GkReplyError>(), 1);
 }
 
@@ -133,7 +134,7 @@ fn types_are_send() {
     fn assert_send<T: Send>() {}
     assert_send::<GkReplySender<Vec<u8>>>();
     assert_send::<GkReplyReceiver<Vec<u8>>>();
-    assert_send::<GkReplyReceiver<Box<dyn Any + Send>>>();
+    assert_send::<GkReplyReceiver<std::cell::Cell<u8>>>();
 }
 
 #[test]
@@ -439,10 +440,10 @@ fn receiver_dropped_while_other_thread_sends() {
 #[test]
 fn payload_types() {
     bounded(LIMIT, || {
-        let (tx, rx) = reply_channel::<Box<dyn Any + Send>>();
-        tx.send(Box::new(42_u32));
-        let any = rx.wait().unwrap();
-        assert_eq!(*any.downcast::<u32>().unwrap(), 42);
+        // a fat pointer
+        let (tx, rx) = reply_channel::<Box<str>>();
+        tx.send("forty-two".into());
+        assert_eq!(&*rx.wait().unwrap(), "forty-two");
 
         let (tx, rx) = reply_channel::<Vec<u8>>();
         let h = after(Duration::from_millis(5), move || tx.send(vec![1, 2, 3]));

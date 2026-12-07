@@ -36,8 +36,8 @@ README; rules for working on the code belong here.
   a trait object seems to be needed, write an inline `macro_rules!` inside the function or module that uses it instead:
   the macro expands to the concrete types, so the compiler sees no trait object. Agents are encouraged to do this.
   Exception: a signature the standard library fixes, such as `std::error::Error::source`, must keep its `dyn`.
-  The crate already has `dyn` uses (for example the connection hook, the thread hooks and the transaction closure). They
-  predate this rule. Don't add new ones, and change an existing one only in a change of its own.
+  The only `dyn` left is that `source` signature. A closure that must be stored (a hook, the transaction body) goes in
+  a type made by `erased_closure!` (`erased.rs`).
 
 ## Layout
 
@@ -52,6 +52,7 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `reply.rs`: the reply oneshot (the `adaptif-gatotkaca-utils` oneshot, with pooled nodes).
 - `counter.rs`: values, parameters, the write outcome and the commit counter.
 - `thread_options.rs`: `GkThreadOptions`, for the writer thread.
+- `erased.rs`: `erased_closure!`, which stores a closure without a trait object.
 - `sync_api.rs`: the synchronous methods of `GkSqliteDb`.
 - `async_api.rs`: `GkSqliteFuture`, `read` and the `*_async` methods.
 - `sqltext.rs`: `GkSqlText`.

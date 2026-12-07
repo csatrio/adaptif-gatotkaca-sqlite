@@ -5,6 +5,7 @@
 pub mod async_api;
 pub mod config;
 pub mod counter;
+mod erased;
 pub mod error;
 pub mod pragma;
 pub mod queue;

@@ -9,6 +9,7 @@ use crate::{
     counter::{
         GkCompactStr, GkSqliteCommitCounter, GkSqliteParams, GkSqliteValue, GkSqliteWriteOutcome,
     },
+    erased::erased_closure,
     error::GkSqliteErrorEnum,
     queue::{GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx, writer_queue},
     sqltext::GkSqlText,
@@ -44,8 +45,10 @@ pub struct GkSqliteRowRecord {
     pub values: SmallVec<[GkSqliteValue; 8]>,
 }
 
-/// A write transaction body run on the writer thread.
-type GkTransactionBody = Box<dyn FnOnce(&mut Connection) -> Result<(), GkSqliteErrorEnum> + Send>;
+erased_closure!(
+    /// A write transaction body run on the writer thread.
+    pub struct GkTransactionBody: FnOnce(conn: &mut Connection) -> Result<(), GkSqliteErrorEnum>
+);
 /// Where the writer reports the outcome of one write.
 type GkWriteReply = GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>;
 /// A session waiting for the writer: id, reply channel, time queued.
@@ -422,7 +425,7 @@ impl GkWriter {
             reply.send(Err(GkSqliteErrorEnum::SqliteError(e)));
             return;
         }
-        let result = match closure(&mut self.conn) {
+        let result = match closure.call(&mut self.conn) {
             Ok(()) => {
                 let _ = sp_release(&self.conn);
                 Ok((0, self.conn.last_insert_rowid()))

@@ -12,7 +12,7 @@ use crate::{
     reader, records_from_conn,
     reply::reply_channel,
     router::{self, is_explicit_transaction_sql},
-    writer::{GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand},
+    writer::{GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, GkTransactionBody},
 };
 use rusqlite::Row;
 use std::sync::Arc;
@@ -289,7 +289,7 @@ impl GkSqliteDb {
         R: Send + 'static,
     {
         let (res_tx, res_rx) = reply_channel();
-        let closure = Box::new(move |conn: &mut rusqlite::Connection| {
+        let closure = GkTransactionBody::new(move |conn: &mut rusqlite::Connection| {
             let res = f(conn)?;
             res_tx.send(res);
             Ok(())

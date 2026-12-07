@@ -49,9 +49,10 @@ use adaptif_gatotkaca_utils::{
     GkReceiver, GkSender, GkTreiberChannel, GkTreiberChannelConfig, GkTreiberChannelError,
 };
 use std::{
-    any::Any,
+    any::TypeId,
     cell::RefCell,
     fmt,
+    ptr::NonNull,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -203,10 +204,49 @@ impl<T: Send + 'static> Drop for GkTxState<T> {
 // Thread-Local Senders
 // ============================================================================
 
-/// One thread's sender for one queue, type-erased because the map holds queues of different message types.
+/// One thread's sender for one queue. The map holds queues of different message types, so the sender is kept as a
+/// pointer, with the message type's id and the destructor compiled for it.
 struct GkTlsSender {
     shared: Arc<GkQueueShared>,
-    sender: Box<dyn Any>,
+    message: TypeId,
+    /// The leaked `Box<GkSender<Option<T>>>`.
+    sender: NonNull<()>,
+    drop_sender: unsafe fn(NonNull<()>),
+}
+
+impl GkTlsSender {
+    fn new<T: Send + 'static>(shared: Arc<GkQueueShared>, sender: GkSender<Option<T>>) -> Self {
+        /// # Safety
+        /// `sender` is a leaked `Box<GkSender<Option<T>>>`, and is not used again.
+        unsafe fn drop_boxed<T: Send + 'static>(sender: NonNull<()>) {
+            // SAFETY: the caller's contract.
+            drop(unsafe { Box::from_raw(sender.cast::<GkSender<Option<T>>>().as_ptr()) });
+        }
+        Self {
+            shared,
+            message: TypeId::of::<T>(),
+            sender: NonNull::from(Box::leak(Box::new(sender))).cast(),
+            drop_sender: drop_boxed::<T>,
+        }
+    }
+
+    /// The sender, if it is one for messages of type `T`.
+    #[inline]
+    fn sender<T: Send + 'static>(&mut self) -> Option<&mut GkSender<Option<T>>> {
+        // BRANCH: only the type `new` stored may be given back
+        if self.message != TypeId::of::<T>() {
+            return None;
+        }
+        // SAFETY: `sender` is the live box of exactly this type, borrowed as long as `self` is.
+        Some(unsafe { self.sender.cast::<GkSender<Option<T>>>().as_mut() })
+    }
+}
+
+impl Drop for GkTlsSender {
+    fn drop(&mut self) {
+        // SAFETY: `sender` and `drop_sender` were made together in `new`, and nothing has freed the box.
+        unsafe { (self.drop_sender)(self.sender) }
+    }
 }
 
 thread_local! {
@@ -247,10 +287,7 @@ fn create_and_send<T: Send + 'static>(
     send_slot(&mut sender, slot);
     map.insert(
         state.shared.id,
-        GkTlsSender {
-            shared: state.shared.clone(),
-            sender: Box::new(sender),
-        },
+        GkTlsSender::new(state.shared.clone(), sender),
     );
     true
 }
@@ -268,7 +305,7 @@ fn send_treiber<T: Send + 'static>(state: &GkTxState<T>, value: T) -> Result<(),
             return create_and_send(&mut map, state, &mut slot, &mut dead);
         };
         // BRANCH: this thread already has a sender for the queue (the hot path; ids are unique, so the type matches)
-        match entry.sender.downcast_mut::<GkSender<Option<T>>>() {
+        match entry.sender::<T>() {
             Some(sender) => {
                 send_slot(sender, &mut slot);
                 true
