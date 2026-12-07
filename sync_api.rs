@@ -6,7 +6,7 @@
 // ============================================================================
 
 use crate::{
-    GkSavepointAction, GkSqlText, GkSqliteDb, GkSqliteParams, GkSqliteRowRecord,
+    GkCallerId, GkSavepointAction, GkSqlText, GkSqliteDb, GkSqliteParams, GkSqliteRowRecord,
     GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
     reader,
@@ -37,11 +37,6 @@ impl GkSqliteDb {
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
         let params_vec: GkSqliteParams = params.into();
 
-        // Check for raw transaction keywords
-        if is_explicit_transaction_sql(sql) {
-            return Err(GkSqliteErrorEnum::UseTransactionApi);
-        }
-
         let is_readonly = self.classify_statement(sql)?;
 
         if is_readonly {
@@ -51,18 +46,28 @@ impl GkSqliteDb {
                 sql: GkSqlText::from_copy(sql),
                 params: params_vec,
             };
-            self.writer.call(|reply| GkSqliteMsg::Write { cmd, reply })
+            self.send_write(cmd)
         }
+    }
+
+    fn send_write(
+        &self,
+        cmd: GkSqliteWriteCommand,
+    ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
+        let caller = GkCallerId::current();
+        self.writer
+            .call(|reply| GkSqliteMsg::Write { caller, cmd, reply })
     }
 
     /// Executes an arbitrary batch of statements.
     /// Non-readonly batches are routed to the dedicated writer thread.
+    ///
+    /// A batch without transaction control is atomic. One with `BEGIN`, `COMMIT` and the like runs as SQLite runs a
+    /// script: it stops at the first error, and a transaction it leaves open stays this thread's.
     pub fn execute_batch(&self, sql: &str) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
-        if is_explicit_transaction_sql(sql) {
-            return Err(GkSqliteErrorEnum::UseTransactionApi);
-        }
-
-        let is_readonly = self.with_reader(|conn| router::is_readonly_batch(conn, sql))?;
+        let is_readonly = !self.in_transaction()
+            && !is_explicit_transaction_sql(sql)
+            && self.with_reader(|conn| router::is_readonly_batch(conn, sql))?;
 
         if is_readonly {
             self.with_reader(|conn| {
@@ -77,7 +82,7 @@ impl GkSqliteDb {
             let cmd = GkSqliteWriteCommand::ExecuteBatch {
                 sql: GkSqlText::from_copy(sql),
             };
-            self.writer.call(|reply| GkSqliteMsg::Write { cmd, reply })
+            self.send_write(cmd)
         }
     }
 
@@ -100,8 +105,7 @@ impl GkSqliteDb {
             .into_iter()
             .map(|p| (sql_arc.clone(), p))
             .collect();
-        let cmd = GkSqliteWriteCommand::TransactionStatements { statements };
-        self.writer.call(|reply| GkSqliteMsg::Write { cmd, reply })
+        self.send_write(GkSqliteWriteCommand::TransactionStatements { statements })
     }
 
     /// Executes a read query expecting a single row on a thread-local reader connection.
@@ -119,9 +123,7 @@ impl GkSqliteDb {
                 sql: GkSqlText::from_copy(sql),
                 params,
             };
-            let records = self
-                .writer
-                .call(|reply| GkSqliteMsg::ReadFallback { cmd, reply })?;
+            let records = self.query_on_writer(cmd)?;
             return self.map_first_record(records, f);
         }
 
@@ -149,9 +151,7 @@ impl GkSqliteDb {
                 sql: GkSqlText::from_copy(sql),
                 params,
             };
-            let records = self
-                .writer
-                .call(|reply| GkSqliteMsg::ReadFallback { cmd, reply })?;
+            let records = self.query_on_writer(cmd)?;
             return self.map_records(records, f);
         }
 
@@ -174,15 +174,22 @@ impl GkSqliteDb {
                 sql: GkSqlText::from_copy(sql),
                 params: params_val,
             };
-            return self
-                .writer
-                .call(|reply| GkSqliteMsg::ReadFallback { cmd, reply });
+            return self.query_on_writer(cmd);
         }
 
         // BRANCH: Execute directly on thread-local reader connection
         self.with_reader(|conn| {
             records_from_conn(conn, sql, rusqlite::params_from_iter(params_val.iter()))
         })
+    }
+
+    fn query_on_writer(
+        &self,
+        cmd: GkSqliteReadCommand,
+    ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum> {
+        let caller = GkCallerId::current();
+        self.writer
+            .call(|reply| GkSqliteMsg::ReadFallback { caller, cmd, reply })
     }
 
     /// Runs `f` over the first row the writer returned.
@@ -274,14 +281,19 @@ impl GkSqliteDb {
             Ok(())
         });
 
-        self.writer
-            .call(|reply| GkSqliteMsg::TransactionClosure { closure, reply })?;
+        let caller = GkCallerId::current();
+        self.writer.call(|reply| GkSqliteMsg::TransactionClosure {
+            caller,
+            closure,
+            reply,
+        })?;
         res_rx.wait().map_err(|_| GkSqliteErrorEnum::WriterDead)
     }
 
     pub fn begin_session(&self) -> Result<u64, GkSqliteErrorEnum> {
+        let caller = GkCallerId::current();
         self.writer
-            .call(|reply| GkSqliteMsg::BeginSession { reply })
+            .call(|reply| GkSqliteMsg::BeginSession { caller, reply })
     }
 
     pub fn session_execute(

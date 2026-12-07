@@ -29,11 +29,11 @@ fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
-/// `sql` from its first keyword on: without leading whitespace, comments and empty statements.
-fn from_first_keyword(mut sql: &str) -> &str {
+/// `sql` without leading whitespace and comments, and without empty statements when `semicolons` is set.
+fn skip_blank(mut sql: &str, semicolons: bool) -> &str {
     loop {
-        sql = sql.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';');
-        // BRANCH: a line comment, a block comment (unterminated ones run to the end), or the keyword
+        sql = sql.trim_start_matches(|c: char| c.is_ascii_whitespace() || (semicolons && c == ';'));
+        // BRANCH: a line comment, a block comment (unterminated ones run to the end), or something else
         sql = if let Some(comment) = sql.strip_prefix("--") {
             comment.split_once('\n').map_or("", |(_, rest)| rest)
         } else if let Some(comment) = sql.strip_prefix("/*") {
@@ -44,16 +44,64 @@ fn from_first_keyword(mut sql: &str) -> &str {
     }
 }
 
-/// Returns true if the statement is an explicit transaction command that must use `db.transaction()`.
+/// `sql` from its first keyword on.
+fn from_first_keyword(sql: &str) -> &str {
+    skip_blank(sql, true)
+}
+
+/// The leading run of letters, and what follows it.
+fn split_word(sql: &str) -> (&str, &str) {
+    let end = sql
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(sql.len());
+    sql.split_at(end)
+}
+
+/// A statement that opens, closes or marks a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GkTxnVerb {
+    Begin,
+    /// `COMMIT` or `END`.
+    Commit,
+    /// `ROLLBACK` of the whole transaction.
+    Rollback,
+    /// `ROLLBACK TO` a savepoint, which leaves the transaction open.
+    RollbackTo,
+    Savepoint,
+    Release,
+}
+
+/// The transaction-control statement `sql` starts with, if it does.
+pub(crate) fn transaction_verb(sql: &str) -> Option<GkTxnVerb> {
+    let (word, rest) = split_word(from_first_keyword(sql));
+    let is = |keyword: &str| word.eq_ignore_ascii_case(keyword);
+    Some(if is("BEGIN") {
+        GkTxnVerb::Begin
+    } else if is("COMMIT") || is("END") {
+        GkTxnVerb::Commit
+    } else if is("ROLLBACK") {
+        let (mut next, rest) = split_word(skip_blank(rest, false));
+        if next.eq_ignore_ascii_case("TRANSACTION") {
+            next = split_word(skip_blank(rest, false)).0;
+        }
+        if next.eq_ignore_ascii_case("TO") {
+            GkTxnVerb::RollbackTo
+        } else {
+            GkTxnVerb::Rollback
+        }
+    } else if is("SAVEPOINT") {
+        GkTxnVerb::Savepoint
+    } else if is("RELEASE") {
+        GkTxnVerb::Release
+    } else {
+        return None;
+    })
+}
+
+/// Returns true if the statement is transaction control: `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT` or
+/// `RELEASE`. It runs on the writer.
 pub fn is_explicit_transaction_sql(sql: &str) -> bool {
-    let statement = from_first_keyword(sql);
-    let keyword = statement
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .next()
-        .unwrap_or_default();
-    ["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"]
-        .iter()
-        .any(|kw| keyword.eq_ignore_ascii_case(kw))
+    transaction_verb(sql).is_some()
 }
 
 /// Returns true if the statement is a PRAGMA that mutates database or WAL state.
@@ -78,20 +126,19 @@ pub fn is_state_modifying_pragma(sql: &str) -> bool {
 /// Needs no connection, so callers can skip opening or borrowing the reader entirely.
 #[inline]
 pub fn cached_readonly(sql: &str) -> Option<bool> {
-    READONLY_CACHE.with(|c| c.borrow().get(sql).copied())
+    // A thread that is exiting has no cache left.
+    READONLY_CACHE
+        .try_with(|c| c.borrow().get(sql).copied())
+        .ok()
+        .flatten()
 }
 
 /// Classifies a statement directly via SQLite's native `sqlite3_stmt_readonly`, remembering the
 /// answer per thread. Parses with `conn.prepare()` (not the statement cache) so write statements
 /// never occupy a slot in the reader's compiled-statement cache.
 pub fn is_readonly_statement(conn: &Connection, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
-    // BRANCH: Reject raw transaction control statements
-    if is_explicit_transaction_sql(sql) {
-        return Err(GkSqliteErrorEnum::UseTransactionApi);
-    }
-
-    // BRANCH: Always force state-modifying PRAGMAs to writer
-    if is_state_modifying_pragma(sql) {
+    // BRANCH: Transaction control and state-modifying PRAGMAs go to the writer, whatever SQLite calls them
+    if is_explicit_transaction_sql(sql) || is_state_modifying_pragma(sql) {
         return Ok(false);
     }
 
@@ -106,7 +153,8 @@ pub fn is_readonly_statement(conn: &Connection, sql: &str) -> Result<bool, GkSql
 }
 
 fn remember_readonly(sql: &str, readonly: bool) {
-    READONLY_CACHE.with(|c| {
+    // `Err`: the thread is exiting, and there is nothing to remember it for.
+    let _ = READONLY_CACHE.try_with(|c| {
         let mut map = c.borrow_mut();
         if map.len() >= READONLY_CACHE_LIMIT {
             map.clear();
@@ -129,11 +177,9 @@ pub fn is_readonly_batch(conn: &Connection, sql: &str) -> Result<bool, GkSqliteE
     // Stops at the first write: a later statement may need what an earlier one creates.
     while readonly && let Some(statement) = statements.next()? {
         let text = statement.expanded_sql().unwrap_or_default();
-        // BRANCH: Reject raw transaction control statements
-        if is_explicit_transaction_sql(&text) {
-            return Err(GkSqliteErrorEnum::UseTransactionApi);
-        }
-        readonly = !is_state_modifying_pragma(&text) && statement.readonly();
+        readonly = !is_explicit_transaction_sql(&text)
+            && !is_state_modifying_pragma(&text)
+            && statement.readonly();
     }
     // BRANCH: short enough to keep
     if sql.len() <= CACHED_BATCH_LIMIT {

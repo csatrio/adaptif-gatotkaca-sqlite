@@ -16,9 +16,47 @@ pub enum GkSqliteErrorEnum {
     Timeout,
     NotAutocommit,
     InvalidInput(&'static str),
+    /// Code that would have panicked, reported instead.
+    Panic(GkPanicError),
+    /// The transaction this thread opened was rolled back without its asking. Send `ROLLBACK` (or `BEGIN`) to go on.
+    TransactionAborted,
 }
 
 pub type GkSqliteError = GkSqliteErrorEnum;
+
+/// Where a panic was caught or avoided: one byte, no allocation. The panic's own message went to the panic hook.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GkPanicError(u8);
+
+impl GkPanicError {
+    /// A `transaction` closure panicked. Its writes were rolled back.
+    pub const TRANSACTION_BODY: Self = Self(1);
+    /// The `on_connection_open` hook panicked. The connection was closed.
+    pub const CONNECTION_HOOK: Self = Self(2);
+    /// A `GkSqliteFuture` was polled after it had completed.
+    pub const FUTURE_POLLED_AGAIN: Self = Self(3);
+    /// The calling thread is exiting and its thread-local readers are gone.
+    pub const THREAD_EXITING: Self = Self(4);
+
+    /// The numeric code.
+    #[inline(always)]
+    pub const fn code(self) -> u8 {
+        self.0
+    }
+
+    /// A short description.
+    pub const fn message(self) -> &'static str {
+        // BRANCH: one arm per named constant
+        match self.0 {
+            1 => "a transaction closure panicked",
+            2 => "the connection hook panicked",
+            3 => "a future was polled after it completed",
+            4 => "the calling thread is exiting",
+            _ => "unknown panic",
+        }
+    }
+}
 
 impl fmt::Display for GkSqliteErrorEnum {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -28,7 +66,7 @@ impl fmt::Display for GkSqliteErrorEnum {
             Self::WriterDead => write!(f, "SQLite writer thread has disconnected or terminated"),
             Self::UseTransactionApi => write!(
                 f,
-                "Explicit transaction keywords (BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT, RELEASE) are not allowed in SQL handed to the database; use db.transaction() or a session instead"
+                "This method cannot run transaction control (BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT, RELEASE); use execute or execute_batch"
             ),
             Self::Timeout => write!(f, "Operation timed out"),
             Self::NotAutocommit => {
@@ -38,6 +76,11 @@ impl fmt::Display for GkSqliteErrorEnum {
                 )
             }
             Self::InvalidInput(msg) => write!(f, "Invalid input: {}", msg),
+            Self::Panic(panic) => write!(f, "Panic avoided: {}", panic.message()),
+            Self::TransactionAborted => write!(
+                f,
+                "The transaction was rolled back; send ROLLBACK or BEGIN to continue"
+            ),
         }
     }
 }

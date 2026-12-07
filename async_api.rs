@@ -6,11 +6,11 @@
 // ============================================================================
 
 use crate::{
-    GkSqlText, GkSqliteDb, GkSqliteParams, GkSqliteRowRecord, GkSqliteWriteOutcome,
+    GkCallerId, GkPanicError, GkSqlText, GkSqliteDb, GkSqliteParams, GkSqliteRowRecord,
+    GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
     reader,
     reply::GkReplyReceiver,
-    router::is_explicit_transaction_sql,
     writer::{GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, records_from_conn},
 };
 use rusqlite::{Connection, Row};
@@ -25,7 +25,8 @@ use std::{
 // ============================================================================
 
 enum GkFutureState<T> {
-    /// Finished when the method returned: a read, or a call that failed before it reached the writer.
+    /// Finished when the method returned: a read, or a call that failed before it reached the writer. `None` once
+    /// the result has been handed out.
     Ready(Option<Result<T, GkSqliteErrorEnum>>),
     /// Waiting for the writer thread.
     Pending(GkReplyReceiver<Result<T, GkSqliteErrorEnum>>),
@@ -41,8 +42,6 @@ pub struct GkSqliteFuture<T> {
 }
 
 impl<T> Unpin for GkSqliteFuture<T> {}
-
-const POLLED_AFTER_COMPLETION: &str = "GkSqliteFuture polled after it completed";
 
 impl<T: Send> GkSqliteFuture<T> {
     fn ready(result: Result<T, GkSqliteErrorEnum>) -> Self {
@@ -68,14 +67,17 @@ impl<T: Send> Future for GkSqliteFuture<T> {
     type Output = Result<T, GkSqliteErrorEnum>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let state = &mut self.get_mut().state;
         // BRANCH: finished at call time, or poll the writer's reply
-        match &mut self.get_mut().state {
-            GkFutureState::Ready(result) => {
-                Poll::Ready(result.take().expect(POLLED_AFTER_COMPLETION))
+        match state {
+            GkFutureState::Ready(result) => Poll::Ready(result.take().unwrap_or(Err(
+                GkSqliteErrorEnum::Panic(GkPanicError::FUTURE_POLLED_AGAIN),
+            ))),
+            GkFutureState::Pending(rx) => {
+                let reply = std::task::ready!(Pin::new(rx).poll(cx));
+                *state = GkFutureState::Ready(None);
+                Poll::Ready(reply.unwrap_or(Err(GkSqliteErrorEnum::WriterDead)))
             }
-            GkFutureState::Pending(rx) => Pin::new(rx)
-                .poll(cx)
-                .map(|reply| reply.unwrap_or(Err(GkSqliteErrorEnum::WriterDead))),
         }
     }
 }
@@ -89,7 +91,7 @@ impl GkSqliteDb {
     /// future. `f` must not call back into this database.
     ///
     /// It does not wait for earlier writes; `await` the write first (its acknowledgement already implies the
-    /// commit).
+    /// commit). It never sees an open transaction, the caller's own included.
     pub fn read<T, F>(&self, f: F) -> GkSqliteFuture<T>
     where
         T: Send,
@@ -99,6 +101,9 @@ impl GkSqliteDb {
     }
 
     /// Async `execute`: write statements go to the writer thread, read-only ones run on the calling thread.
+    ///
+    /// A transaction opened with `BEGIN` belongs to the thread that sent it, not to the task: tasks that share a
+    /// thread share the transaction. Use a session where that matters.
     pub fn execute_async(
         &self,
         sql: impl Into<GkSqlText>,
@@ -106,10 +111,6 @@ impl GkSqliteDb {
     ) -> GkSqliteFuture<GkSqliteWriteOutcome> {
         let sql: GkSqlText = sql.into();
         let params: GkSqliteParams = params.into();
-        // BRANCH: raw transaction control must use the transaction API
-        if is_explicit_transaction_sql(&sql) {
-            return GkSqliteFuture::ready(Err(GkSqliteErrorEnum::UseTransactionApi));
-        }
         let readonly = match self.classify_statement(&sql) {
             Ok(r) => r,
             // BRANCH: classification failed (bad SQL)
@@ -120,10 +121,12 @@ impl GkSqliteDb {
             return GkSqliteFuture::ready(self.execute_on_reader(&sql, &params));
         }
         let cmd = GkSqliteWriteCommand::Execute { sql, params };
-        GkSqliteFuture::from_writer(
-            self.writer
-                .submit(|reply| GkSqliteMsg::Write { cmd, reply }),
-        )
+        let caller = GkCallerId::current();
+        GkSqliteFuture::from_writer(self.writer.submit(|reply| GkSqliteMsg::Write {
+            caller,
+            cmd,
+            reply,
+        }))
     }
 
     /// Async single-row query. The statement must be read-only (use `execute_async` or
@@ -192,13 +195,21 @@ impl GkSqliteDb {
             });
         }
         let cmd = GkSqliteReadCommand::QueryAll { sql, params };
-        GkSqliteFuture::from_writer(
-            self.writer
-                .submit(|reply| GkSqliteMsg::ReadFallback { cmd, reply }),
-        )
+        let caller = GkCallerId::current();
+        GkSqliteFuture::from_writer(self.writer.submit(|reply| GkSqliteMsg::ReadFallback {
+            caller,
+            cmd,
+            reply,
+        }))
     }
 
     fn require_readonly(&self, sql: &str) -> Result<(), GkSqliteErrorEnum> {
+        // BRANCH: these run on a reader, which cannot see the transaction
+        if self.in_transaction() {
+            return Err(GkSqliteErrorEnum::InvalidInput(
+                "this thread holds a transaction; use query_records_async, which reads inside it",
+            ));
+        }
         // BRANCH: reject statements that must run on the writer
         if self.classify_statement(sql)? {
             Ok(())

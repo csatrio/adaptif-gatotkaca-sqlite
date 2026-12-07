@@ -4,7 +4,7 @@
 
 use crate::SqliteFastU64Map;
 use crate::config::GkConnectionOptions;
-use crate::error::GkSqliteErrorEnum;
+use crate::error::{GkPanicError, GkSqliteErrorEnum};
 use rusqlite::{Connection, OpenFlags, Params, Row};
 use std::{cell::RefCell, collections::hash_map::Entry};
 
@@ -33,7 +33,7 @@ impl GkSqliteReader {
     where
         F: FnOnce(&Connection) -> Result<R, GkSqliteErrorEnum>,
     {
-        READERS.with(|cell| {
+        let read = |cell: &RefCell<SqliteFastU64Map<Connection>>| {
             // BRANCH: an outer read on this thread holds the connections
             let Ok(mut map) = cell.try_borrow_mut() else {
                 return Err(GkSqliteErrorEnum::InvalidInput(
@@ -59,7 +59,11 @@ impl GkSqliteReader {
             }
 
             result
-        })
+        };
+        // BRANCH: called from a thread-local destructor, after the readers are gone
+        READERS
+            .try_with(read)
+            .unwrap_or(Err(GkSqliteErrorEnum::Panic(GkPanicError::THREAD_EXITING)))
     }
 
     /// Completely closes and removes the cached reader connection for `db_id` on this thread.
@@ -74,10 +78,13 @@ impl GkSqliteReader {
         });
     }
 
-    /// Completely clears all cached reader connections on this thread.
+    /// Completely clears all cached reader connections on this thread. Does nothing from inside a read callback, or
+    /// while the thread is exiting.
     pub fn clear_thread_readers() {
-        READERS.with(|cell| {
-            cell.borrow_mut().clear();
+        let _ = READERS.try_with(|cell| {
+            if let Ok(mut map) = cell.try_borrow_mut() {
+                map.clear();
+            }
         });
     }
 }

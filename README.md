@@ -162,7 +162,31 @@ let total: i64 = db.transaction(|conn| {
 })?;
 ```
 
-- Transaction control (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`) in SQL handed to the database returns `UseTransactionApi`, also later in a batch. Use `transaction` or a session (with `session_savepoint`) instead.
+- A panic in the closure is caught: its writes are rolled back, the call returns `Panic(GkPanicError::TRANSACTION_BODY)` and the writer goes on. This needs unwinding: with `panic = "abort"` in your profile the process ends instead.
+- Inside the closure, `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` nest as usual. Don't `COMMIT` or `ROLLBACK` the closure's transaction: return `Ok` or `Err`.
+
+### BEGIN, COMMIT and savepoints in SQL
+
+`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT` and `RELEASE` work through `execute`, `execute_batch` and `execute_async`, with SQLite's own meaning and errors:
+
+```rust
+db.execute("BEGIN", ())?;
+db.execute("INSERT INTO users (name) VALUES (?1)", ("ivan",))?;
+let n: i64 = db.query_row("SELECT count(*) FROM users", (), |r| r.get(0))?;  // sees ivan
+db.execute("COMMIT", ())?;
+
+db.execute_batch("BEGIN; UPDATE users SET name = upper(name); COMMIT;")?;
+```
+
+The transaction belongs to **the thread that opened it**, as it would to a connection of its own (`db.in_transaction()` tells whether it holds one):
+
+- That thread's statements and `query_*` calls run in the transaction, on the writer. `transaction` and `execute_many` nest in it.
+- Writes from other threads wait until it ends, and fail with `Timeout` if that takes longer than `busy_timeout`. Their `set_autocommit_mode` and `checkpoint` fail with `Timeout` at once. Their reads go on, and see only committed data.
+- `read` never sees it, and `query_row_async` and `query_map_async` return an error while it is open. Use `query_records_async`.
+- A batch that fails part-way leaves its transaction open: send `ROLLBACK`. A batch without transaction control stays atomic.
+- It is rolled back when idle for 15 s, or when the database is closed. If it ends without the thread asking (idle, or SQLite's own rollback as in `INSERT OR ROLLBACK`), that thread's writes return `TransactionAborted` until it sends `ROLLBACK`, `COMMIT`, `RELEASE` or `BEGIN`, so that nothing meant for the transaction commits on its own.
+- **Async:** ownership follows the thread, not the task. Tasks that share a thread share the transaction, and a task that moves to another thread leaves it behind. Use a session there. `await` the `BEGIN` before relying on it.
+- `query_*`, `session_query_*` and `execute_many` can't run these statements (`UseTransactionApi`).
 
 ### Sessions
 
@@ -173,6 +197,8 @@ let session = db.begin_session()?;
 db.session_execute(session, "INSERT INTO users (name) VALUES (?1)", ("heidi",))?;
 let outcome = db.end_session(session, true)?;   // true = commit, false = roll back
 ```
+
+A session is a transaction held by an id instead of a thread: any thread, or any async task, that has the id may use it. `COMMIT` or `ROLLBACK` sent through `session_execute` ends it.
 
 Writes that arrive while a session is open queue behind it, including `INSERT ... RETURNING` through `query_*`. A `transaction`, `set_autocommit_mode` or `checkpoint` does not queue: it fails with `Timeout` at once. So use the `session_*` methods for the session's own statements: a plain write from the thread that holds the session waits for it, and fails when the session is rolled back as idle. Keep sessions short. Plain `query_*` calls do not see a session's uncommitted writes; use `session_query_*`. A session ends by itself, with a rollback, when it is idle for 15 s, when SQLite rolls its transaction back (for example `INSERT OR ROLLBACK`), or when the database is dropped or closed.
 
@@ -266,7 +292,9 @@ Reader connections are thread-local and opened on a thread's first read, so ever
 |---|---|
 | `SqliteError(rusqlite::Error)` | the statement failed in SQLite |
 | `WriterDead` | the writer thread stopped |
-| `UseTransactionApi` | transaction control (`BEGIN`, `COMMIT`, ...) in SQL handed to the database |
+| `UseTransactionApi` | transaction control (`BEGIN`, `COMMIT`, ...) through a method that can't run it |
+| `TransactionAborted` | this thread's transaction was rolled back without its asking |
+| `Panic(GkPanicError)` | something panicked or would have; the one-byte code says what (transaction closure, connection hook, future polled again, thread exiting) |
 | `Timeout` | a wait exceeded its limit |
 | `NotAutocommit` | the operation needs autocommit mode |
 | `InvalidInput(&str)` | bad input, such as an invalid config |

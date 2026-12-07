@@ -23,7 +23,7 @@ pub use async_api::GkSqliteFuture;
 pub use config::*;
 pub use counter::*;
 pub use crossbeam_utils;
-pub use error::{GkSqliteError, GkSqliteErrorEnum};
+pub use error::{GkPanicError, GkSqliteError, GkSqliteErrorEnum};
 pub use pragma::GkSqlitePragmas;
 pub use queue::GkQueueError;
 pub use reader::{GkSqliteReader, query_map, query_row};
@@ -52,13 +52,13 @@ static DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// It counts its own owners: [`open`](Self::open) returns a `GkRefCounted<GkSqliteDb>`, cloning that is cheap, and the
 /// writer stops with the last clone.
 pub struct GkSqliteDb {
-    refs: AtomicU32,
-    id: u64,
-    path: Box<str>,
     config: GkSqliteConfig,
     reader_options: GkConnectionOptions,
     writer: GkSqliteWriterHandle,
+    path: Box<str>,
+    id: u64,
     committed: GkRefCounted<GkSqliteCommitCounter>,
+    refs: AtomicU32,
 }
 
 intrusive_refcount!(GkSqliteDb);
@@ -146,10 +146,21 @@ impl GkSqliteDb {
         self.writer.is_autocommit_mode()
     }
 
+    /// Whether the calling thread holds a transaction it opened with `BEGIN` or `SAVEPOINT`. While it does, its
+    /// statements and `query_*` calls run in that transaction, on the writer.
+    #[inline]
+    pub fn in_transaction(&self) -> bool {
+        self.writer.holds_transaction()
+    }
+
     /// Read-only classification of one statement. A thread-local cache answers repeats without
     /// borrowing the reader connection or calling into SQLite.
     #[inline]
     fn classify_statement(&self, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
+        // BRANCH: a reader cannot see the caller's open transaction
+        if self.in_transaction() {
+            return Ok(false);
+        }
         if let Some(readonly) = router::cached_readonly(sql) {
             // Transaction-control SQL is never cached as classified, so this is safe to short-circuit.
             return Ok(readonly);

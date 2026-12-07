@@ -4,8 +4,8 @@
 // ==== Import Definition ====
 
 use adaptif_gatotkaca_sqlite::{
-    GkConnectionRole, GkRefCounted, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqliteMsg,
-    GkSqlitePragmas, GkSqliteValue, GkThreadOptions, pragma::GkSynchronous, rusqlite,
+    GkConnectionRole, GkPanicError, GkRefCounted, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
+    GkSqliteMsg, GkSqlitePragmas, GkSqliteValue, GkThreadOptions, pragma::GkSynchronous, rusqlite,
     writer::CTL_SHUTDOWN,
 };
 use std::{
@@ -257,10 +257,6 @@ fn async_api_round_trip() {
             .unwrap();
     assert_eq!(ret.len(), 1);
     // BRANCH: errors
-    assert!(matches!(
-        block_on(db.execute_async("BEGIN", ())),
-        Err(GkSqliteErrorEnum::UseTransactionApi)
-    ));
     assert!(matches!(
         block_on(db.query_row_async("INSERT INTO t (n) VALUES (1)", (), |r| r.get::<_, i64>(0))),
         Err(GkSqliteErrorEnum::InvalidInput(_))
@@ -616,43 +612,335 @@ fn a_batch_is_split_the_way_sqlite_splits_it() {
     assert_eq!(notes, ["a;b", "t"]);
 }
 
-// ==== Transaction control outside the transaction API ====
+// ==== Transaction control in SQL ====
 
-fn refused<T>(result: Result<T, GkSqliteErrorEnum>) -> bool {
-    matches!(result, Err(GkSqliteErrorEnum::UseTransactionApi))
+/// How many ids another thread sees: only what is committed.
+fn committed_ids(db: &GkRefCounted<GkSqliteDb>) -> Vec<i64> {
+    thread::scope(|scope| scope.spawn(|| ids(db)).join().unwrap())
+}
+
+fn run(db: &GkSqliteDb, sql: &str) -> Result<(), GkSqliteErrorEnum> {
+    db.execute(sql, ()).map(|_| ())
 }
 
 #[test]
-fn a_batch_cannot_commit_the_writers_transaction() {
+fn begin_and_commit_make_a_transaction_of_the_calling_thread() {
     let (_dir, db) = open_seeded();
-    assert!(refused(
-        db.execute_batch("INSERT INTO t VALUES (2); COMMIT")
+    assert!(!db.in_transaction());
+    run(&db, "BEGIN").unwrap();
+    assert!(db.in_transaction());
+    run(&db, "INSERT INTO t VALUES (2)").unwrap();
+    // The thread reads its own writes, through every sync query; others read what is committed.
+    assert_eq!(ids(&db), [1, 2]);
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM t", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(db.query_records("SELECT id FROM t", ()).unwrap().len(), 2);
+    assert_eq!(committed_ids(&db), [1]);
+    let before = db.last_committed();
+    run(&db, "COMMIT").unwrap();
+    assert!(db.last_committed() > before);
+    assert!(!db.in_transaction());
+    assert_eq!(committed_ids(&db), [1, 2]);
+
+    run(&db, "begin immediate transaction").unwrap();
+    run(&db, "INSERT INTO t VALUES (3)").unwrap();
+    run(&db, "/* undo */ ROLLBACK").unwrap();
+    assert_eq!(ids(&db), [1, 2]);
+    run(&db, "BEGIN").unwrap();
+    run(&db, "INSERT INTO t VALUES (4)").unwrap();
+    run(&db, "END").unwrap();
+    assert_eq!(committed_ids(&db), [1, 2, 4]);
+}
+
+#[test]
+fn savepoints_nest_and_the_outermost_release_commits() {
+    let (_dir, db) = open_seeded();
+    run(&db, "SAVEPOINT outer_one").unwrap();
+    run(&db, "INSERT INTO t VALUES (2)").unwrap();
+    run(&db, "SAVEPOINT inner_one").unwrap();
+    run(&db, "INSERT INTO t VALUES (3)").unwrap();
+    run(&db, "ROLLBACK TO inner_one").unwrap();
+    run(&db, "RELEASE inner_one").unwrap();
+    assert!(db.in_transaction());
+    assert_eq!(committed_ids(&db), [1]);
+    run(&db, "RELEASE outer_one").unwrap();
+    assert!(!db.in_transaction());
+    assert_eq!(committed_ids(&db), [1, 2]);
+}
+
+#[test]
+fn a_batch_may_control_transactions() {
+    let (_dir, db) = open_seeded();
+    db.execute_batch("BEGIN; INSERT INTO t VALUES (2); INSERT INTO t VALUES (3); COMMIT;")
+        .unwrap();
+    assert!(!db.in_transaction());
+    assert_eq!(committed_ids(&db), [1, 2, 3]);
+    // Control further in: the statements before it commit as SQLite would, and once only.
+    db.execute_batch("INSERT INTO t VALUES (4); BEGIN; INSERT INTO t VALUES (5); ROLLBACK;")
+        .unwrap();
+    assert_eq!(ids(&db), [1, 2, 3, 4]);
+    // A batch may leave its transaction open for later calls.
+    db.execute_batch("BEGIN; INSERT INTO t VALUES (6)").unwrap();
+    assert!(db.in_transaction());
+    db.execute_batch("INSERT INTO t VALUES (7); COMMIT")
+        .unwrap();
+    assert_eq!(committed_ids(&db), [1, 2, 3, 4, 6, 7]);
+}
+
+#[test]
+fn transaction_control_reports_what_sqlite_reports() {
+    let (_dir, db) = open_seeded();
+    for sql in ["COMMIT", "ROLLBACK", "RELEASE nothing"] {
+        assert!(run(&db, sql).is_err(), "{sql}");
+    }
+    run(&db, "BEGIN").unwrap();
+    assert!(run(&db, "BEGIN").is_err());
+    // A failed statement leaves the transaction open.
+    assert!(run(&db, "INSERT INTO t VALUES (1)").is_err());
+    assert!(db.in_transaction());
+    run(&db, "INSERT INTO t VALUES (2)").unwrap();
+    run(&db, "COMMIT").unwrap();
+    assert_eq!(committed_ids(&db), [1, 2]);
+}
+
+#[test]
+fn writes_of_other_threads_wait_for_an_open_transaction() {
+    let (_dir, db) = open_seeded();
+    run(&db, "BEGIN").unwrap();
+    run(&db, "INSERT INTO t VALUES (2)").unwrap();
+    let handle = db.clone();
+    let other = thread::spawn(move || {
+        handle.execute("INSERT INTO t VALUES (3)", ()).unwrap();
+        handle
+            .transaction(|conn| Ok(conn.execute("INSERT INTO t VALUES (4)", [])?))
+            .unwrap();
+    });
+    thread::sleep(Duration::from_millis(100));
+    assert!(!other.is_finished(), "joined or ran beside the transaction");
+    run(&db, "ROLLBACK").unwrap();
+    other.join().unwrap();
+    assert_eq!(ids(&db), [1, 3, 4], "the rollback took only its own");
+}
+
+#[test]
+fn two_threads_may_each_begin_and_commit() {
+    let (_dir, db) = open_seeded();
+    thread::scope(|scope| {
+        for thread_no in 0..4i64 {
+            let db = &db;
+            scope.spawn(move || {
+                for i in 0..25i64 {
+                    let id = 1000 * (thread_no + 1) + i;
+                    run(db, "BEGIN").unwrap();
+                    db.execute("INSERT INTO t VALUES (?1)", (id,)).unwrap();
+                    run(db, "COMMIT").unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(ids(&db).len(), 101);
+}
+
+#[test]
+fn transaction_closures_and_execute_many_nest_in_a_transaction() {
+    let (_dir, db) = open_seeded();
+    run(&db, "BEGIN").unwrap();
+    db.transaction(|conn| Ok(conn.execute("INSERT INTO t VALUES (2)", [])?))
+        .unwrap();
+    db.execute_many("INSERT INTO t VALUES (?1)", vec![(3,).into()])
+        .unwrap();
+    // One that fails undoes its own writes only.
+    let failed = db.execute_many("INSERT INTO t VALUES (?1)", vec![(4,).into(), (1,).into()]);
+    assert!(failed.is_err());
+    assert!(db.in_transaction());
+    assert_eq!(ids(&db), [1, 2, 3]);
+    assert!(matches!(
+        db.begin_session(),
+        Err(GkSqliteErrorEnum::InvalidInput(_))
     ));
-    assert!(refused(
-        db.execute_batch("INSERT INTO t VALUES (3); /* c */ END")
-    ));
-    assert!(refused(db.execute("-- c\n COMMIT", ())));
-    assert!(refused(db.execute("END", ())));
-    // Refused as a whole: nothing before the COMMIT stayed.
+    run(&db, "ROLLBACK").unwrap();
     assert_eq!(ids(&db), [1]);
 }
 
 #[test]
-fn a_session_cannot_be_committed_behind_its_back() {
+fn a_transaction_the_writer_lost_does_not_carry_on_in_autocommit() {
     let (_dir, db) = open_seeded();
-    let session = db.begin_session().unwrap();
-    db.session_execute(session, "INSERT INTO t VALUES (2)", ())
+    run(&db, "BEGIN").unwrap();
+    run(&db, "INSERT INTO t VALUES (2)").unwrap();
+    // SQLite rolls the whole transaction back.
+    assert!(run(&db, "INSERT OR ROLLBACK INTO t VALUES (1)").is_err());
+    assert!(!db.in_transaction());
+    for sql in ["INSERT INTO t VALUES (3)", "SAVEPOINT s"] {
+        assert!(
+            matches!(run(&db, sql), Err(GkSqliteErrorEnum::TransactionAborted)),
+            "{sql}"
+        );
+    }
+    assert!(matches!(
+        db.transaction(|_| Ok(())),
+        Err(GkSqliteErrorEnum::TransactionAborted)
+    ));
+    run(&db, "ROLLBACK").unwrap();
+    assert_eq!(ids(&db), [1]);
+    run(&db, "INSERT INTO t VALUES (4)").unwrap();
+    assert_eq!(ids(&db), [1, 4]);
+
+    // COMMIT says that nothing was committed; BEGIN starts afresh.
+    run(&db, "BEGIN").unwrap();
+    assert!(run(&db, "INSERT OR ROLLBACK INTO t VALUES (1)").is_err());
+    assert!(matches!(
+        run(&db, "COMMIT"),
+        Err(GkSqliteErrorEnum::TransactionAborted)
+    ));
+    run(&db, "BEGIN").unwrap();
+    assert!(run(&db, "INSERT OR ROLLBACK INTO t VALUES (1)").is_err());
+    run(&db, "BEGIN").unwrap();
+    run(&db, "COMMIT").unwrap();
+}
+
+#[test]
+fn an_idle_transaction_is_rolled_back_and_its_thread_is_told() {
+    let (_dir, db) = open_seeded();
+    run(&db, "BEGIN").unwrap();
+    run(&db, "INSERT INTO t VALUES (2)").unwrap();
+    // The writer's idle limit is 15 s.
+    thread::sleep(Duration::from_millis(15_500));
+    assert!(!db.in_transaction());
+    assert!(matches!(
+        run(&db, "INSERT INTO t VALUES (3)"),
+        Err(GkSqliteErrorEnum::TransactionAborted)
+    ));
+    run(&db, "ROLLBACK").unwrap();
+    assert_eq!(ids(&db), [1]);
+}
+
+#[test]
+fn async_transaction_control_works() {
+    let (_dir, db) = open_seeded();
+    // Sent together, they run in order and in one transaction.
+    let begin = db.execute_async("BEGIN", ());
+    let insert = db.execute_async("INSERT INTO t VALUES (2)", ());
+    block_on(begin).unwrap();
+    block_on(insert).unwrap();
+    let rows = block_on(db.query_records_async("SELECT id FROM t", ())).unwrap();
+    assert_eq!(rows.len(), 2);
+    // These two run on a reader, which could not see the row.
+    assert!(matches!(
+        block_on(db.query_row_async("SELECT count(*) FROM t", (), |r| r.get::<_, i64>(0))),
+        Err(GkSqliteErrorEnum::InvalidInput(_))
+    ));
+    block_on(db.execute_async("COMMIT", ())).unwrap();
+    assert_eq!(committed_ids(&db), [1, 2]);
+}
+
+#[test]
+fn a_session_ends_when_its_sql_ends_the_transaction() {
+    let (_dir, db) = open_seeded();
+    for (ending, kept) in [("ROLLBACK", &[1][..]), ("COMMIT", &[1, 2][..])] {
+        let session = db.begin_session().unwrap();
+        db.session_execute(session, "INSERT INTO t VALUES (2)", ())
+            .unwrap();
+        db.session_execute(session, ending, ()).unwrap();
+        assert!(db.end_session(session, true).is_err(), "{ending}");
+        assert_eq!(ids(&db), kept, "{ending}");
+    }
+}
+
+#[test]
+fn methods_that_cannot_control_transactions_say_so() {
+    let (_dir, db) = open_seeded();
+    let refused = |result| matches!(result, Err(GkSqliteErrorEnum::UseTransactionApi));
+    assert!(refused(
+        db.execute_many("COMMIT", vec![().into()]).map(drop)
+    ));
+    assert!(refused(db.query_records("BEGIN", ()).map(drop)));
+    assert!(!db.in_transaction());
+}
+
+// ==== Panics ====
+
+fn panicked(result: Result<(), GkSqliteErrorEnum>, expected: GkPanicError) -> bool {
+    matches!(result, Err(GkSqliteErrorEnum::Panic(code)) if code == expected)
+}
+
+#[test]
+fn a_panicking_transaction_closure_leaves_the_writer_running() {
+    for autocommit in [true, false] {
+        let (_dir, db) = open_with(
+            GkSqliteConfig::builder()
+                .autocommit_mode(autocommit)
+                .build()
+                .unwrap(),
+        );
+        run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+        let outcome: Result<(), _> = db.transaction(|conn| {
+            conn.execute("INSERT INTO t VALUES (1)", [])?;
+            panic!("expected by the test")
+        });
+        assert!(panicked(outcome, GkPanicError::TRANSACTION_BODY));
+        run(&db, "INSERT INTO t VALUES (2)").unwrap();
+        assert_eq!(ids(&db), [2], "autocommit = {autocommit}");
+
+        // Inside the caller's own transaction, which stays open.
+        run(&db, "BEGIN").unwrap();
+        run(&db, "INSERT INTO t VALUES (3)").unwrap();
+        let outcome: Result<(), _> = db.transaction(|conn| {
+            conn.execute("INSERT INTO t VALUES (4)", [])?;
+            panic!("expected by the test")
+        });
+        assert!(panicked(outcome, GkPanicError::TRANSACTION_BODY));
+        run(&db, "COMMIT").unwrap();
+        assert_eq!(ids(&db), [2, 3]);
+    }
+}
+
+#[test]
+fn a_panicking_connection_hook_is_an_error() {
+    let writer = GkSqliteConfig::builder()
+        .on_connection_open(|_, _| panic!("expected by the test"))
+        .build()
         .unwrap();
-    assert!(refused(db.session_execute(session, "COMMIT", ())));
-    assert!(refused(db.session_execute_batch(
-        session,
-        "INSERT INTO t VALUES (3); COMMIT"
-    )));
-    assert!(refused(db.session_query_records(session, "COMMIT", ())));
-    db.end_session(session, false).unwrap();
-    assert_eq!(ids(&db), [1], "the rollback undid everything");
-    // Outside a session, where `execute_many` runs.
-    assert!(refused(db.execute_many("COMMIT", vec![().into()])));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hook.db");
+    let opened = GkSqliteDb::open(path.to_str().unwrap(), writer).map(drop);
+    assert!(panicked(opened, GkPanicError::CONNECTION_HOOK));
+
+    let reader = GkSqliteConfig::builder()
+        .on_connection_open(|_, role| {
+            assert!(role == GkConnectionRole::Writer, "expected by the test");
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let (_dir, db) = open_with(reader);
+    let read = db.query_records("SELECT 1", ()).map(drop);
+    assert!(panicked(read, GkPanicError::CONNECTION_HOOK));
+}
+
+#[test]
+fn polling_a_completed_future_is_an_error() {
+    let (_dir, db) = open_seeded();
+    let mut cx = Context::from_waker(Waker::noop());
+    for mut future in [
+        db.execute_async("SELECT nope", ()),
+        db.execute_async("INSERT INTO t VALUES (2)", ()),
+    ] {
+        while Pin::new(&mut future).poll(&mut cx).is_pending() {
+            thread::yield_now();
+        }
+        let Poll::Ready(again) = Pin::new(&mut future).poll(&mut cx) else {
+            panic!("pending again");
+        };
+        assert!(panicked(again.map(drop), GkPanicError::FUTURE_POLLED_AGAIN));
+    }
+}
+
+#[test]
+fn a_thread_name_with_a_nul_byte_is_an_error() {
+    let options = GkThreadOptions::default().named("bad\0name");
+    assert!(options.spawn_thread(0, || {}).is_err());
 }
 
 // ==== Failures that must not look like success ====
@@ -735,14 +1023,11 @@ fn reading_from_inside_a_row_callback_is_an_error() {
 }
 
 #[test]
-fn closing_reports_a_writer_that_panicked() {
+fn closing_after_a_closure_panic_succeeds() {
     let (_dir, mut db) = open_seeded();
     let outcome: Result<(), _> = db.transaction(|_| panic!("expected by the test"));
-    assert!(matches!(outcome, Err(GkSqliteErrorEnum::WriterDead)));
-    assert!(matches!(
-        GkSqliteDb::close(&mut db),
-        Err(GkSqliteErrorEnum::WriterDead)
-    ));
+    assert!(panicked(outcome, GkPanicError::TRANSACTION_BODY));
+    GkSqliteDb::close(&mut db).unwrap();
 }
 
 #[test]

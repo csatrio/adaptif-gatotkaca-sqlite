@@ -6,6 +6,7 @@ use crate::erased::erased_closure;
 use adaptif_gatotkaca_utils::GkRefCounted;
 use std::fmt;
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::thread;
 
 // ============================================================================
@@ -113,6 +114,13 @@ impl GkThreadOptions {
         index: usize,
         f: F,
     ) -> io::Result<thread::JoinHandle<()>> {
+        // BRANCH: `spawn` panics on a name with a NUL byte
+        if self.prefix.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a thread name cannot contain a NUL byte",
+            ));
+        }
         let mut builder = thread::Builder::new().name(format!("{}-{}", self.prefix, index));
         // BRANCH: a stack size was configured
         if let Some(bytes) = self.stack_size {
@@ -144,8 +152,11 @@ struct GkStopGuard {
 impl Drop for GkStopGuard {
     fn drop(&mut self) {
         // BRANCH: a stop hook was configured
-        if let Some(hook) = self.hook.take() {
-            hook.call(self.index);
+        // A second panic while the first unwinds would abort the process.
+        if let Some(hook) = self.hook.take()
+            && catch_unwind(AssertUnwindSafe(|| hook.call(self.index))).is_err()
+        {
+            log::error!("thread stop hook panicked");
         }
     }
 }

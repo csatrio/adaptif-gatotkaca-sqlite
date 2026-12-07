@@ -3,12 +3,18 @@
 // ============================================================================
 
 use crate::{
-    erased::erased_closure, error::GkSqliteErrorEnum, pragma::GkSqlitePragmas,
+    erased::erased_closure,
+    error::{GkPanicError, GkSqliteErrorEnum},
+    pragma::GkSqlitePragmas,
     thread_options::GkThreadOptions,
 };
 use adaptif_gatotkaca_utils::GkRefCounted;
 use rusqlite::Connection;
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    panic::{AssertUnwindSafe, catch_unwind},
+    time::Duration,
+};
 
 // ============================================================================
 // Connection Hook Definition
@@ -35,6 +41,16 @@ impl fmt::Debug for GkConnectionHook {
     }
 }
 
+/// SQLite holds the timeout as an `int` of milliseconds, and rusqlite panics on more.
+fn check_busy_timeout(timeout: Duration) -> Result<(), GkSqliteErrorEnum> {
+    if timeout.as_millis() > i32::MAX as u128 {
+        return Err(GkSqliteErrorEnum::InvalidInput(
+            "busy_timeout must be at most i32::MAX milliseconds",
+        ));
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Connection Options Definition
 // ============================================================================
@@ -42,22 +58,24 @@ impl fmt::Debug for GkConnectionHook {
 /// Everything needed to open and initialise one connection kind. Built from [`GkSqliteConfig`].
 #[derive(Debug, Clone)]
 pub struct GkConnectionOptions {
-    pub role: GkConnectionRole,
-    pub busy_timeout: Duration,
     pub pragmas: GkSqlitePragmas,
+    pub busy_timeout: Duration,
     pub hook: Option<GkRefCounted<GkConnectionHook>>,
+    pub role: GkConnectionRole,
 }
 
 impl GkConnectionOptions {
     /// Runs the post-open initialisation shared by writer and reader connections.
     pub fn initialise(&self, conn: &Connection) -> Result<(), GkSqliteErrorEnum> {
+        check_busy_timeout(self.busy_timeout)?;
         // First, so that a pragma which needs a lock waits as long as every later statement does.
         conn.busy_timeout(self.busy_timeout)?;
         self.pragmas.apply(conn)?;
         conn.set_prepared_statement_cache_capacity(crate::writer::STATEMENT_CACHE_CAPACITY);
         // BRANCH: user hook registered
         if let Some(hook) = &self.hook {
-            hook.call(conn, self.role)?;
+            catch_unwind(AssertUnwindSafe(|| hook.call(conn, self.role)))
+                .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::CONNECTION_HOOK))??;
         }
         Ok(())
     }
@@ -137,12 +155,7 @@ impl GkSqliteConfig {
                 "writer_queue_size must be at least 1",
             ));
         }
-        // BRANCH: SQLite holds the timeout as an `int` of milliseconds, and rusqlite panics on more
-        if self.busy_timeout.as_millis() > i32::MAX as u128 {
-            return Err(GkSqliteErrorEnum::InvalidInput(
-                "busy_timeout must be at most i32::MAX milliseconds",
-            ));
-        }
+        check_busy_timeout(self.busy_timeout)?;
         self.writer_pragmas
             .validate()
             .map_err(|e| GkSqliteErrorEnum::InvalidInput(e.message()))?;

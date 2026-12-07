@@ -21,16 +21,22 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
   - `GkSqlText::Shared` holds a `GkRefCounted<GkSqlString>`, and `From<Arc<str>>` for `GkSqlText` is now `From<GkRefCounted<GkSqlString>>`.
 - The `executor` module is now `thread_options`; `GkThreadOptions` is still exported from the crate root.
 - `GkSqliteFuture::wait` is gone: the future is driven by `poll` only. Use the synchronous method to block.
-- Polling a `GkSqliteFuture` that already completed from a read panics, as std's `Ready` does.
 - `GkSqliteConfig::read_timeout`, the builder's `read_timeout`, `GkSqliteCommitCounter::wait_for`, `get_last_token` and `set_last_token` are gone. The writer publishes the commit before it replies, so an acknowledged write was always visible already and the wait never ran for one.
 - Plain `query_*` calls no longer see the uncommitted writes of a session that the same thread wrote to. Before, they waited `read_timeout` and then read through the writer connection. Use `session_query_*`.
 - `queue::TREIBER_DISCONNECT_POLL` is gone: nothing polls.
 - `reply::GkReplyReceiver::is_ready` is gone. Use `try_take`.
 - Reading `TEXT` that is not valid UTF-8 through `query_records` / `query_records_async` is an error. Before, it silently returned an empty string.
-- Transaction control (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`) is `UseTransactionApi` wherever SQL is handed over: also later in a batch, after a comment, and in `session_*` and `execute_many`.
+- `GkSqliteMsg::Write`, `ReadFallback`, `TransactionClosure` and `BeginSession` carry the sender's `GkCallerId`.
+- `GkSqliteErrorEnum` has two new variants, `Panic` and `TransactionAborted`: an exhaustive `match` must name them.
+- `is_readonly_statement` and `is_readonly_batch` answer `false` for transaction control instead of `UseTransactionApi`.
 - `close` returns `WriterDead` when the writer thread had panicked. Before, it returned `Ok`.
 - A `busy_timeout` over `i32::MAX` milliseconds is rejected by `validate`. Before, the writer thread panicked on it.
 - A `:memory:` database uses SQLite's `memdb` VFS instead of a shared cache: a read waits for the write in progress (an open session included) up to `busy_timeout`, and the database is limited to 1 GiB (SQLite's default for `memdb`).
+
+### Added
+- `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT` and `RELEASE` work through `execute`, `execute_batch`, `execute_async` and the `session_execute` methods, with SQLite's meaning. A transaction opened this way belongs to the thread that opened it; `GkSqliteDb::in_transaction` tells whether the calling thread holds one.
+- A panic in a `transaction` closure or in the `on_connection_open` hook is caught and returned as `Panic(GkPanicError)`, a one-byte code. A panicking closure no longer stops the writer. (Under `panic = "abort"` the process still ends.)
+- Polling a completed `GkSqliteFuture` returns `Panic(GkPanicError::FUTURE_POLLED_AGAIN)`, and a call from a thread-local destructor returns `Panic(GkPanicError::THREAD_EXITING)`, instead of panicking. A writer thread name with a NUL byte is an error.
 
 ### Changed
 - No trait objects, except in the signature of `std::error::Error::source`: stored closures and the writer queue's thread-local senders are held as a pointer with functions compiled for the concrete type.
