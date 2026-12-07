@@ -9,10 +9,7 @@
 use adaptif_gatotkaca_sqlite::rusqlite::{Connection, OpenFlags, params};
 use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb};
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -244,51 +241,46 @@ fn writes_multi_ours(db: &GkSqliteDb, threads: usize, n: usize) -> f64 {
 
 // ==== Mixed: one writer + readers for a fixed time ====
 
-fn mixed(readers: usize, secs: u64, ours: Option<Arc<GkSqliteDb>>, path: &str) -> (f64, f64) {
-    let stop = Arc::new(AtomicBool::new(false));
-    let reads = Arc::new(AtomicU64::new(0));
-    let writes = Arc::new(AtomicU64::new(0));
-    let gate = Arc::new(GkStartGate::default());
-    let mut handles = Vec::new();
-    for r in 0..readers {
-        let (stop, reads, gate, path) =
-            (stop.clone(), reads.clone(), gate.clone(), path.to_owned());
-        let ours = ours.clone();
-        handles.push(thread::spawn(move || {
-            let conn = ours.is_none().then(|| open_rusqlite(&path, true));
-            gate.wait();
-            let mut k = 0usize;
-            let mut local = 0u64;
-            while !stop.load(Ordering::Relaxed) {
-                let id = 1 + ((k * 7919 + r * 131) as i64 % ROWS);
-                // BRANCH: our engine or a per-thread rusqlite connection
-                match (&ours, &conn) {
-                    (Some(db), _) => {
-                        let _: (String, i64) = db
-                            .query_row(POINT_SQL, (id,), |x| Ok((x.get(0)?, x.get(1)?)))
-                            .unwrap();
+fn mixed(readers: usize, secs: u64, ours: Option<&GkSqliteDb>, path: &str) -> (f64, f64) {
+    let stop = AtomicBool::new(false);
+    let reads = AtomicU64::new(0);
+    let writes = AtomicU64::new(0);
+    let gate = GkStartGate::default();
+    // The scope returns once every thread has finished, so the clock is read after the last one.
+    let start = thread::scope(|scope| {
+        for r in 0..readers {
+            let (stop, reads, gate) = (&stop, &reads, &gate);
+            scope.spawn(move || {
+                let conn = ours.is_none().then(|| open_rusqlite(path, true));
+                gate.wait();
+                let mut k = 0usize;
+                let mut local = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let id = 1 + ((k * 7919 + r * 131) as i64 % ROWS);
+                    // BRANCH: our engine or a per-thread rusqlite connection
+                    match (&ours, &conn) {
+                        (Some(db), _) => {
+                            let _: (String, i64) = db
+                                .query_row(POINT_SQL, (id,), |x| Ok((x.get(0)?, x.get(1)?)))
+                                .unwrap();
+                        }
+                        (None, Some(conn)) => {
+                            let _: (String, i64) = conn
+                                .prepare_cached(POINT_SQL)
+                                .unwrap()
+                                .query_row([id], |x| Ok((x.get(0)?, x.get(1)?)))
+                                .unwrap();
+                        }
+                        (None, None) => unreachable!(),
                     }
-                    (None, Some(conn)) => {
-                        let _: (String, i64) = conn
-                            .prepare_cached(POINT_SQL)
-                            .unwrap()
-                            .query_row([id], |x| Ok((x.get(0)?, x.get(1)?)))
-                            .unwrap();
-                    }
-                    (None, None) => unreachable!(),
+                    k += 1;
+                    local += 1;
                 }
-                k += 1;
-                local += 1;
-            }
-            reads.fetch_add(local, Ordering::Relaxed);
-        }));
-    }
-    {
-        let (stop, writes, gate, path) =
-            (stop.clone(), writes.clone(), gate.clone(), path.to_owned());
-        let ours = ours.clone();
-        handles.push(thread::spawn(move || {
-            let conn = ours.is_none().then(|| open_rusqlite(&path, false));
+                reads.fetch_add(local, Ordering::Relaxed);
+            });
+        }
+        scope.spawn(|| {
+            let conn = ours.is_none().then(|| open_rusqlite(path, false));
             gate.wait();
             let mut i = 0i64;
             while !stop.load(Ordering::Relaxed) {
@@ -309,14 +301,12 @@ fn mixed(readers: usize, secs: u64, ours: Option<Arc<GkSqliteDb>>, path: &str) -
                 i += 1;
             }
             writes.fetch_add(i as u64, Ordering::Relaxed);
-        }));
-    }
-    let start = gate.release(readers + 1);
-    thread::sleep(Duration::from_secs(secs));
-    stop.store(true, Ordering::Relaxed);
-    for h in handles {
-        h.join().unwrap();
-    }
+        });
+        let start = gate.release(readers + 1);
+        thread::sleep(Duration::from_secs(secs));
+        stop.store(true, Ordering::Relaxed);
+        start
+    });
     let el = start.elapsed().as_secs_f64();
     (
         reads.load(Ordering::Relaxed) as f64 / el,
@@ -348,7 +338,7 @@ fn compare_with_rusqlite() {
     );
 
     let (_dir, path) = seeded();
-    let db = Arc::new(GkSqliteDb::open(&path, GkSqliteConfig::default()).unwrap());
+    let db = GkSqliteDb::open(&path, GkSqliteConfig::default()).unwrap();
 
     println!("\nPoint reads, reads/s total (rusqlite: one connection per thread)");
     for threads in [1usize, 4, 8] {
@@ -399,8 +389,10 @@ fn compare_with_rusqlite() {
     for readers in [1usize, 4] {
         let (_d1, p1) = seeded();
         let (_d2, p2) = seeded();
-        let ours_db = Arc::new(GkSqliteDb::open(&p1, GkSqliteConfig::default()).unwrap());
-        let (r_ours, w_ours) = mixed(readers, 3, Some(ours_db), &p1);
+        let ours_db = GkSqliteDb::open(&p1, GkSqliteConfig::default()).unwrap();
+        let (r_ours, w_ours) = mixed(readers, 3, Some(&ours_db), &p1);
+        // Its writer stops before rusqlite is measured.
+        drop(ours_db);
         let (r_std, w_std) = mixed(readers, 3, None, &p2);
         row(
             &format!("{readers} reader(s): reads/s"),

@@ -4,12 +4,11 @@
 
 pub use compact_str::CompactString;
 pub type GkCompactStr = CompactString;
+use crate::refcount::intrusive_refcount;
+use adaptif_gatotkaca_utils::GkRefCounted;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Null, ToSql, ToSqlOutput, ValueRef};
-use smallvec::SmallVec;
-use std::{
-    sync::Arc,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use smallvec::{SmallVec, smallvec};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // ============================================================================
 // Concrete SQL Parameter Values
@@ -111,11 +110,7 @@ impl From<SmallVec<[u8; 24]>> for GkSqliteValue {
 
 impl<T: Into<GkSqliteValue>> From<Option<T>> for GkSqliteValue {
     fn from(v: Option<T>) -> Self {
-        // BRANCH: Convert optional value
-        match v {
-            Some(val) => val.into(),
-            None => Self::Null,
-        }
+        v.map_or(Self::Null, Into::into)
     }
 }
 
@@ -180,19 +175,14 @@ impl From<()> for GkSqliteParams {
 impl<T: Into<GkSqliteValue>> From<(T,)> for GkSqliteParams {
     #[inline(always)]
     fn from((a,): (T,)) -> Self {
-        let mut v = SmallVec::new();
-        v.push(a.into());
-        Self(v)
+        Self(smallvec![a.into()])
     }
 }
 
 impl<T1: Into<GkSqliteValue>, T2: Into<GkSqliteValue>> From<(T1, T2)> for GkSqliteParams {
     #[inline(always)]
     fn from((a, b): (T1, T2)) -> Self {
-        let mut v = SmallVec::new();
-        v.push(a.into());
-        v.push(b.into());
-        Self(v)
+        Self(smallvec![a.into(), b.into()])
     }
 }
 
@@ -201,11 +191,7 @@ impl<T1: Into<GkSqliteValue>, T2: Into<GkSqliteValue>, T3: Into<GkSqliteValue>> 
 {
     #[inline(always)]
     fn from((a, b, c): (T1, T2, T3)) -> Self {
-        let mut v = SmallVec::new();
-        v.push(a.into());
-        v.push(b.into());
-        v.push(c.into());
-        Self(v)
+        Self(smallvec![a.into(), b.into(), c.into()])
     }
 }
 
@@ -218,32 +204,19 @@ impl<
 {
     #[inline(always)]
     fn from((a, b, c, d): (T1, T2, T3, T4)) -> Self {
-        let mut v = SmallVec::new();
-        v.push(a.into());
-        v.push(b.into());
-        v.push(c.into());
-        v.push(d.into());
-        Self(v)
+        Self(smallvec![a.into(), b.into(), c.into(), d.into()])
     }
 }
 
-impl<T: Into<GkSqliteValue> + Clone, const N: usize> From<[T; N]> for GkSqliteParams {
+impl<T: Into<GkSqliteValue>, const N: usize> From<[T; N]> for GkSqliteParams {
     fn from(arr: [T; N]) -> Self {
-        let mut v = SmallVec::new();
-        for item in arr {
-            v.push(item.into());
-        }
-        Self(v)
+        Self(arr.into_iter().map(Into::into).collect())
     }
 }
 
 impl<T: Into<GkSqliteValue> + Clone> From<&[T]> for GkSqliteParams {
     fn from(slice: &[T]) -> Self {
-        let mut v = SmallVec::new();
-        for item in slice {
-            v.push(item.clone().into());
-        }
-        Self(v)
+        Self(slice.iter().cloned().map(Into::into).collect())
     }
 }
 
@@ -261,26 +234,32 @@ pub struct GkSqliteWriteOutcome {
 // Atomic Commit Counter
 // ============================================================================
 
-/// Atomic counter tracking the highest sequence number whose COMMIT has returned.
-#[derive(Debug, Clone)]
+/// Atomic counter tracking the highest sequence number whose COMMIT has returned. The database and the writer thread
+/// share it as `GkRefCounted<GkSqliteCommitCounter>`.
+#[derive(Debug)]
 pub struct GkSqliteCommitCounter {
-    inner: Arc<AtomicU64>,
+    refs: AtomicU32,
+    value: AtomicU64,
 }
 
+intrusive_refcount!(GkSqliteCommitCounter);
+
 impl GkSqliteCommitCounter {
-    pub fn new(initial: u64) -> Self {
+    pub fn new(initial: u64) -> GkRefCounted<Self> {
         Self {
-            inner: Arc::new(AtomicU64::new(initial)),
+            refs: AtomicU32::new(0),
+            value: AtomicU64::new(initial),
         }
+        .into_counted()
     }
 
     #[inline(always)]
     pub fn load(&self, ordering: Ordering) -> u64 {
-        self.inner.load(ordering)
+        self.value.load(ordering)
     }
 
     #[inline(always)]
     pub fn store(&self, val: u64, ordering: Ordering) {
-        self.inner.store(val, ordering);
+        self.value.store(val, ordering);
     }
 }

@@ -19,8 +19,8 @@ Callers see a unified connection-like handle (`GkSqliteDb`) with two APIs, a syn
 
 ## Key Architectural Principles
 
-- **Zero Lock Primitives**: Strictly no `Mutex`, `RwLock`, `Condvar`, `parking_lot`, or `once_cell`. All concurrency is orchestrated via atomic counters (`Arc<AtomicU64>`), the lock-free writer queue (`GkTreiberChannel`, many producers and one consumer) and a lock-free reply oneshot (the `adaptif-gatotkaca-utils` oneshot).
-- **Low-Allocation Hot Path** (a write still allocates its SQL `Arc`; a `&'static str` SQL through the async API skips the copy):
+- **Zero Lock Primitives**: Strictly no `Mutex`, `RwLock`, `Condvar`, `parking_lot`, or `once_cell`. All concurrency is orchestrated via atomic counters, the lock-free writer queue (`GkTreiberChannel`, many producers and one consumer) and a lock-free reply oneshot (the `adaptif-gatotkaca-utils` oneshot).
+- **Low-Allocation Hot Path** (a write still allocates its shared copy of the SQL; a `&'static str` SQL through the async API skips the copy):
   - Statements use structured command enums (`GkSqliteWriteCommand`, `GkSqliteReadCommand`) rather than arbitrary heap-boxed closures; the closure-based path is `transaction`. The crate stores closures without trait objects. SQL text travels as `GkSqlText`: a `&'static str` is carried without a copy.
   - Replies to the writer protocol use oneshot nodes from a per-thread `GkTreiberPool` (64 per thread and reply type, then the heap).
   - Small parameters (up to 4 arguments) and small strings (up to 24 bytes) use inline stack storage via `GkSqliteParams` (`SmallVec<[GkSqliteValue; 4]>`) and `CompactString` (SSO).
@@ -132,6 +132,10 @@ Reads run on the calling thread:
 
 `INSERT ... RETURNING` works with `query_row` and `query_records` and is routed to the writer.
 
+A row callback must not read from the database again on the same thread: it gets an `InvalidInput` error. Collect the rows first, then query.
+
+`open(":memory:", ..)` gives a database of that handle's own. It has no WAL, so a read waits for the write in progress (an open session included) up to `busy_timeout`, and it is limited to 1 GiB.
+
 ### Multi-Statement Transactions
 
 To execute atomic transactions that view their own intermediate uncommitted modifications:
@@ -158,7 +162,7 @@ let total: i64 = db.transaction(|conn| {
 })?;
 ```
 
-- Explicit `BEGIN`, `COMMIT` and `ROLLBACK` through `execute` return `UseTransactionApi`. Use `transaction` or a session instead.
+- Transaction control (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`) in SQL handed to the database returns `UseTransactionApi`, also later in a batch. Use `transaction` or a session (with `session_savepoint`) instead.
 
 ### Sessions
 
@@ -170,11 +174,11 @@ db.session_execute(session, "INSERT INTO users (name) VALUES (?1)", ("heidi",))?
 let outcome = db.end_session(session, true)?;   // true = commit, false = roll back
 ```
 
-Writes that arrive while a session is open queue behind it, including `INSERT ... RETURNING` through `query_*`. So use the `session_*` methods for the session's own statements: a plain write from the thread that holds the session waits for it, and fails when the session is rolled back as idle. Keep sessions short. Plain `query_*` calls do not see a session's uncommitted writes; use `session_query_*`. A session ends by itself, with a rollback, when it is idle for 15 s, when SQLite rolls its transaction back (for example `INSERT OR ROLLBACK`), or when the database is dropped or closed.
+Writes that arrive while a session is open queue behind it, including `INSERT ... RETURNING` through `query_*`. A `transaction`, `set_autocommit_mode` or `checkpoint` does not queue: it fails with `Timeout` at once. So use the `session_*` methods for the session's own statements: a plain write from the thread that holds the session waits for it, and fails when the session is rolled back as idle. Keep sessions short. Plain `query_*` calls do not see a session's uncommitted writes; use `session_query_*`. A session ends by itself, with a rollback, when it is idle for 15 s, when SQLite rolls its transaction back (for example `INSERT OR ROLLBACK`), or when the database is dropped or closed.
 
 ### Checklist when adding it to a project
 
-1. Open one `GkSqliteDb` at startup and clone it where needed. It is cheap to clone: clone it into each thread or task that needs it.
+1. Open one database at startup. `GkSqliteDb::open` returns a `GkRefCounted<GkSqliteDb>`, which is cheap to clone: clone it into each thread or task that needs it.
 2. Put the schema in `execute_batch` at startup.
 3. Use `execute` for single writes, and `transaction` for multi-statement writes.
 4. Use `query_row` and `query_map` for reads. Use `*_async` inside async code.
@@ -262,7 +266,7 @@ Reader connections are thread-local and opened on a thread's first read, so ever
 |---|---|
 | `SqliteError(rusqlite::Error)` | the statement failed in SQLite |
 | `WriterDead` | the writer thread stopped |
-| `UseTransactionApi` | explicit `BEGIN`/`COMMIT`/`ROLLBACK` sent through `execute` |
+| `UseTransactionApi` | transaction control (`BEGIN`, `COMMIT`, ...) in SQL handed to the database |
 | `Timeout` | a wait exceeded its limit |
 | `NotAutocommit` | the operation needs autocommit mode |
 | `InvalidInput(&str)` | bad input, such as an invalid config |
@@ -276,7 +280,7 @@ A write error is final for that statement: the crate does not retry it, and neit
 `GkSqliteDb` exposes runtime controls:
 - `db.set_autocommit_mode(bool)`: Toggle between Autocommit batching and Non-autocommit batching.
 - `db.checkpoint()`: Triggers a passive WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE);`).
-- `db.close()`: closes the calling thread's reader connection and, when this is the only remaining handle, flushes queued writes and stops the writer thread. Other threads' readers close when their threads exit.
+- `GkSqliteDb::close(&mut db)`: closes the calling thread's reader connection and, when this is the only remaining handle, runs the queued writes and stops the writer thread (`WriterDead` if it had panicked). Dropping the last handle does the same without the result. With a session open, it is rolled back and the writes behind it fail. Other threads' readers close when their threads exit.
 
 ---
 

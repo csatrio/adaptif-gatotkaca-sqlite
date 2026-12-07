@@ -3,9 +3,9 @@
 // ============================================================================
 
 use crate::erased::erased_closure;
+use adaptif_gatotkaca_utils::GkRefCounted;
 use std::fmt;
 use std::io;
-use std::sync::Arc;
 use std::thread;
 
 // ============================================================================
@@ -38,8 +38,8 @@ erased_closure!(
 pub struct GkThreadOptions {
     prefix: String,
     stack_size: Option<usize>,
-    on_start: Option<Arc<GkThreadHook>>,
-    on_stop: Option<Arc<GkThreadHook>>,
+    on_start: Option<GkRefCounted<GkThreadHook>>,
+    on_stop: Option<GkRefCounted<GkThreadHook>>,
 }
 
 impl Default for GkThreadOptions {
@@ -83,7 +83,7 @@ impl GkThreadOptions {
     where
         F: Fn(usize) + Send + Sync + 'static,
     {
-        self.on_start = Some(Arc::new(GkThreadHook::new(hook)));
+        self.on_start = Some(GkThreadHook::new(hook));
         self
     }
 
@@ -92,7 +92,7 @@ impl GkThreadOptions {
     where
         F: Fn(usize) + Send + Sync + 'static,
     {
-        self.on_stop = Some(Arc::new(GkThreadHook::new(hook)));
+        self.on_stop = Some(GkThreadHook::new(hook));
         self
     }
 
@@ -137,7 +137,7 @@ impl GkThreadOptions {
 
 /// Runs the stop hook when the thread's work ends, normally or by unwinding.
 struct GkStopGuard {
-    hook: Option<Arc<GkThreadHook>>,
+    hook: Option<GkRefCounted<GkThreadHook>>,
     index: usize,
 }
 

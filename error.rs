@@ -28,7 +28,7 @@ impl fmt::Display for GkSqliteErrorEnum {
             Self::WriterDead => write!(f, "SQLite writer thread has disconnected or terminated"),
             Self::UseTransactionApi => write!(
                 f,
-                "Explicit transaction keywords (BEGIN, COMMIT, ROLLBACK, SAVEPOINT) are not allowed in execute(); use db.transaction() instead"
+                "Explicit transaction keywords (BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT, RELEASE) are not allowed in SQL handed to the database; use db.transaction() or a session instead"
             ),
             Self::Timeout => write!(f, "Operation timed out"),
             Self::NotAutocommit => {

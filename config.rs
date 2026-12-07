@@ -6,8 +6,9 @@ use crate::{
     erased::erased_closure, error::GkSqliteErrorEnum, pragma::GkSqlitePragmas,
     thread_options::GkThreadOptions,
 };
+use adaptif_gatotkaca_utils::GkRefCounted;
 use rusqlite::Connection;
-use std::{fmt, sync::Arc, time::Duration};
+use std::{fmt, time::Duration};
 
 // ============================================================================
 // Connection Hook Definition
@@ -22,26 +23,11 @@ pub enum GkConnectionRole {
     Reader,
 }
 
-erased_closure!(struct GkHookBody: Fn(conn: &Connection, role: GkConnectionRole) -> rusqlite::Result<()>);
-
-/// Callback run once on every freshly opened connection, after the pragmas are applied.
-/// Use it to register custom SQL functions, collations or extensions.
-#[derive(Clone)]
-pub struct GkConnectionHook(Arc<GkHookBody>);
-
-impl GkConnectionHook {
-    pub fn new<F>(f: F) -> Self
-    where
-        F: Fn(&Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
-    {
-        Self(Arc::new(GkHookBody::new(f)))
-    }
-
-    #[inline]
-    pub fn call(&self, conn: &Connection, role: GkConnectionRole) -> rusqlite::Result<()> {
-        self.0.call(conn, role)
-    }
-}
+erased_closure!(
+    /// Callback run once on every freshly opened connection, after the pragmas are applied.
+    /// Use it to register custom SQL functions, collations or extensions. `new` returns it shared.
+    pub struct GkConnectionHook: Fn(conn: &Connection, role: GkConnectionRole) -> rusqlite::Result<()>
+);
 
 impl fmt::Debug for GkConnectionHook {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -59,14 +45,15 @@ pub struct GkConnectionOptions {
     pub role: GkConnectionRole,
     pub busy_timeout: Duration,
     pub pragmas: GkSqlitePragmas,
-    pub hook: Option<GkConnectionHook>,
+    pub hook: Option<GkRefCounted<GkConnectionHook>>,
 }
 
 impl GkConnectionOptions {
     /// Runs the post-open initialisation shared by writer and reader connections.
     pub fn initialise(&self, conn: &Connection) -> Result<(), GkSqliteErrorEnum> {
-        self.pragmas.apply(conn)?;
+        // First, so that a pragma which needs a lock waits as long as every later statement does.
         conn.busy_timeout(self.busy_timeout)?;
+        self.pragmas.apply(conn)?;
         conn.set_prepared_statement_cache_capacity(crate::writer::STATEMENT_CACHE_CAPACITY);
         // BRANCH: user hook registered
         if let Some(hook) = &self.hook {
@@ -91,7 +78,7 @@ pub struct GkSqliteConfig {
     /// Pragmas applied to every reader connection (default: `query_only`, 256 MB mmap, 64 MB cache).
     pub reader_pragmas: GkSqlitePragmas,
     /// Runs on every new connection after its pragmas.
-    pub on_connection_open: Option<GkConnectionHook>,
+    pub on_connection_open: Option<GkRefCounted<GkConnectionHook>>,
     /// Name, stack size and start/stop hooks of the writer thread.
     pub writer_thread: GkThreadOptions,
 }
@@ -148,6 +135,12 @@ impl GkSqliteConfig {
         if self.writer_queue_size == 0 {
             return Err(GkSqliteErrorEnum::InvalidInput(
                 "writer_queue_size must be at least 1",
+            ));
+        }
+        // BRANCH: SQLite holds the timeout as an `int` of milliseconds, and rusqlite panics on more
+        if self.busy_timeout.as_millis() > i32::MAX as u128 {
+            return Err(GkSqliteErrorEnum::InvalidInput(
+                "busy_timeout must be at most i32::MAX milliseconds",
             ));
         }
         self.writer_pragmas

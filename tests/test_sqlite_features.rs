@@ -4,8 +4,9 @@
 // ==== Import Definition ====
 
 use adaptif_gatotkaca_sqlite::{
-    GkConnectionRole, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqliteMsg, GkSqlitePragmas,
-    GkSqliteValue, GkThreadOptions, pragma::GkSynchronous, writer::CTL_SHUTDOWN,
+    GkConnectionRole, GkRefCounted, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqliteMsg,
+    GkSqlitePragmas, GkSqliteValue, GkThreadOptions, pragma::GkSynchronous, rusqlite,
+    writer::CTL_SHUTDOWN,
 };
 use std::{
     future::Future,
@@ -63,7 +64,7 @@ fn watchdog() {
     });
 }
 
-fn open_with(config: GkSqliteConfig) -> (tempfile::TempDir, GkSqliteDb) {
+fn open_with(config: GkSqliteConfig) -> (tempfile::TempDir, GkRefCounted<GkSqliteDb>) {
     watchdog();
     let dir = tempfile::tempdir().unwrap();
     let db = GkSqliteDb::open(dir.path().join("f.db").to_str().unwrap(), config).unwrap();
@@ -120,17 +121,16 @@ fn builder_rejects_invalid_config() {
 
 #[test]
 fn pragmas_and_hook_reach_both_connection_kinds() {
-    let writers = Arc::new(AtomicUsize::new(0));
-    let readers = Arc::new(AtomicUsize::new(0));
-    let (w, r) = (writers.clone(), readers.clone());
+    static WRITERS: AtomicUsize = AtomicUsize::new(0);
+    static READERS: AtomicUsize = AtomicUsize::new(0);
     let config = GkSqliteConfig::builder()
         .writer_pragmas(GkSqlitePragmas::writer_default().with_synchronous(GkSynchronous::Full))
         .reader_pragmas(GkSqlitePragmas::reader_default().with_cache_size_kib(8192))
         .on_connection_open(move |_, role| {
             // BRANCH: count per role
             match role {
-                GkConnectionRole::Writer => w.fetch_add(1, Ordering::SeqCst),
-                GkConnectionRole::Reader => r.fetch_add(1, Ordering::SeqCst),
+                GkConnectionRole::Writer => WRITERS.fetch_add(1, Ordering::SeqCst),
+                GkConnectionRole::Reader => READERS.fetch_add(1, Ordering::SeqCst),
             };
             Ok(())
         })
@@ -148,8 +148,8 @@ fn pragmas_and_hook_reach_both_connection_kinds() {
         block_on(db.read(|conn| Ok(conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?)))
             .unwrap();
     assert_eq!(cache, -8192);
-    assert_eq!(writers.load(Ordering::SeqCst), 1);
-    assert!(readers.load(Ordering::SeqCst) >= 1);
+    assert_eq!(WRITERS.load(Ordering::SeqCst), 1);
+    assert!(READERS.load(Ordering::SeqCst) >= 1);
 }
 
 // ==== Writer channels ====
@@ -162,7 +162,6 @@ fn writes_keep_per_thread_order_and_read_back() {
         (),
     )
     .unwrap();
-    let db = Arc::new(db);
     let handles: Vec<_> = (0..6i64)
         .map(|th| {
             let db = db.clone();
@@ -293,7 +292,6 @@ fn an_async_read_runs_on_the_calling_thread_before_the_method_returns() {
 fn async_write_then_read_sees_the_write_from_many_threads() {
     let (_dir, db) = open_with(GkSqliteConfig::default());
     block_on(db.execute_async("CREATE TABLE t (id INTEGER PRIMARY KEY, th INTEGER)", ())).unwrap();
-    let db = Arc::new(db);
     let handles: Vec<_> = (0..4i64)
         .map(|th| {
             let db = db.clone();
@@ -340,17 +338,16 @@ fn many_writes_in_flight_all_complete_by_polling() {
 
 #[test]
 fn writer_thread_options_name_the_thread_and_run_the_hooks() {
-    let started = Arc::new(AtomicUsize::new(0));
-    let stopped = Arc::new(AtomicUsize::new(0));
-    let (on_start, on_stop) = (started.clone(), stopped.clone());
+    static STARTED: AtomicUsize = AtomicUsize::new(0);
+    static STOPPED: AtomicUsize = AtomicUsize::new(0);
     let options = GkThreadOptions::default()
         .named("my-writer")
         .stack_size(512 * 1024)
         .on_start(move |_| {
-            on_start.fetch_add(1, Ordering::SeqCst);
+            STARTED.fetch_add(1, Ordering::SeqCst);
         })
         .on_stop(move |_| {
-            on_stop.fetch_add(1, Ordering::SeqCst);
+            STOPPED.fetch_add(1, Ordering::SeqCst);
         });
     let (_dir, db) = open_with(
         GkSqliteConfig::builder()
@@ -362,30 +359,38 @@ fn writer_thread_options_name_the_thread_and_run_the_hooks() {
         .transaction(|_| Ok(thread::current().name().map(str::to_owned)))
         .unwrap();
     assert_eq!(name.as_deref(), Some("my-writer-0"));
-    assert_eq!(started.load(Ordering::SeqCst), 1);
+    assert_eq!(STARTED.load(Ordering::SeqCst), 1);
     // Dropping the database joins the writer, so the stop hook has run.
     drop(db);
-    assert_eq!(stopped.load(Ordering::SeqCst), 1);
+    assert_eq!(STOPPED.load(Ordering::SeqCst), 1);
 }
 
 #[test]
 fn the_stop_hook_runs_when_the_thread_panics() {
-    let stopped = Arc::new(AtomicUsize::new(0));
-    let on_stop = stopped.clone();
+    static STOPPED: AtomicUsize = AtomicUsize::new(0);
     let options = GkThreadOptions::default().on_stop(move |_| {
-        on_stop.fetch_add(1, Ordering::SeqCst);
+        STOPPED.fetch_add(1, Ordering::SeqCst);
     });
     let handle = options
         .spawn_thread(0, || panic!("expected by the test"))
         .unwrap();
     assert!(handle.join().is_err());
-    assert_eq!(stopped.load(Ordering::SeqCst), 1);
+    assert_eq!(STOPPED.load(Ordering::SeqCst), 1);
+}
+
+/// Counts its drops, to show when a closure's captures are freed.
+struct GkProbe(&'static AtomicUsize);
+
+impl Drop for GkProbe {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[test]
 fn closures_given_to_the_database_are_freed() {
-    let held = Arc::new(());
-    let (hook, start, run, refused) = (held.clone(), held.clone(), held.clone(), held.clone());
+    static FREED: AtomicUsize = AtomicUsize::new(0);
+    let [hook, start, run, refused] = std::array::from_fn(|_| GkProbe(&FREED));
     let config = GkSqliteConfig::builder()
         .on_connection_open(move |_, _| {
             let _ = &hook;
@@ -413,13 +418,13 @@ fn closures_given_to_the_database_are_freed() {
     // Answered after the refused message has been dealt with.
     db.end_session(session, false).unwrap();
     assert_eq!(
-        Arc::strong_count(&held),
-        3,
-        "only the two hooks still hold it"
+        FREED.load(Ordering::SeqCst),
+        2,
+        "only the two hooks are still held"
     );
 
     drop(db);
-    assert_eq!(Arc::strong_count(&held), 1);
+    assert_eq!(FREED.load(Ordering::SeqCst), 4);
 }
 
 // ==== Writer regressions ====
@@ -480,7 +485,7 @@ fn writes_queued_behind_an_open_session_are_answered_when_the_db_closes() {
 }
 
 /// One row with id 1, for statements that collide with it.
-fn open_seeded() -> (tempfile::TempDir, GkSqliteDb) {
+fn open_seeded() -> (tempfile::TempDir, GkRefCounted<GkSqliteDb>) {
     let (dir, db) = open_with(GkSqliteConfig::default());
     db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
         .unwrap();
@@ -589,4 +594,247 @@ fn a_pragma_read_does_not_wait_for_an_open_session() {
         db.query_records(sql, ()).unwrap();
     }
     db.end_session(session, true).unwrap();
+}
+
+// ==== Batches ====
+
+#[test]
+fn a_batch_is_split_the_way_sqlite_splits_it() {
+    let (_dir, db) = open_seeded();
+    db.execute("CREATE TABLE log (note TEXT)", ()).unwrap();
+    // A semicolon inside a string, and a trigger body, which has semicolons of its own.
+    db.execute_batch("INSERT INTO log VALUES ('a;b')").unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER noted AFTER INSERT ON t BEGIN INSERT INTO log VALUES ('t'); END;
+         INSERT INTO t VALUES (2);",
+    )
+    .unwrap();
+    db.execute_batch("SELECT 'x;y'; SELECT 2;").unwrap();
+    let notes: Vec<String> = db
+        .query_map("SELECT note FROM log ORDER BY rowid", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(notes, ["a;b", "t"]);
+}
+
+// ==== Transaction control outside the transaction API ====
+
+fn refused<T>(result: Result<T, GkSqliteErrorEnum>) -> bool {
+    matches!(result, Err(GkSqliteErrorEnum::UseTransactionApi))
+}
+
+#[test]
+fn a_batch_cannot_commit_the_writers_transaction() {
+    let (_dir, db) = open_seeded();
+    assert!(refused(
+        db.execute_batch("INSERT INTO t VALUES (2); COMMIT")
+    ));
+    assert!(refused(
+        db.execute_batch("INSERT INTO t VALUES (3); /* c */ END")
+    ));
+    assert!(refused(db.execute("-- c\n COMMIT", ())));
+    assert!(refused(db.execute("END", ())));
+    // Refused as a whole: nothing before the COMMIT stayed.
+    assert_eq!(ids(&db), [1]);
+}
+
+#[test]
+fn a_session_cannot_be_committed_behind_its_back() {
+    let (_dir, db) = open_seeded();
+    let session = db.begin_session().unwrap();
+    db.session_execute(session, "INSERT INTO t VALUES (2)", ())
+        .unwrap();
+    assert!(refused(db.session_execute(session, "COMMIT", ())));
+    assert!(refused(db.session_execute_batch(
+        session,
+        "INSERT INTO t VALUES (3); COMMIT"
+    )));
+    assert!(refused(db.session_query_records(session, "COMMIT", ())));
+    db.end_session(session, false).unwrap();
+    assert_eq!(ids(&db), [1], "the rollback undid everything");
+    // Outside a session, where `execute_many` runs.
+    assert!(refused(db.execute_many("COMMIT", vec![().into()])));
+}
+
+// ==== Failures that must not look like success ====
+
+#[test]
+fn a_returning_row_is_not_reported_when_its_commit_fails() {
+    let config = GkSqliteConfig::builder()
+        .writer_pragmas(GkSqlitePragmas::writer_default().with_foreign_keys(true))
+        .build()
+        .unwrap();
+    let (_dir, db) = open_with(config);
+    db.execute_batch(
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE child (p INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
+    )
+    .unwrap();
+    // The foreign key is checked at COMMIT, which here is the end of the statement.
+    let row = db.query_row("INSERT INTO child VALUES (9) RETURNING p", (), |r| {
+        r.get::<_, i64>(0)
+    });
+    assert!(row.is_err(), "reported {row:?} for a row that was not kept");
+}
+
+#[test]
+fn a_failed_commit_keeps_its_error_code() {
+    let config = GkSqliteConfig::builder()
+        .writer_pragmas(GkSqlitePragmas::writer_default().with_foreign_keys(true))
+        .build()
+        .unwrap();
+    let (_dir, db) = open_with(config);
+    db.execute_batch(
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE child (p INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
+    )
+    .unwrap();
+    let error = db.execute("INSERT INTO child VALUES (9)", ()).unwrap_err();
+    // BRANCH: a caller retries on BUSY, which a broken constraint must not claim to be
+    let GkSqliteErrorEnum::SqliteError(rusqlite::Error::SqliteFailure(failure, _)) = &error else {
+        panic!("unexpected error: {error:?}");
+    };
+    assert_eq!(
+        failure.code,
+        rusqlite::ErrorCode::ConstraintViolation,
+        "{error}"
+    );
+}
+
+#[test]
+fn a_write_that_cannot_be_undone_alone_is_not_committed() {
+    let (_dir, db) = open_seeded();
+    // The closure releases the writer's savepoint, so its rollback has nothing to go back to.
+    let outcome: Result<(), _> = db.transaction(|conn| {
+        conn.execute("INSERT INTO t VALUES (2)", [])?;
+        conn.execute_batch("RELEASE gk_sp")?;
+        Err(GkSqliteErrorEnum::InvalidInput("changed my mind"))
+    });
+    assert!(outcome.is_err());
+    assert_eq!(ids(&db), [1]);
+}
+
+#[test]
+fn a_reader_left_inside_a_transaction_is_replaced() {
+    let (_dir, db) = open_seeded();
+    let left_open: Result<(), _> = block_on(db.read(|conn| Ok(conn.execute_batch("BEGIN")?)));
+    assert!(matches!(left_open, Err(GkSqliteErrorEnum::NotAutocommit)));
+    assert_eq!(ids(&db), [1]);
+}
+
+#[test]
+fn reading_from_inside_a_row_callback_is_an_error() {
+    let (_dir, db) = open_seeded();
+    let nested: Vec<bool> = db
+        .query_map("SELECT id FROM t", (), |_| {
+            Ok(db
+                .query_row("SELECT 41 + 1", (), |r| r.get::<_, i64>(0))
+                .is_err())
+        })
+        .unwrap();
+    assert_eq!(nested, [true]);
+}
+
+#[test]
+fn closing_reports_a_writer_that_panicked() {
+    let (_dir, mut db) = open_seeded();
+    let outcome: Result<(), _> = db.transaction(|_| panic!("expected by the test"));
+    assert!(matches!(outcome, Err(GkSqliteErrorEnum::WriterDead)));
+    assert!(matches!(
+        GkSqliteDb::close(&mut db),
+        Err(GkSqliteErrorEnum::WriterDead)
+    ));
+}
+
+#[test]
+fn a_busy_timeout_sqlite_cannot_hold_is_rejected() {
+    let built = GkSqliteConfig::builder()
+        .busy_timeout(Duration::MAX)
+        .build();
+    assert!(matches!(built, Err(GkSqliteErrorEnum::InvalidInput(_))));
+}
+
+// ==== Shutdown and memory databases ====
+
+#[test]
+fn closing_flushes_writes_other_threads_queued_without_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flush.db");
+    let path = path.to_str().unwrap();
+    watchdog();
+    for round in 0..40 {
+        let db = GkSqliteDb::open(path, GkSqliteConfig::default()).unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS t (round INTEGER)", ())
+            .unwrap();
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let db = db.clone();
+                thread::spawn(move || {
+                    for _ in 0..50 {
+                        // Never polled: closing the database is what has to flush it.
+                        drop(db.execute_async("INSERT INTO t VALUES (?1)", (round,)));
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        drop(db);
+        let db = GkSqliteDb::open(path, GkSqliteConfig::default()).unwrap();
+        let kept: i64 = db
+            .query_row("SELECT count(*) FROM t WHERE round = ?1", (round,), |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(kept, 200, "round {round}");
+    }
+}
+
+#[test]
+fn a_memory_database_can_be_read_while_it_is_written() {
+    watchdog();
+    let db = GkSqliteDb::open(":memory:", GkSqliteConfig::default()).unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    // The writer asks for WAL, which a memory database answers with its own mode (and no warning).
+    let mode: String = db
+        .transaction(|conn| Ok(conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(mode, "memory");
+    let writer = {
+        let db = db.clone();
+        thread::spawn(move || {
+            for i in 0..2_000i64 {
+                db.execute("INSERT INTO t VALUES (?1)", (i,)).unwrap();
+            }
+        })
+    };
+    for _ in 0..2_000 {
+        db.query_row("SELECT count(*) FROM t", (), |r| r.get::<_, i64>(0))
+            .unwrap();
+    }
+    writer.join().unwrap();
+}
+
+#[test]
+fn execute_insert_with_returning_reports_the_new_row() {
+    let (_dir, db) = open_seeded();
+    db.execute("CREATE TABLE named (id INTEGER PRIMARY KEY, name TEXT)", ())
+        .unwrap();
+    db.execute("INSERT INTO named VALUES (10, 'a')", ())
+        .unwrap();
+    // The returned column is not a rowid, so the connection's last rowid is what counts, after the insert.
+    let id = db
+        .execute_insert("INSERT INTO named (name) VALUES ('b') RETURNING name", ())
+        .unwrap();
+    assert_eq!(id, 11);
+}
+
+#[test]
+fn dropping_the_database_closes_this_threads_reader() {
+    let (dir, db) = open_seeded();
+    assert_eq!(ids(&db), [1]);
+    drop(db);
+    // SQLite removes the log when the last connection closes.
+    assert!(!dir.path().join("f.db-wal").exists());
 }

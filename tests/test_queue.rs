@@ -2,13 +2,13 @@
 // Import Definition
 // ============================================================================
 
+use adaptif_gatotkaca_sqlite::GkRefCounted;
 use adaptif_gatotkaca_sqlite::queue::{
     GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx, writer_queue,
 };
 use std::{
     cell::RefCell,
     sync::{
-        Arc,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -24,7 +24,10 @@ const LIMIT: Duration = Duration::from_secs(20);
 // Helpers
 // ============================================================================
 
-fn queue<T: Send + 'static>(capacity: usize) -> (GkWriterTx<T>, GkWriterRx<T>) {
+/// Both ends of one queue.
+type GkEnds<T> = (GkRefCounted<GkWriterTx<T>>, GkWriterRx<T>);
+
+fn queue<T: Send + 'static>(capacity: usize) -> GkEnds<T> {
     writer_queue(&GkWriterQueueConfig::default().with_capacity(capacity)).expect("queue is created")
 }
 
@@ -74,15 +77,15 @@ impl GkPayload {
 struct GkDropCounted {
     data: Vec<u8>,
     name: String,
-    drops: Arc<AtomicUsize>,
+    drops: &'static AtomicUsize,
 }
 
 impl GkDropCounted {
-    fn new(n: usize, drops: &Arc<AtomicUsize>) -> Self {
+    fn new(n: usize, drops: &'static AtomicUsize) -> Self {
         Self {
             data: vec![n as u8; 64 + n % 64],
             name: format!("message-{n}"),
-            drops: drops.clone(),
+            drops,
         }
     }
 }
@@ -157,15 +160,14 @@ fn many_producers_keep_per_producer_order() {
 fn heap_payloads_are_dropped_exactly_once() {
     const COUNT: usize = 1_000;
     const RECEIVED: usize = 300;
-    let drops = Arc::new(AtomicUsize::new(0));
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
     let (tx, mut rx) = queue::<GkDropCounted>(2_048);
     let producer = {
         let tx = tx.clone();
-        let drops = drops.clone();
         thread::spawn(move || {
             for n in 0..COUNT {
                 assert!(
-                    tx.send(GkDropCounted::new(n, &drops)).is_ok(),
+                    tx.send(GkDropCounted::new(n, &DROPS)).is_ok(),
                     "receiver is alive"
                 );
             }
@@ -177,35 +179,35 @@ fn heap_payloads_are_dropped_exactly_once() {
         let msg = recv_limited(&mut rx);
         assert_eq!(msg.name, format!("message-{n}"));
     }
-    assert_eq!(drops.load(Ordering::SeqCst), RECEIVED);
+    assert_eq!(DROPS.load(Ordering::SeqCst), RECEIVED);
     // ... the rest are still queued when the receiver drops
     drop(rx);
     tx.release_thread_sender();
     drop(tx);
-    assert_eq!(drops.load(Ordering::SeqCst), COUNT, "dropped exactly once");
+    assert_eq!(DROPS.load(Ordering::SeqCst), COUNT, "dropped exactly once");
 }
 
 #[test]
 fn queued_messages_are_dropped_when_the_receiver_drops() {
     // the sender of this very thread holds queued messages when the receiver drops
-    let drops = Arc::new(AtomicUsize::new(0));
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
     let (tx, rx) = queue::<GkDropCounted>(64);
     for n in 0..40 {
         assert!(
-            tx.send(GkDropCounted::new(n, &drops)).is_ok(),
+            tx.send(GkDropCounted::new(n, &DROPS)).is_ok(),
             "receiver is alive"
         );
     }
     drop(rx);
     // a send after the receiver is gone gives the value back, which the caller then drops
-    let Err(back) = tx.send(GkDropCounted::new(99, &drops)) else {
+    let Err(back) = tx.send(GkDropCounted::new(99, &DROPS)) else {
         panic!("receiver is gone, the send must hand the value back");
     };
     assert_eq!(back.name, "message-99");
     drop(back);
     tx.release_thread_sender();
     drop(tx);
-    assert_eq!(drops.load(Ordering::SeqCst), 41);
+    assert_eq!(DROPS.load(Ordering::SeqCst), 41);
 }
 
 #[test]
@@ -213,19 +215,16 @@ fn bounded_queue_blocks_the_producer_until_drained() {
     const CAPACITY: usize = 4;
     const TOTAL: usize = 200;
     let (tx, mut rx) = queue::<usize>(CAPACITY);
-    let sent = Arc::new(AtomicUsize::new(0));
-    let producer = {
-        let sent = sent.clone();
-        thread::spawn(move || {
-            for n in 0..TOTAL {
-                tx.send(n).expect("receiver is alive");
-                sent.fetch_add(1, Ordering::SeqCst);
-            }
-        })
-    };
+    static SENT: AtomicUsize = AtomicUsize::new(0);
+    let producer = thread::spawn(move || {
+        for n in 0..TOTAL {
+            tx.send(n).expect("receiver is alive");
+            SENT.fetch_add(1, Ordering::SeqCst);
+        }
+    });
     // nothing is received: the producer must stop at the capacity
     thread::sleep(Duration::from_millis(300));
-    let blocked_at = sent.load(Ordering::SeqCst);
+    let blocked_at = SENT.load(Ordering::SeqCst);
     assert!(
         (1..=CAPACITY).contains(&blocked_at),
         "producer sent {blocked_at} with capacity {CAPACITY}"
@@ -237,7 +236,7 @@ fn bounded_queue_blocks_the_producer_until_drained() {
     }
     producer.join().unwrap();
     assert!(started.elapsed() < LIMIT);
-    assert_eq!(sent.load(Ordering::SeqCst), TOTAL);
+    assert_eq!(SENT.load(Ordering::SeqCst), TOTAL);
 }
 
 #[test]
@@ -309,7 +308,7 @@ fn blocked_producer_is_released_when_the_receiver_drops() {
 #[test]
 fn creating_and_dropping_many_queues_is_fast() {
     let started = Instant::now();
-    let mut live: Vec<(GkWriterTx<GkPayload>, GkWriterRx<GkPayload>)> = Vec::new();
+    let mut live: Vec<GkEnds<GkPayload>> = Vec::new();
     for round in 0..300u64 {
         let (tx, mut rx) = queue::<GkPayload>(1_024);
         assert!(tx.send(GkPayload::new(0, round)).is_ok(), "queue is open");
@@ -377,24 +376,20 @@ fn clones_of_the_producing_end_work_across_threads() {
     const THREADS: u32 = 6;
     const PER_THREAD: u64 = 2_000;
     let (tx, mut rx) = queue::<GkPayload>(128);
-    let shared = Arc::new(tx);
-    // the same handle by reference from several threads, plus clones moved into other threads
+    // every clone is the same `GkWriterTx`, so the threads send through one struct at once
     let mut handles = Vec::new();
     for producer in 0..THREADS {
-        let owned: GkWriterTx<GkPayload> = GkWriterTx::clone(&shared);
-        let by_ref = shared.clone();
+        let tx = tx.clone();
         handles.push(thread::spawn(move || {
             for seq in 0..PER_THREAD {
-                // alternate between the owned clone and the shared reference
-                let target = if seq % 2 == 0 { &owned } else { &*by_ref };
                 assert!(
-                    target.send(GkPayload::new(producer, seq)).is_ok(),
+                    tx.send(GkPayload::new(producer, seq)).is_ok(),
                     "queue is open"
                 );
             }
         }));
     }
-    drop(shared);
+    drop(tx);
     let mut next = vec![0u64; THREADS as usize];
     for _ in 0..(THREADS as u64 * PER_THREAD) {
         let msg = recv_limited(&mut rx);
@@ -442,7 +437,7 @@ thread_local! {
 
 /// Sends from a thread-local destructor, when the thread's own sender map may already be destroyed.
 struct GkAtExit {
-    tx: GkWriterTx<u32>,
+    tx: GkRefCounted<GkWriterTx<u32>>,
 }
 
 impl Drop for GkAtExit {
@@ -466,8 +461,8 @@ fn sending_while_thread_locals_are_destroyed_still_delivers() {
 
 /// Sends again from its own destructor (a re-entrant send while senders are swept or released).
 struct GkEcho {
-    tx: Option<GkWriterTx<GkEcho>>,
-    drops: Arc<AtomicUsize>,
+    tx: Option<GkRefCounted<GkWriterTx<GkEcho>>>,
+    drops: &'static AtomicUsize,
 }
 
 impl Drop for GkEcho {
@@ -477,7 +472,7 @@ impl Drop for GkEcho {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(GkEcho {
                 tx: None,
-                drops: self.drops.clone(),
+                drops: self.drops,
             });
         }
     }
@@ -485,13 +480,13 @@ impl Drop for GkEcho {
 
 fn reentrant_send_from_a_destructor() {
     // queue A holds echoes in this thread's sender when its receiver drops; a later sweep and the release drop them
-    let drops = Arc::new(AtomicUsize::new(0));
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
     let (tx_a, rx_a) = queue::<GkEcho>(16);
     let (tx_b, mut rx_b) = queue::<GkEcho>(16);
     for _ in 0..4 {
         tx_a.send(GkEcho {
             tx: Some(tx_b.clone()),
-            drops: drops.clone(),
+            drops: &DROPS,
         })
         .ok()
         .expect("receiver is alive");
@@ -510,7 +505,7 @@ fn reentrant_send_from_a_destructor() {
         drop(echo);
     }
     assert_eq!(echoed, 4);
-    assert_eq!(drops.load(Ordering::SeqCst), 8);
+    assert_eq!(DROPS.load(Ordering::SeqCst), 8);
 }
 
 #[test]

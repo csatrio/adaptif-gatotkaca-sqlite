@@ -7,10 +7,7 @@
 use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqliteValue};
 use std::{
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     thread,
     time::Duration,
 };
@@ -234,8 +231,7 @@ fn test_06_non_autocommit_reader_isolation() {
 
     // Start a long-running transaction with sleep
     let db_clone = db.clone();
-    let started = Arc::new(AtomicBool::new(false));
-    let started_clone = started.clone();
+    static STARTED: AtomicBool = AtomicBool::new(false);
 
     let handle = thread::spawn(move || {
         let _ = db_clone.transaction(move |conn| {
@@ -243,13 +239,13 @@ fn test_06_non_autocommit_reader_isolation() {
                 "INSERT INTO secret (val) VALUES ('uncommitted_secret');",
                 [],
             )?;
-            started_clone.store(true, Ordering::Release);
+            STARTED.store(true, Ordering::Release);
             thread::sleep(Duration::from_millis(50));
             Ok(())
         });
     });
 
-    while !started.load(Ordering::Acquire) {
+    while !STARTED.load(Ordering::Acquire) {
         thread::yield_now();
     }
 
@@ -389,21 +385,19 @@ fn test_10_mode_switch_under_load_no_writes_lost() {
     )
     .expect("create table");
 
-    let running = Arc::new(AtomicBool::new(true));
-    let running_clone = running.clone();
+    static RUNNING: AtomicBool = AtomicBool::new(true);
     let db_writer = db.clone();
 
-    let write_count = Arc::new(AtomicU64::new(0));
-    let write_count_clone = write_count.clone();
+    static WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
 
     // Spawn writers
     let writer_handle = thread::spawn(move || {
         let mut i = 0;
-        while running_clone.load(Ordering::Relaxed) || i < 200 {
+        while RUNNING.load(Ordering::Relaxed) || i < 200 {
             db_writer
                 .execute("INSERT INTO toggle (n) VALUES (?1);", (i as i64,))
                 .expect("insert during mode switch");
-            write_count_clone.fetch_add(1, Ordering::Relaxed);
+            WRITE_COUNT.fetch_add(1, Ordering::Relaxed);
             i += 1;
             if i >= 400 {
                 break;
@@ -419,10 +413,10 @@ fn test_10_mode_switch_under_load_no_writes_lost() {
         thread::sleep(Duration::from_millis(2));
     }
 
-    running.store(false, Ordering::Relaxed);
+    RUNNING.store(false, Ordering::Relaxed);
     writer_handle.join().unwrap();
 
-    let expected = write_count.load(Ordering::Relaxed);
+    let expected = WRITE_COUNT.load(Ordering::Relaxed);
     let actual: i64 = db
         .query_row("SELECT COUNT(*) FROM toggle;", (), |r| r.get(0))
         .expect("count");
@@ -454,7 +448,7 @@ fn test_11_shutdown_flushes_all_queued_writes() {
     }
 
     // Close db handle gracefully
-    db.close().expect("close db");
+    GkSqliteDb::close(&mut db).expect("close db");
 
     // Reopen and verify all 100 rows were persisted
     let reopened = GkSqliteDb::open(path_str, GkSqliteConfig::default()).expect("reopen db");

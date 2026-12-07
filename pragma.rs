@@ -404,6 +404,15 @@ impl GkSqlitePragmas {
             // BRANCH: integer or keyword argument
             match arg {
                 GkPragmaArg::Int(v) => conn.pragma_update(None, name, v),
+                // SQLite answers a journal mode it cannot set with the one it kept, not with an error.
+                GkPragmaArg::Text(v) if name == "journal_mode" => conn
+                    .pragma_update_and_check(None, name, v, |row| row.get::<_, String>(0))
+                    .map(|kept| {
+                        // BRANCH: an in-memory database has its own mode, which is expected
+                        if !kept.eq_ignore_ascii_case(v) && kept != "memory" {
+                            log::warn!("SQLite kept journal_mode={kept}, not {v}");
+                        }
+                    }),
                 GkPragmaArg::Text(v) => conn.pragma_update(None, name, v),
             }
             .map_err(GkSqliteErrorEnum::from)

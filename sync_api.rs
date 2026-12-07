@@ -9,13 +9,15 @@ use crate::{
     GkSavepointAction, GkSqlText, GkSqliteDb, GkSqliteParams, GkSqliteRowRecord,
     GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
-    reader, records_from_conn,
+    reader,
     reply::reply_channel,
     router::{self, is_explicit_transaction_sql},
-    writer::{GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, GkTransactionBody},
+    writer::{
+        GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, GkTransactionBody,
+        records_from_conn,
+    },
 };
 use rusqlite::Row;
-use std::sync::Arc;
 
 // ============================================================================
 // Writes And Reads Definition
@@ -49,9 +51,7 @@ impl GkSqliteDb {
                 sql: GkSqlText::from_copy(sql),
                 params: params_vec,
             };
-            self.inner
-                .writer
-                .call(|reply| GkSqliteMsg::Write { cmd, reply })
+            self.writer.call(|reply| GkSqliteMsg::Write { cmd, reply })
         }
     }
 
@@ -62,12 +62,10 @@ impl GkSqliteDb {
             return Err(GkSqliteErrorEnum::UseTransactionApi);
         }
 
-        let is_readonly = self
-            .inner
-            .with_reader(|conn| router::is_readonly_batch(conn, sql))?;
+        let is_readonly = self.with_reader(|conn| router::is_readonly_batch(conn, sql))?;
 
         if is_readonly {
-            self.inner.with_reader(|conn| {
+            self.with_reader(|conn| {
                 conn.execute_batch(sql)?;
                 Ok(GkSqliteWriteOutcome {
                     rows: 0,
@@ -79,9 +77,7 @@ impl GkSqliteDb {
             let cmd = GkSqliteWriteCommand::ExecuteBatch {
                 sql: GkSqlText::from_copy(sql),
             };
-            self.inner
-                .writer
-                .call(|reply| GkSqliteMsg::Write { cmd, reply })
+            self.writer.call(|reply| GkSqliteMsg::Write { cmd, reply })
         }
     }
 
@@ -105,43 +101,33 @@ impl GkSqliteDb {
             .map(|p| (sql_arc.clone(), p))
             .collect();
         let cmd = GkSqliteWriteCommand::TransactionStatements { statements };
-        self.inner
-            .writer
-            .call(|reply| GkSqliteMsg::Write { cmd, reply })
+        self.writer.call(|reply| GkSqliteMsg::Write { cmd, reply })
     }
 
     /// Executes a read query expecting a single row on a thread-local reader connection.
     /// A write this thread was acknowledged for is already committed, so the read sees it.
     pub fn query_row<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteErrorEnum>
     where
-        P: Into<GkSqliteParams> + Clone,
+        P: Into<GkSqliteParams>,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
-        // Inspect readonly status on reader first
-        let is_readonly = self.classify_statement(sql)?;
+        let params: GkSqliteParams = params.into();
 
-        if !is_readonly {
-            // Write statement returning data (e.g. INSERT ... RETURNING) -> route to writer
+        // BRANCH: Write statement returning data (e.g. INSERT ... RETURNING) -> route to writer
+        if !self.classify_statement(sql)? {
             let cmd = GkSqliteReadCommand::QueryRow {
                 sql: GkSqlText::from_copy(sql),
-                params: params.into(),
+                params,
             };
             let records = self
-                .inner
                 .writer
                 .call(|reply| GkSqliteMsg::ReadFallback { cmd, reply })?;
             return self.map_first_record(records, f);
         }
 
         // Execute directly on thread-local reader connection
-        self.inner.with_reader(|conn| {
-            let params_converted: GkSqliteParams = params.into();
-            reader::query_row(
-                conn,
-                sql,
-                rusqlite::params_from_iter(params_converted.iter()),
-                f,
-            )
+        self.with_reader(|conn| {
+            reader::query_row(conn, sql, rusqlite::params_from_iter(params.iter()), f)
         })
     }
 
@@ -153,31 +139,24 @@ impl GkSqliteDb {
         f: F,
     ) -> Result<Vec<T>, GkSqliteErrorEnum>
     where
-        P: Into<GkSqliteParams> + Clone,
+        P: Into<GkSqliteParams>,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
     {
-        let is_readonly = self.classify_statement(sql)?;
+        let params: GkSqliteParams = params.into();
 
-        if !is_readonly {
+        if !self.classify_statement(sql)? {
             let cmd = GkSqliteReadCommand::QueryAll {
                 sql: GkSqlText::from_copy(sql),
-                params: params.into(),
+                params,
             };
             let records = self
-                .inner
                 .writer
                 .call(|reply| GkSqliteMsg::ReadFallback { cmd, reply })?;
             return self.map_records(records, f);
         }
 
-        self.inner.with_reader(|conn| {
-            let params_converted: GkSqliteParams = params.into();
-            reader::query_map(
-                conn,
-                sql,
-                rusqlite::params_from_iter(params_converted.iter()),
-                f,
-            )
+        self.with_reader(|conn| {
+            reader::query_map(conn, sql, rusqlite::params_from_iter(params.iter()), f)
         })
     }
 
@@ -196,14 +175,14 @@ impl GkSqliteDb {
                 params: params_val,
             };
             return self
-                .inner
                 .writer
                 .call(|reply| GkSqliteMsg::ReadFallback { cmd, reply });
         }
 
         // BRANCH: Execute directly on thread-local reader connection
-        self.inner
-            .with_reader(|conn| records_from_conn(conn, sql, &params_val))
+        self.with_reader(|conn| {
+            records_from_conn(conn, sql, rusqlite::params_from_iter(params_val.iter()))
+        })
     }
 
     /// Runs `f` over the first row the writer returned.
@@ -221,7 +200,7 @@ impl GkSqliteDb {
             .next()
             .filter(|record| !record.column_names.is_empty())
             .ok_or_else(no_rows)?;
-        self.inner.with_reader(|conn| {
+        self.with_reader(|conn| {
             let mut stmt = conn.prepare(&replay_sql(&record.column_names))?;
             let mut rows = stmt.query(rusqlite::params_from_iter(record.values.iter()))?;
             let row = rows.next()?.ok_or_else(no_rows)?;
@@ -242,7 +221,7 @@ impl GkSqliteDb {
             return Ok(Vec::new());
         };
         let sql = replay_sql(&first.column_names);
-        self.inner.with_reader(|conn| {
+        self.with_reader(|conn| {
             let mut stmt = conn.prepare(&sql)?;
             let mut results = Vec::with_capacity(records.len());
             for record in &records {
@@ -258,7 +237,7 @@ impl GkSqliteDb {
 
 /// A `SELECT` that gives bound values back under these column names. The writer returns values, and the caller's
 /// closure wants a `Row`: selecting them on a reader makes one.
-fn replay_sql(columns: &[Arc<str>]) -> String {
+fn replay_sql(columns: &[Box<str>]) -> String {
     let mut sql = String::from("SELECT ");
     for (i, name) in columns.iter().enumerate() {
         if i > 0 {
@@ -295,15 +274,13 @@ impl GkSqliteDb {
             Ok(())
         });
 
-        self.inner
-            .writer
+        self.writer
             .call(|reply| GkSqliteMsg::TransactionClosure { closure, reply })?;
         res_rx.wait().map_err(|_| GkSqliteErrorEnum::WriterDead)
     }
 
     pub fn begin_session(&self) -> Result<u64, GkSqliteErrorEnum> {
-        self.inner
-            .writer
+        self.writer
             .call(|reply| GkSqliteMsg::BeginSession { reply })
     }
 
@@ -317,7 +294,7 @@ impl GkSqliteDb {
             sql: GkSqlText::from_copy(sql),
             params: params.into(),
         };
-        self.inner.writer.call(|reply| GkSqliteMsg::SessionExecute {
+        self.writer.call(|reply| GkSqliteMsg::SessionExecute {
             session_id,
             cmd,
             reply,
@@ -342,7 +319,7 @@ impl GkSqliteDb {
         let cmd = GkSqliteWriteCommand::ExecuteBatch {
             sql: GkSqlText::from_copy(sql),
         };
-        self.inner.writer.call(|reply| GkSqliteMsg::SessionExecute {
+        self.writer.call(|reply| GkSqliteMsg::SessionExecute {
             session_id,
             cmd,
             reply,
@@ -357,14 +334,14 @@ impl GkSqliteDb {
         f: F,
     ) -> Result<Vec<T>, GkSqliteErrorEnum>
     where
-        P: Into<GkSqliteParams> + Clone,
+        P: Into<GkSqliteParams>,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
     {
         let cmd = GkSqliteReadCommand::QueryAll {
             sql: GkSqlText::from_copy(sql),
             params: params.into(),
         };
-        let records = self.inner.writer.call(|reply| GkSqliteMsg::SessionQuery {
+        let records = self.writer.call(|reply| GkSqliteMsg::SessionQuery {
             session_id,
             cmd,
             reply,
@@ -382,7 +359,7 @@ impl GkSqliteDb {
             sql: GkSqlText::from_copy(sql),
             params: params.into(),
         };
-        self.inner.writer.call(|reply| GkSqliteMsg::SessionQuery {
+        self.writer.call(|reply| GkSqliteMsg::SessionQuery {
             session_id,
             cmd,
             reply,
@@ -397,14 +374,14 @@ impl GkSqliteDb {
         f: F,
     ) -> Result<T, GkSqliteErrorEnum>
     where
-        P: Into<GkSqliteParams> + Clone,
+        P: Into<GkSqliteParams>,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
         let cmd = GkSqliteReadCommand::QueryRow {
             sql: GkSqlText::from_copy(sql),
             params: params.into(),
         };
-        let records = self.inner.writer.call(|reply| GkSqliteMsg::SessionQuery {
+        let records = self.writer.call(|reply| GkSqliteMsg::SessionQuery {
             session_id,
             cmd,
             reply,
@@ -417,13 +394,11 @@ impl GkSqliteDb {
         session_id: u64,
         action: GkSavepointAction,
     ) -> Result<(), GkSqliteErrorEnum> {
-        self.inner
-            .writer
-            .call(|reply| GkSqliteMsg::SessionSavepoint {
-                session_id,
-                action,
-                reply,
-            })
+        self.writer.call(|reply| GkSqliteMsg::SessionSavepoint {
+            session_id,
+            action,
+            reply,
+        })
     }
 
     pub fn end_session(
@@ -431,7 +406,7 @@ impl GkSqliteDb {
         session_id: u64,
         commit: bool,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
-        self.inner.writer.call(|reply| GkSqliteMsg::EndSession {
+        self.writer.call(|reply| GkSqliteMsg::EndSession {
             session_id,
             commit,
             reply: Some(reply),
@@ -439,10 +414,10 @@ impl GkSqliteDb {
     }
 
     pub fn set_autocommit_mode(&self, enabled: bool) -> Result<(), GkSqliteErrorEnum> {
-        self.inner.writer.set_autocommit_mode(enabled)
+        self.writer.set_autocommit_mode(enabled)
     }
 
     pub fn checkpoint(&self) -> Result<(), GkSqliteErrorEnum> {
-        self.inner.writer.checkpoint()
+        self.writer.checkpoint()
     }
 }

@@ -4,7 +4,6 @@
 // ==== Import Definition ====
 
 use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb};
-use std::sync::Arc;
 use std::time::Instant;
 
 #[ignore]
@@ -12,7 +11,7 @@ use std::time::Instant;
 fn write_path_throughput() {
     let dir = tempfile::tempdir().unwrap();
     let config = GkSqliteConfig::default();
-    let db = Arc::new(GkSqliteDb::open(dir.path().join("b.db").to_str().unwrap(), config).unwrap());
+    let db = GkSqliteDb::open(dir.path().join("b.db").to_str().unwrap(), config).unwrap();
     db.execute(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, n INTEGER)",
         (),

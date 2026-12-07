@@ -21,9 +21,9 @@ use std::{
 // Test Helpers
 // ============================================================================
 
-/// Counts how many times it was dropped.
+/// Counts its drops in a counter of the test's own.
 struct GkTestCounted {
-    drops: Arc<AtomicUsize>,
+    drops: &'static AtomicUsize,
 }
 
 impl Drop for GkTestCounted {
@@ -32,14 +32,8 @@ impl Drop for GkTestCounted {
     }
 }
 
-fn counted() -> (GkTestCounted, Arc<AtomicUsize>) {
-    let drops = Arc::new(AtomicUsize::new(0));
-    (
-        GkTestCounted {
-            drops: Arc::clone(&drops),
-        },
-        drops,
-    )
+fn counted(drops: &'static AtomicUsize) -> GkTestCounted {
+    GkTestCounted { drops }
 }
 
 /// Waker that unparks a thread and counts wakeups.
@@ -211,15 +205,16 @@ fn wait_timeout_zero_and_disconnect() {
 #[test]
 fn wait_timeout_then_late_send_drops_value_once() {
     bounded(LIMIT, || {
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
         let (tx, rx) = reply_channel::<GkTestCounted>();
-        let (value, drops) = counted();
+        let value = counted(&DROPS);
         let h = after(Duration::from_millis(80), move || tx.send(value));
         let start = Instant::now();
         let res = rx.wait_timeout(Duration::from_millis(20));
         assert!(matches!(res, Err(GkReplyError::TIMEOUT)));
         assert!(start.elapsed() < Duration::from_millis(70));
         h.join().unwrap();
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
     });
 }
 
@@ -354,45 +349,49 @@ fn future_after_wait_style_registration_and_thread_slot() {
 #[test]
 fn receiver_dropped_before_send_drops_value_once() {
     bounded(LIMIT, || {
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
         let (tx, rx) = reply_channel::<GkTestCounted>();
         drop(rx);
-        let (value, drops) = counted();
+        let value = counted(&DROPS);
         tx.send(value);
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
     });
 }
 
 #[test]
 fn receiver_dropped_after_send_drops_value_once() {
     bounded(LIMIT, || {
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
         let (tx, rx) = reply_channel::<GkTestCounted>();
-        let (value, drops) = counted();
+        let value = counted(&DROPS);
         tx.send(value);
-        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 0);
         drop(rx);
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
     });
 }
 
 #[test]
 fn received_value_is_not_double_dropped() {
     bounded(LIMIT, || {
+        static FIRST: AtomicUsize = AtomicUsize::new(0);
+        static SECOND: AtomicUsize = AtomicUsize::new(0);
         let (tx, rx) = reply_channel::<GkTestCounted>();
-        let (value, drops) = counted();
+        let value = counted(&FIRST);
         tx.send(value);
         let got = rx.wait().unwrap();
-        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(FIRST.load(Ordering::SeqCst), 0);
         drop(got);
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(FIRST.load(Ordering::SeqCst), 1);
 
         let (tx, mut rx) = reply_channel::<GkTestCounted>();
-        let (value, drops) = counted();
+        let value = counted(&SECOND);
         tx.send(value);
         let got = rx.try_take().unwrap().unwrap();
         drop(rx);
-        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(SECOND.load(Ordering::SeqCst), 0);
         drop(got);
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(SECOND.load(Ordering::SeqCst), 1);
     });
 }
 
@@ -426,13 +425,14 @@ fn registered_waker_released_when_receiver_dropped() {
 #[test]
 fn receiver_dropped_while_other_thread_sends() {
     bounded(LIMIT, || {
-        for _ in 0..2_000 {
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        for round in 1..=2_000 {
             let (tx, rx) = reply_channel::<GkTestCounted>();
-            let (value, drops) = counted();
+            let value = counted(&DROPS);
             let h = thread::spawn(move || tx.send(value));
             drop(rx);
             h.join().unwrap();
-            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(DROPS.load(Ordering::SeqCst), round);
         }
     });
 }

@@ -6,7 +6,7 @@ use crate::SqliteFastU64Map;
 use crate::config::GkConnectionOptions;
 use crate::error::GkSqliteErrorEnum;
 use rusqlite::{Connection, OpenFlags, Params, Row};
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::hash_map::Entry};
 
 // ============================================================================
 // Thread-Local Readers Map
@@ -21,6 +21,9 @@ pub struct GkSqliteReader;
 impl GkSqliteReader {
     /// Executes a closure using the thread-local read-only connection for `db_id`.
     /// Lazily opens and initializes the connection with query_only, mmap, and autocommit assertions.
+    ///
+    /// `f` (and any row callback under it) must not read through this again on the same thread: that is an error.
+    /// A connection that `f` leaves inside a transaction is closed, which rolls it back.
     pub fn with_connection<F, R>(
         db_id: u64,
         path: &str,
@@ -31,23 +34,28 @@ impl GkSqliteReader {
         F: FnOnce(&Connection) -> Result<R, GkSqliteErrorEnum>,
     {
         READERS.with(|cell| {
-            let mut map = cell.borrow_mut();
-            if let std::collections::hash_map::Entry::Vacant(e) = map.entry(db_id) {
-                let conn = open_reader_connection(path, options)?;
-                e.insert(conn);
-            }
-            let conn = map.get(&db_id).expect("reader connection exists");
-
-            // Invariant check: Reader must strictly be in autocommit mode before query
+            // BRANCH: an outer read on this thread holds the connections
+            let Ok(mut map) = cell.try_borrow_mut() else {
+                return Err(GkSqliteErrorEnum::InvalidInput(
+                    "a read callback must not read from the database again",
+                ));
+            };
+            let conn = match map.entry(db_id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(open_reader_connection(path, options)?),
+            };
+            // BRANCH: a callback that panicked left a transaction open
             if !conn.is_autocommit() {
-                return Err(GkSqliteErrorEnum::NotAutocommit);
+                *conn = open_reader_connection(path, options)?;
             }
 
             let result = f(conn);
 
             // Invariant check: Reader must strictly be in autocommit mode after query
             if !conn.is_autocommit() {
-                return Err(GkSqliteErrorEnum::NotAutocommit);
+                map.remove(&db_id);
+                // `f`'s own error says more than the open transaction it led to.
+                return result.and(Err(GkSqliteErrorEnum::NotAutocommit));
             }
 
             result
@@ -55,9 +63,14 @@ impl GkSqliteReader {
     }
 
     /// Completely closes and removes the cached reader connection for `db_id` on this thread.
+    ///
+    /// Does nothing from inside a read callback, or while the thread is exiting (which closes it anyway).
     pub fn close_thread_reader(db_id: u64) {
-        READERS.with(|cell| {
-            cell.borrow_mut().remove(&db_id);
+        // This runs from `Drop`, so neither case may panic.
+        let _ = READERS.try_with(|cell| {
+            if let Ok(mut map) = cell.try_borrow_mut() {
+                map.remove(&db_id);
+            }
         });
     }
 
@@ -84,11 +97,11 @@ fn open_reader_connection(
 }
 
 // ============================================================================
-// Query Helpers with Guaranteed Exhaustion
+// Query Helpers
 // ============================================================================
 
 /// Executes a query expecting exactly one row.
-/// Invariant: `Rows` iterator is guaranteed to be fully consumed and dropped before return.
+/// Invariant: `Rows` is dropped before return, which ends the statement.
 pub fn query_row<T, P, F>(
     conn: &Connection,
     sql: &str,
@@ -101,16 +114,12 @@ where
 {
     let mut stmt = conn.prepare_cached(sql)?;
     let mut rows = stmt.query(params)?;
-    let item = match rows.next()? {
-        Some(r) => f(r)?,
-        None => {
-            return Err(GkSqliteErrorEnum::SqliteError(
-                rusqlite::Error::QueryReturnedNoRows,
-            ));
-        }
+    let Some(row) = rows.next()? else {
+        return Err(GkSqliteErrorEnum::SqliteError(
+            rusqlite::Error::QueryReturnedNoRows,
+        ));
     };
-    drop(rows);
-    Ok(item)
+    Ok(f(row)?)
 }
 
 /// Executes a query mapping over all rows into a vector.
@@ -131,6 +140,5 @@ where
     while let Some(r) = rows.next()? {
         results.push(f(r)?);
     }
-    drop(rows);
     Ok(results)
 }

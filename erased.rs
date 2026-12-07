@@ -1,7 +1,7 @@
 //! Closures whose type the crate cannot name (a caller's hook or transaction), stored without a trait object.
 //!
 //! [`erased_closure!`] writes out, for one signature, the boxed closure and the functions that call and free it. Those
-//! functions are generic, so each is compiled for the concrete closure type.
+//! functions are generic, so each is compiled for the concrete closure type. An `Fn` holder counts its own owners.
 
 // ============================================================================
 // Macro Definition
@@ -9,13 +9,16 @@
 
 /// Defines a struct that holds any closure of one signature, with `new(closure)` and `call(args)`.
 ///
-/// `Fn` gives a `Send + Sync` holder that can be called any number of times; `FnOnce` gives a `Send` holder that
-/// `call` consumes. The methods have the visibility of the struct.
+/// `Fn` gives a `Send + Sync` holder that can be called any number of times, and `new` returns it already shared, as
+/// `GkRefCounted<Self>`; `FnOnce` gives a `Send` holder that `call` consumes. The methods have the visibility of the
+/// struct.
 macro_rules! erased_closure {
-    // The fields, the constructor's body and `Drop`: the same for both kinds.
-    (@holder $(#[$meta:meta])* $vis:vis $name:ident ($($arg:ident: $ty:ty),*) -> $ret:ty) => {
+    // The fields and `Drop`: the same for both kinds, apart from the fields in braces.
+    (@holder $(#[$meta:meta])* $vis:vis $name:ident ($($arg:ident: $ty:ty),*) -> $ret:ty,
+        {$($extra:ident: $extra_ty:ty),*}) => {
         $(#[$meta])*
         $vis struct $name {
+            $($extra: $extra_ty,)*
             /// The `Box<F>` that `new` leaked.
             data: ::std::ptr::NonNull<()>,
             call_fn: unsafe fn(::std::ptr::NonNull<()>, $($ty),*) -> $ret,
@@ -40,7 +43,9 @@ macro_rules! erased_closure {
     };
 
     ($(#[$meta:meta])* $vis:vis struct $name:ident: Fn($($arg:ident: $ty:ty),*) -> $ret:ty) => {
-        erased_closure!(@holder $(#[$meta])* $vis $name ($($arg: $ty),*) -> $ret);
+        erased_closure!(@holder $(#[$meta])* $vis $name ($($arg: $ty),*) -> $ret,
+            {refs: ::std::sync::atomic::AtomicU32});
+        $crate::refcount::intrusive_refcount!($name);
 
         // SAFETY: the only thing held is an `F`, which `new` requires to be `Send + Sync`.
         unsafe impl Send for $name {}
@@ -48,7 +53,7 @@ macro_rules! erased_closure {
         unsafe impl Sync for $name {}
 
         impl $name {
-            $vis fn new<F>(f: F) -> Self
+            $vis fn new<F>(f: F) -> ::adaptif_gatotkaca_utils::GkRefCounted<Self>
             where
                 F: Fn($($ty),*) -> $ret + Send + Sync + 'static,
             {
@@ -64,10 +69,12 @@ macro_rules! erased_closure {
                 }
                 erased_closure!(@drop_fn);
                 Self {
+                    refs: ::std::sync::atomic::AtomicU32::new(0),
                     data: ::std::ptr::NonNull::from(Box::leak(Box::new(f))).cast(),
                     call_fn: call_erased::<F>,
                     drop_fn: drop_erased::<F>,
                 }
+                .into_counted()
             }
 
             $vis fn call(&self, $($arg: $ty),*) -> $ret {
@@ -83,7 +90,7 @@ macro_rules! erased_closure {
     };
 
     ($(#[$meta:meta])* $vis:vis struct $name:ident: FnOnce($($arg:ident: $ty:ty),*) -> $ret:ty) => {
-        erased_closure!(@holder $(#[$meta])* $vis $name ($($arg: $ty),*) -> $ret);
+        erased_closure!(@holder $(#[$meta])* $vis $name ($($arg: $ty),*) -> $ret, {});
 
         // SAFETY: the only thing held is an `F`, which `new` requires to be `Send`.
         unsafe impl Send for $name {}
@@ -132,51 +139,69 @@ pub(crate) use erased_closure;
 mod tests {
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
-        sync::Arc,
+        sync::atomic::{AtomicUsize, Ordering},
     };
 
-    erased_closure!(struct GkShared: Fn(out: &mut Vec<u8>, byte: u8) -> usize);
+    erased_closure!(struct GkRepeatable: Fn(out: &mut Vec<u8>, byte: u8) -> usize);
     erased_closure!(struct GkOnce: FnOnce(out: &mut Vec<u8>) -> usize);
 
+    /// Counts its drops, to show when a closure's captures are freed.
+    struct GkProbe<'a>(&'a AtomicUsize);
+
+    impl Drop for GkProbe<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     #[test]
-    fn a_shared_closure_runs_repeatedly_and_keeps_its_captures_until_dropped() {
-        let held = Arc::new(7u8);
-        let captured = held.clone();
-        let erased = GkShared::new(move |out, byte| {
-            out.push(byte + *captured);
+    fn a_shared_closure_runs_repeatedly_and_keeps_its_captures_until_the_last_handle() {
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        let (probe, base) = (GkProbe(&DROPS), 7u8);
+        let erased = GkRepeatable::new(move |out, byte| {
+            let _ = &probe;
+            out.push(byte + base);
             out.len()
         });
+        let second = erased.clone();
         let mut out = Vec::new();
         assert_eq!(erased.call(&mut out, 1), 1);
-        assert_eq!(erased.call(&mut out, 2), 2);
+        assert_eq!(second.call(&mut out, 2), 2);
         assert_eq!(out, [8, 9]);
-        assert_eq!(Arc::strong_count(&held), 2);
         drop(erased);
-        assert_eq!(Arc::strong_count(&held), 1);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 0);
+        drop(second);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn a_once_closure_frees_its_captures_once_whether_run_dropped_or_panicking() {
-        let held = Arc::new(());
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
         let mut out = Vec::new();
 
-        let captured = held.clone();
+        let probe = GkProbe(&DROPS);
         let run = GkOnce::new(move |out| {
-            drop(captured);
+            drop(probe);
             out.push(1);
             out.len()
         });
         assert_eq!(run.call(&mut out), 1);
-        assert_eq!(Arc::strong_count(&held), 1);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
 
-        let captured = held.clone();
-        drop(GkOnce::new(move |_| Arc::strong_count(&captured)));
-        assert_eq!(Arc::strong_count(&held), 1);
+        let probe = GkProbe(&DROPS);
+        drop(GkOnce::new(move |_| {
+            let _ = &probe;
+            0
+        }));
+        assert_eq!(DROPS.load(Ordering::SeqCst), 2);
 
-        let captured = held.clone();
-        let panics = GkOnce::new(move |_| panic!("expected by the test: {captured:?}"));
+        let probe = GkProbe(&DROPS);
+        let panics = GkOnce::new(move |_| {
+            let _ = &probe;
+            panic!("expected by the test")
+        });
         assert!(catch_unwind(AssertUnwindSafe(|| panics.call(&mut out))).is_err());
-        assert_eq!(Arc::strong_count(&held), 1);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 3);
     }
 
     #[test]

@@ -12,6 +12,13 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
 - The `treiber-channel` feature is gone, so the crate has no Cargo features. A manifest that names it must drop it.
 - `GkThreadOptions::on_start` / `on_stop` take the closure itself instead of an `Arc` of it, and `thread_options::GkThreadHook` is gone.
 - `GkSqliteMsg::TransactionClosure` carries a `GkTransactionBody` (build it with `GkTransactionBody::new`) instead of a boxed closure.
+- `Arc` is replaced by intrusive reference counting: a shared type counts its own owners and is held as `GkRefCounted<T>` (re-exported from the crate root).
+  - `GkSqliteDb::open` returns `GkRefCounted<GkSqliteDb>`. `GkSqliteDb` itself is not `Clone`; cloning the handle is the same cheap clone as before.
+  - `close` is now an associated function: write `GkSqliteDb::close(&mut db)` instead of `db.close()`.
+  - `writer_queue` and `GkSqliteDb::writer_sender` give a `GkRefCounted<GkWriterTx<_>>`.
+  - `GkSqliteCommitCounter::new` and `GkConnectionHook::new` return the counted handle, and `GkSqliteWriterHandle::new`, `GkConnectionOptions::hook` and `GkSqliteConfig::on_connection_open` take it.
+  - `GkSqliteRowRecord::column_names` is a `GkRefCounted<GkColumnNames>`, which dereferences to `[Box<str>]`.
+  - `GkSqlText::Shared` holds a `GkRefCounted<GkSqlString>`, and `From<Arc<str>>` for `GkSqlText` is now `From<GkRefCounted<GkSqlString>>`.
 - The `executor` module is now `thread_options`; `GkThreadOptions` is still exported from the crate root.
 - `GkSqliteFuture::wait` is gone: the future is driven by `poll` only. Use the synchronous method to block.
 - Polling a `GkSqliteFuture` that already completed from a read panics, as std's `Ready` does.
@@ -20,6 +27,10 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
 - `queue::TREIBER_DISCONNECT_POLL` is gone: nothing polls.
 - `reply::GkReplyReceiver::is_ready` is gone. Use `try_take`.
 - Reading `TEXT` that is not valid UTF-8 through `query_records` / `query_records_async` is an error. Before, it silently returned an empty string.
+- Transaction control (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`) is `UseTransactionApi` wherever SQL is handed over: also later in a batch, after a comment, and in `session_*` and `execute_many`.
+- `close` returns `WriterDead` when the writer thread had panicked. Before, it returned `Ok`.
+- A `busy_timeout` over `i32::MAX` milliseconds is rejected by `validate`. Before, the writer thread panicked on it.
+- A `:memory:` database uses SQLite's `memdb` VFS instead of a shared cache: a read waits for the write in progress (an open session included) up to `busy_timeout`, and the database is limited to 1 GiB (SQLite's default for `memdb`).
 
 ### Changed
 - No trait objects, except in the signature of `std::error::Error::source`: stored closures and the writer queue's thread-local senders are held as a pointer with functions compiled for the concrete type.
@@ -33,6 +44,18 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
 - The same inside a session: later session statements were committed on their own. The session now ends.
 - `INSERT ... RETURNING` and other writes sent through `query_*` while a session was open ran inside the session's transaction, so its rollback undid them after they had been reported as done. They now wait for the session, like `execute`. A session's own statements must use the `session_*` methods.
 - A queued session whose `BEGIN` failed after an idle-session rollback was reported as `WriterDead` instead of the SQLite error.
+- Closing or dropping the database could lose writes that other threads had queued without waiting for them (an unpolled `execute_async`). Everything queued now runs before the writer stops, unless a session is open.
+- `INSERT ... RETURNING` through `query_row` or `session_query_row` returned a row even when the statement's `COMMIT` failed (a deferred foreign key, a full disk).
+- A `COMMIT` inside `execute_batch` or a session committed the writer's transaction: other writes of the batch were then reported as rolled back although they were kept, and a session "rolled back" later was already committed.
+- `execute_batch` split its SQL at every semicolon, so it rejected semicolons in strings and `CREATE TRIGGER`.
+- A failed batch `COMMIT` was reported as `SQLITE_BUSY` whatever had failed. It keeps the code of the failure.
+- A failed write whose savepoint could not be rolled back stayed in the batch and was committed.
+- `execute_insert` with a `RETURNING` clause whose first column is not an integer gave the rowid of an earlier insert.
+- A reader left inside a transaction by a `read` closure failed every later read on that thread. It is now replaced.
+- Reading from inside a row callback panicked. It is an `InvalidInput` error.
+- Reading a `:memory:` database during a write failed with `database table is locked`.
+- Dropping the database left the dropping thread's reader connection open until the thread exited.
+- A journal mode that SQLite cannot set is logged as a warning instead of being ignored.
 
 ### Removed
 - The `crossbeam-channel` feature, the `crossbeam-channel` dependency (also the dev-dependency), the `crossbeam_channel` re-export and `GkChannelKind::Crossbeam` are gone. Code that enabled the feature must drop it. The crossbeam code paths in `queue.rs` are removed, and the benchmarks lose their crossbeam comparisons (the `std-threads-pool` strategy and the crossbeam rows of `test_reply`).

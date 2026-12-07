@@ -20,6 +20,11 @@ README; rules for working on the code belong here.
 
 - No `Mutex`, `RwLock`, `Condvar`, `parking_lot` or `once_cell` on the read or write path. Concurrency uses atomics,
   the Treiber channel and `reply_channel`.
+- No `std::sync::Arc`, in the crate or its tests. Shared ownership is intrusive: the shared struct has its own
+  `refs: AtomicU32` field, implements the count with `intrusive_refcount!` (`refcount.rs`) and is held as
+  `GkRefCounted<ThatStruct>`. Don't add a generic counted box, or a handle struct whose only field is the counted
+  pointer. Tests rarely need either: use a `static` or `thread::scope`. The exception is a signature the standard
+  library fixes, such as `Wake`, which takes an `Arc`.
 - Tests and benchmarks use no `Mutex` either. Give each thread its own state instead of sharing it behind a lock.
 - The crate starts one `std::thread`, the writer, and no other; reads run on the calling thread. Don't add a thread
   pool, a pluggable executor or an MPMC queue: the writer's `GkTreiberChannel` (many producers, one consumer) is the
@@ -27,7 +32,7 @@ README; rules for working on the code belong here.
 - Two APIs: `sync_api.rs` returns results, `async_api.rs` returns futures driven by `poll` alone. Don't add an async
   runtime, not even as a dev-dependency, or a blocking wait to the async API.
 - A closure passed to `transaction`, `read` or the `*_async` methods must not call back into the same
-  `GkSqliteDb`. Writer-side closures use the `conn` they receive.
+  `GkSqliteDb`, and a row callback must not read from it again. Writer-side closures use the `conn` they receive.
 - A write error is final. Don't add retries to the write path. The crate never retries reads itself.
 - The statement cache holds 256 statements per connection (`STATEMENT_CACHE_CAPACITY`). rusqlite's default of 16
   thrashes; don't lower it.
@@ -57,6 +62,7 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `sync_api.rs`: the synchronous methods of `GkSqliteDb`.
 - `async_api.rs`: `GkSqliteFuture`, `read` and the `*_async` methods.
 - `sqltext.rs`: `GkSqlText`.
+- `refcount.rs`: `intrusive_refcount!`, which makes a struct count its own owners.
 - `error.rs`: `GkSqliteErrorEnum`.
 - `tests/`: integration tests and benchmarks. `Cargo.toml` sets `autotests = false`, so every test file needs its own
   `[[test]]` entry.

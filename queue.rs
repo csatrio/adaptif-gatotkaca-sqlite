@@ -1,7 +1,7 @@
 //! Writer queue: the gatotkaca Treiber MPSC channel.
 //!
-//! [`writer_queue`] returns a cloneable, `Send + Sync` producing end ([`GkWriterTx`]) and a single receiving end
-//! ([`GkWriterRx`]). The message type is generic, and the send path is a direct call into the channel.
+//! [`writer_queue`] returns a cloneable, `Send + Sync` producing end (`GkRefCounted<`[`GkWriterTx`]`>`) and a single
+//! receiving end ([`GkWriterRx`]). The message type is generic, and the send path is a direct call into the channel.
 //!
 //! # Senders
 //!
@@ -45,18 +45,17 @@
 // ============================================================================
 
 use crate::SqliteFastU64Map;
+use crate::refcount::intrusive_refcount;
 use adaptif_gatotkaca_utils::{
-    GkReceiver, GkSender, GkTreiberChannel, GkTreiberChannelConfig, GkTreiberChannelError,
+    GkReceiver, GkRefCounted, GkSender, GkTreiberChannel, GkTreiberChannelConfig,
+    GkTreiberChannelError,
 };
 use std::{
     any::TypeId,
     cell::RefCell,
     fmt,
     ptr::NonNull,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -176,28 +175,46 @@ impl GkWriterQueueConfig {
 
 /// State shared by the ends of one queue and its thread-local senders. Never touched per message.
 struct GkQueueShared {
+    refs: AtomicU32,
     id: u64,
     /// Set when the receiver drops; the thread-local sweep frees senders of closed queues.
     closed: AtomicBool,
 }
 
-/// What a [`GkWriterTx`] and its clones share. It is dropped with the last of them, which closes the queue.
-struct GkTxState<T: Send + 'static> {
+intrusive_refcount!(GkQueueShared);
+
+// ============================================================================
+// Producing End State Definition
+// ============================================================================
+
+/// The producing end of a writer queue, held as `GkRefCounted<GkWriterTx<T>>`: `Clone + Send + Sync`, usable from any
+/// thread. Dropping the last handle closes the queue.
+pub struct GkWriterTx<T: 'static> {
+    refs: AtomicU32,
     channel: GkTreiberChannel<Option<T>>,
-    shared: Arc<GkQueueShared>,
+    shared: GkRefCounted<GkQueueShared>,
     /// Sends the end marker (`None`). Only `drop` touches it.
     closer: GkSender<Option<T>>,
+    /// [`send_end_marker`], picked where `T: Send` is known. Neither this struct nor its `GkIntrinsicRefCounted` may ask
+    /// for `T: Send`: the compiler then overflows on a message type that holds a handle to its own queue.
+    close: fn(&mut GkSender<Option<T>>),
 }
 
-// SAFETY: `closer` is the one field that is not `Sync`, and it is reached only through `&mut self` in `drop`.
-unsafe impl<T: Send + 'static> Sync for GkTxState<T> {}
+intrusive_refcount!(impl[T: 'static] GkWriterTx<T>);
 
-impl<T: Send + 'static> Drop for GkTxState<T> {
+// SAFETY: `closer` is the one field that is not `Sync`, and it is reached only through `&mut self` in `drop`.
+unsafe impl<T: Send + 'static> Sync for GkWriterTx<T> {}
+
+impl<T: 'static> Drop for GkWriterTx<T> {
     fn drop(&mut self) {
-        // Everything the handles sent happens before this send, so the receiver that gets the marker sees it all.
-        // `Err`: the receiver is gone, so there is nobody to tell.
-        let _ = self.closer.send(None);
+        (self.close)(&mut self.closer);
     }
+}
+
+fn send_end_marker<T: Send>(closer: &mut GkSender<Option<T>>) {
+    // Everything the handles sent happens before this send, so the receiver that gets the marker sees it all.
+    // `Err`: the receiver is gone, so there is nobody to tell.
+    let _ = closer.send(None);
 }
 
 // ============================================================================
@@ -207,7 +224,7 @@ impl<T: Send + 'static> Drop for GkTxState<T> {
 /// One thread's sender for one queue. The map holds queues of different message types, so the sender is kept as a
 /// pointer, with the message type's id and the destructor compiled for it.
 struct GkTlsSender {
-    shared: Arc<GkQueueShared>,
+    shared: GkRefCounted<GkQueueShared>,
     message: TypeId,
     /// The leaked `Box<GkSender<Option<T>>>`.
     sender: NonNull<()>,
@@ -215,7 +232,10 @@ struct GkTlsSender {
 }
 
 impl GkTlsSender {
-    fn new<T: Send + 'static>(shared: Arc<GkQueueShared>, sender: GkSender<Option<T>>) -> Self {
+    fn new<T: Send + 'static>(
+        shared: GkRefCounted<GkQueueShared>,
+        sender: GkSender<Option<T>>,
+    ) -> Self {
         /// # Safety
         /// `sender` is a leaked `Box<GkSender<Option<T>>>`, and is not used again.
         unsafe fn drop_boxed<T: Send + 'static>(sender: NonNull<()>) {
@@ -270,7 +290,7 @@ fn send_slot<T: Send + 'static>(sender: &mut GkSender<Option<T>>, slot: &mut Opt
 #[inline(never)]
 fn create_and_send<T: Send + 'static>(
     map: &mut SqliteFastU64Map<GkTlsSender>,
-    state: &GkTxState<T>,
+    tx: &GkWriterTx<T>,
     slot: &mut Option<T>,
     dead: &mut Vec<GkTlsSender>,
 ) -> bool {
@@ -281,19 +301,16 @@ fn create_and_send<T: Send + 'static>(
             .map(|(_, entry)| entry),
     );
     // BRANCH: the receiver is gone or the channel has no memory
-    let Ok(mut sender) = state.channel.sender() else {
+    let Ok(mut sender) = tx.channel.sender() else {
         return false;
     };
     send_slot(&mut sender, slot);
-    map.insert(
-        state.shared.id,
-        GkTlsSender::new(state.shared.clone(), sender),
-    );
+    map.insert(tx.shared.id, GkTlsSender::new(tx.shared.clone(), sender));
     true
 }
 
 #[inline]
-fn send_treiber<T: Send + 'static>(state: &GkTxState<T>, value: T) -> Result<(), T> {
+fn send_treiber<T: Send + 'static>(tx: &GkWriterTx<T>, value: T) -> Result<(), T> {
     let mut slot = Some(value);
     let mut dead: Vec<GkTlsSender> = Vec::new();
     let handled = SENDERS.try_with(|cell| {
@@ -301,8 +318,8 @@ fn send_treiber<T: Send + 'static>(state: &GkTxState<T>, value: T) -> Result<(),
         let Ok(mut map) = cell.try_borrow_mut() else {
             return false;
         };
-        let Some(entry) = map.get_mut(&state.shared.id) else {
-            return create_and_send(&mut map, state, &mut slot, &mut dead);
+        let Some(entry) = map.get_mut(&tx.shared.id) else {
+            return create_and_send(&mut map, tx, &mut slot, &mut dead);
         };
         // BRANCH: this thread already has a sender for the queue (the hot path; ids are unique, so the type matches)
         match entry.sender::<T>() {
@@ -317,7 +334,7 @@ fn send_treiber<T: Send + 'static>(state: &GkTxState<T>, value: T) -> Result<(),
     drop(dead);
     // BRANCH: no thread-local sender: use a short-lived one. Dropping it delivers what it sent.
     if !matches!(handled, Ok(true))
-        && let Ok(mut sender) = state.channel.sender()
+        && let Ok(mut sender) = tx.channel.sender()
     {
         send_slot(&mut sender, &mut slot);
     }
@@ -329,23 +346,18 @@ fn send_treiber<T: Send + 'static>(state: &GkTxState<T>, value: T) -> Result<(),
 // Producing End Definition
 // ============================================================================
 
-/// The producing end of a writer queue: `Clone + Send + Sync`, usable from any thread.
-pub struct GkWriterTx<T: Send + 'static> {
-    state: Arc<GkTxState<T>>,
-}
-
 impl<T: Send + 'static> GkWriterTx<T> {
     /// Sends `value`, waiting while this thread's share of the queue is full. Gives the value back when the receiver is
     /// gone, or when the channel has no memory for a new thread's sender.
     #[inline]
     pub fn send(&self, value: T) -> Result<(), T> {
-        send_treiber(&self.state, value)
+        send_treiber(self, value)
     }
 
     /// Frees the calling thread's sender (and its slab) for this queue. Messages it already sent are still delivered.
     /// Other threads keep theirs until they exit or sweep. Does nothing when the thread has none.
     pub fn release_thread_sender(&self) {
-        let id = self.state.shared.id;
+        let id = self.shared.id;
         let removed = SENDERS
             .try_with(|cell| {
                 cell.try_borrow_mut()
@@ -360,15 +372,7 @@ impl<T: Send + 'static> GkWriterTx<T> {
 
     /// The unique id of the queue.
     pub fn queue_id(&self) -> u64 {
-        self.state.shared.id
-    }
-}
-
-impl<T: Send + 'static> Clone for GkWriterTx<T> {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-        }
+        self.shared.id
     }
 }
 
@@ -389,7 +393,7 @@ pub struct GkWriterRx<T: Send + 'static> {
     receiver: GkReceiver<Option<T>>,
     /// The end marker arrived: every [`GkWriterTx`] is gone.
     ended: bool,
-    shared: Arc<GkQueueShared>,
+    shared: GkRefCounted<GkQueueShared>,
 }
 
 impl<T: Send + 'static> GkWriterRx<T> {
@@ -459,30 +463,32 @@ impl<T: Send + 'static> fmt::Debug for GkWriterRx<T> {
 /// receiver.
 pub fn writer_queue<T: Send + 'static>(
     config: &GkWriterQueueConfig,
-) -> Result<(GkWriterTx<T>, GkWriterRx<T>), GkQueueError> {
+) -> Result<(GkRefCounted<GkWriterTx<T>>, GkWriterRx<T>), GkQueueError> {
     // BRANCH: a queue that holds nothing can never accept a message
     if config.capacity == 0 {
         return Err(GkQueueError::INVALID_CONFIG);
     }
-    let shared = Arc::new(GkQueueShared {
+    let shared = GkQueueShared {
+        refs: AtomicU32::new(0),
         id: QUEUE_ID.fetch_add(1, Ordering::Relaxed),
         closed: AtomicBool::new(false),
-    });
+    }
+    .into_counted();
     let raw = GkTreiberChannelConfig::DEFAULT
         .with_bounded(true)
         .with_slab_nodes(config.capacity.clamp(1, TREIBER_MAX_SLAB_NODES));
     let channel = GkTreiberChannel::<Option<T>>::with_config(raw)?;
     let closer = channel.sender()?;
     let receiver = channel.receiver()?;
-    let state = GkTxState {
+    let tx = GkWriterTx {
+        refs: AtomicU32::new(0),
         channel,
         shared: shared.clone(),
         closer,
+        close: send_end_marker::<T>,
     };
     Ok((
-        GkWriterTx {
-            state: Arc::new(state),
-        },
+        tx.into_counted(),
         GkWriterRx {
             receiver,
             ended: false,

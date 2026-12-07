@@ -8,10 +8,10 @@
 use crate::{
     GkSqlText, GkSqliteDb, GkSqliteParams, GkSqliteRowRecord, GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
-    reader, records_from_conn,
+    reader,
     reply::GkReplyReceiver,
     router::is_explicit_transaction_sql,
-    writer::{GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand},
+    writer::{GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, records_from_conn},
 };
 use rusqlite::{Connection, Row};
 use std::{
@@ -95,7 +95,7 @@ impl GkSqliteDb {
         T: Send,
         F: FnOnce(&Connection) -> Result<T, GkSqliteErrorEnum>,
     {
-        GkSqliteFuture::ready(self.inner.with_reader(f))
+        GkSqliteFuture::ready(self.with_reader(f))
     }
 
     /// Async `execute`: write statements go to the writer thread, read-only ones run on the calling thread.
@@ -121,8 +121,7 @@ impl GkSqliteDb {
         }
         let cmd = GkSqliteWriteCommand::Execute { sql, params };
         GkSqliteFuture::from_writer(
-            self.inner
-                .writer
+            self.writer
                 .submit(|reply| GkSqliteMsg::Write { cmd, reply }),
         )
     }
@@ -188,12 +187,13 @@ impl GkSqliteDb {
         };
         // BRANCH: read-only statement runs on a reader
         if readonly {
-            return self.read(|conn| records_from_conn(conn, &sql, &params));
+            return self.read(|conn| {
+                records_from_conn(conn, &sql, rusqlite::params_from_iter(params.iter()))
+            });
         }
         let cmd = GkSqliteReadCommand::QueryAll { sql, params };
         GkSqliteFuture::from_writer(
-            self.inner
-                .writer
+            self.writer
                 .submit(|reply| GkSqliteMsg::ReadFallback { cmd, reply }),
         )
     }
