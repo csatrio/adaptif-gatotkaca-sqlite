@@ -76,7 +76,7 @@ fn test_02_cross_thread_token_passing() {
         .expect("create table");
 
     let db_clone = db.clone();
-    let (tx, rx) = crossbeam_channel::bounded(1);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
 
     let handle = thread::spawn(move || {
         let outcome = db_clone

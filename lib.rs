@@ -22,8 +22,6 @@ pub use adaptif_gatotkaca_utils::{FastU64Map, SqliteFastU64Map};
 pub use async_api::GkSqliteFuture;
 pub use config::*;
 pub use counter::*;
-#[cfg(feature = "crossbeam-channel")]
-pub use crossbeam_channel;
 pub use crossbeam_utils;
 pub use error::{GkSqliteError, GkSqliteErrorEnum};
 pub use executor::{GkInlineExecutor, GkReadJob, GkReaderExecutor, GkThreadOptions};

@@ -1,8 +1,7 @@
-//! Pluggable writer queue: the gatotkaca MPSC channel (the standard) or crossbeam (cargo feature `crossbeam-channel`).
+//! Writer queue: the gatotkaca Treiber MPSC channel.
 //!
 //! [`writer_queue`] returns a cloneable, `Send + Sync` producing end ([`GkWriterTx`]) and a single receiving end
-//! ([`GkWriterRx`]). The message type is generic and the two backends are dispatched by a `match` on a small private
-//! enum, never by generics or `dyn`, so the send path stays a direct call.
+//! ([`GkWriterRx`]). The message type is generic, and the send path is a direct call into the channel.
 //!
 //! # Treiber backend
 //!
@@ -19,13 +18,13 @@
 //!   a new thread channel and the receiver may take its first message before older ones still queued in the old one;
 //! - a sender dropped with its thread still delivers what it already sent.
 //!
-//! Ordering: Treiber keeps FIFO per producing thread; across threads there is no global arrival order (crossbeam is
-//! globally ordered). Writes that must be ordered across threads need the earlier reply first.
+//! Ordering: FIFO per producing thread; across threads there is no global arrival order. Writes that must be ordered
+//! across threads need the earlier reply first.
 //!
 //! The Treiber capacity is a bound per producing thread, not a global bound: each thread can have `capacity` messages
 //! the receiver has not taken yet, and once its slab is full `send` waits (spin, then yield) for the receiver. The
 //! whole queue can therefore hold `producers * capacity` messages. Capacity is clamped to
-//! `1..=65_536` nodes per thread. Crossbeam uses `bounded(capacity)` for the whole queue.
+//! `1..=65_536` nodes per thread.
 //!
 //! # Where to create the receiver
 //!
@@ -152,12 +151,9 @@ impl From<GkTreiberChannelError> for GkQueueError {
 /// Which channel carries the writer queue.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GkChannelKind {
-    /// The gatotkaca MPSC channel (`GkTreiberChannel`). The default.
+    /// The gatotkaca MPSC channel (`GkTreiberChannel`). The default, and the only backend.
     #[default]
     Treiber,
-    /// A crossbeam bounded channel.
-    #[cfg(feature = "crossbeam-channel")]
-    Crossbeam,
 }
 
 /// Writer queue configuration.
@@ -165,8 +161,8 @@ pub enum GkChannelKind {
 pub struct GkWriterQueueConfig {
     /// The channel backend.
     pub kind: GkChannelKind,
-    /// Crossbeam: the bound of the whole queue. Treiber: the bound of each producing thread (clamped to
-    /// `1..=`[`TREIBER_MAX_SLAB_NODES`]). 0 is rejected with [`GkQueueError::INVALID_CONFIG`].
+    /// The bound of each producing thread (clamped to `1..=`[`TREIBER_MAX_SLAB_NODES`]). 0 is rejected with
+    /// [`GkQueueError::INVALID_CONFIG`].
     pub capacity: usize,
 }
 
@@ -322,15 +318,9 @@ fn send_treiber<T: Send + 'static>(
 // Producing End Definition
 // ============================================================================
 
-enum GkTxInner<T: Send + 'static> {
-    Treiber(GkTreiberChannel<T>),
-    #[cfg(feature = "crossbeam-channel")]
-    Crossbeam(crossbeam_channel::Sender<T>),
-}
-
 /// The producing end of a writer queue: `Clone + Send + Sync`, usable from any thread.
 pub struct GkWriterTx<T: Send + 'static> {
-    inner: GkTxInner<T>,
+    channel: GkTreiberChannel<T>,
     shared: Arc<GkQueueShared>,
 }
 
@@ -339,45 +329,28 @@ impl<T: Send + 'static> GkWriterTx<T> {
     /// the receiver is gone (and, for Treiber, when the channel has no memory for a new thread's sender).
     #[inline]
     pub fn send(&self, value: T) -> Result<(), T> {
-        // BRANCH: one arm per backend
-        match &self.inner {
-            GkTxInner::Treiber(channel) => send_treiber(channel, &self.shared, value),
-            #[cfg(feature = "crossbeam-channel")]
-            GkTxInner::Crossbeam(sender) => sender.send(value).map_err(|err| err.0),
-        }
+        send_treiber(&self.channel, &self.shared, value)
     }
 
     /// Frees the calling thread's sender (and its slab) for this queue. Messages it already sent are still delivered.
-    /// Other threads keep theirs until they exit or sweep. Does nothing for crossbeam or when the thread has none.
+    /// Other threads keep theirs until they exit or sweep. Does nothing when the thread has none.
     pub fn release_thread_sender(&self) {
-        // BRANCH: only the Treiber backend keeps per-thread state
-        match &self.inner {
-            GkTxInner::Treiber(_) => {
-                let id = self.shared.id;
-                let removed = SENDERS
-                    .try_with(|cell| {
-                        cell.try_borrow_mut()
-                            .ok()
-                            .and_then(|mut map| map.remove(&id))
-                    })
+        let id = self.shared.id;
+        let removed = SENDERS
+            .try_with(|cell| {
+                cell.try_borrow_mut()
                     .ok()
-                    .flatten();
-                // Dropped after the borrow ended: a message destructor may send on this thread.
-                drop(removed);
-            }
-            #[cfg(feature = "crossbeam-channel")]
-            GkTxInner::Crossbeam(_) => {}
-        }
+                    .and_then(|mut map| map.remove(&id))
+            })
+            .ok()
+            .flatten();
+        // Dropped after the borrow ended: a message destructor may send on this thread.
+        drop(removed);
     }
 
     /// The backend of this queue.
     pub fn kind(&self) -> GkChannelKind {
-        // BRANCH: one arm per backend
-        match &self.inner {
-            GkTxInner::Treiber(_) => GkChannelKind::Treiber,
-            #[cfg(feature = "crossbeam-channel")]
-            GkTxInner::Crossbeam(_) => GkChannelKind::Crossbeam,
-        }
+        GkChannelKind::Treiber
     }
 
     /// The unique id of the queue.
@@ -390,12 +363,7 @@ impl<T: Send + 'static> Clone for GkWriterTx<T> {
     fn clone(&self) -> Self {
         self.shared.senders.fetch_add(1, Ordering::Relaxed);
         Self {
-            // BRANCH: one arm per backend
-            inner: match &self.inner {
-                GkTxInner::Treiber(channel) => GkTxInner::Treiber(channel.clone()),
-                #[cfg(feature = "crossbeam-channel")]
-                GkTxInner::Crossbeam(sender) => GkTxInner::Crossbeam(sender.clone()),
-            },
+            channel: self.channel.clone(),
             shared: self.shared.clone(),
         }
     }
@@ -421,20 +389,12 @@ impl<T: Send + 'static> fmt::Debug for GkWriterTx<T> {
 // Receiving End Definition
 // ============================================================================
 
-enum GkRxInner<T: Send + 'static> {
-    Treiber {
-        receiver: GkReceiver<T>,
-        /// Keeps the raw channel's sender count above 0, so it never reports a disconnect before the first producer
-        /// thread sent. Dropped after `receiver`.
-        _keepalive: GkSender<T>,
-    },
-    #[cfg(feature = "crossbeam-channel")]
-    Crossbeam(crossbeam_channel::Receiver<T>),
-}
-
 /// The single receiving end of a writer queue. `Send`, not `Sync`; dropping it closes the queue.
 pub struct GkWriterRx<T: Send + 'static> {
-    inner: GkRxInner<T>,
+    receiver: GkReceiver<T>,
+    /// Keeps the raw channel's sender count above 0, so it never reports a disconnect before the first producer
+    /// thread sent. Declared after `receiver`, so it is dropped after it.
+    _keepalive: GkSender<T>,
     shared: Arc<GkQueueShared>,
 }
 
@@ -442,52 +402,27 @@ impl<T: Send + 'static> GkWriterRx<T> {
     /// Waits for the next message. [`GkQueueError::DISCONNECTED`] once every [`GkWriterTx`] is dropped and the queue
     /// is empty.
     pub fn recv(&mut self) -> Result<T, GkQueueError> {
-        // BRANCH: one arm per backend
-        match &mut self.inner {
-            GkRxInner::Treiber { receiver, .. } => recv_treiber(receiver, &self.shared, None),
-            #[cfg(feature = "crossbeam-channel")]
-            GkRxInner::Crossbeam(receiver) => {
-                receiver.recv().map_err(|_| GkQueueError::DISCONNECTED)
-            }
-        }
+        recv_treiber(&mut self.receiver, &self.shared, None)
     }
 
     /// Like [`recv`](Self::recv) but gives up with [`GkQueueError::TIMEOUT`] after `timeout`.
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<T, GkQueueError> {
-        // BRANCH: one arm per backend
-        match &mut self.inner {
-            GkRxInner::Treiber { receiver, .. } => {
-                recv_treiber(receiver, &self.shared, Some(Instant::now() + timeout))
-            }
-            #[cfg(feature = "crossbeam-channel")]
-            GkRxInner::Crossbeam(receiver) => {
-                receiver.recv_timeout(timeout).map_err(|err| match err {
-                    crossbeam_channel::RecvTimeoutError::Timeout => GkQueueError::TIMEOUT,
-                    crossbeam_channel::RecvTimeoutError::Disconnected => GkQueueError::DISCONNECTED,
-                })
-            }
-        }
+        recv_treiber(
+            &mut self.receiver,
+            &self.shared,
+            Some(Instant::now() + timeout),
+        )
     }
 
     /// The next message if one is ready.
     #[inline]
     pub fn try_recv(&mut self) -> Option<T> {
-        // BRANCH: one arm per backend
-        match &mut self.inner {
-            GkRxInner::Treiber { receiver, .. } => receiver.try_recv(),
-            #[cfg(feature = "crossbeam-channel")]
-            GkRxInner::Crossbeam(receiver) => receiver.try_recv().ok(),
-        }
+        self.receiver.try_recv()
     }
 
     /// The backend of this queue.
     pub fn kind(&self) -> GkChannelKind {
-        // BRANCH: one arm per backend
-        match &self.inner {
-            GkRxInner::Treiber { .. } => GkChannelKind::Treiber,
-            #[cfg(feature = "crossbeam-channel")]
-            GkRxInner::Crossbeam(_) => GkChannelKind::Crossbeam,
-        }
+        GkChannelKind::Treiber
     }
 
     /// The unique id of the queue.
@@ -567,34 +502,21 @@ pub fn writer_queue<T: Send + 'static>(
         closed: AtomicBool::new(false),
         senders: AtomicUsize::new(1),
     });
-    // BRANCH: one arm per backend
-    let (tx, rx) = match config.kind {
-        GkChannelKind::Treiber => {
-            let raw = GkTreiberChannelConfig::DEFAULT
-                .with_bounded(true)
-                .with_slab_nodes(config.capacity.clamp(1, TREIBER_MAX_SLAB_NODES));
-            let channel = GkTreiberChannel::<T>::with_config(raw)?;
-            let keepalive = channel.sender()?;
-            let receiver = channel.receiver()?;
-            (
-                GkTxInner::Treiber(channel),
-                GkRxInner::Treiber {
-                    receiver,
-                    _keepalive: keepalive,
-                },
-            )
-        }
-        #[cfg(feature = "crossbeam-channel")]
-        GkChannelKind::Crossbeam => {
-            let (sender, receiver) = crossbeam_channel::bounded(config.capacity);
-            (GkTxInner::Crossbeam(sender), GkRxInner::Crossbeam(receiver))
-        }
-    };
+    let raw = GkTreiberChannelConfig::DEFAULT
+        .with_bounded(true)
+        .with_slab_nodes(config.capacity.clamp(1, TREIBER_MAX_SLAB_NODES));
+    let channel = GkTreiberChannel::<T>::with_config(raw)?;
+    let keepalive = channel.sender()?;
+    let receiver = channel.receiver()?;
     Ok((
         GkWriterTx {
-            inner: tx,
+            channel,
             shared: shared.clone(),
         },
-        GkWriterRx { inner: rx, shared },
+        GkWriterRx {
+            receiver,
+            _keepalive: keepalive,
+            shared,
+        },
     ))
 }

@@ -24,7 +24,6 @@
 // ==== Import Definition ====
 
 use adaptif_gatotkaca_sqlite::{GkReaderExecutor, GkSqliteConfig, GkSqliteDb, GkSqliteValue};
-use crossbeam_channel as cb;
 use std::{
     hint::black_box,
     sync::{
@@ -90,52 +89,6 @@ struct GkInline;
 impl GkDispatch for GkInline {
     fn submit(&self, job: GkJob) {
         job();
-    }
-}
-
-// ==== Strategy: std threads fed by a crossbeam channel ====
-
-struct GkStdThreads {
-    tx: Option<cb::Sender<GkJob>>,
-    handles: Vec<thread::JoinHandle<()>>,
-}
-
-impl GkStdThreads {
-    fn new(workers: usize) -> Self {
-        let (tx, rx) = cb::unbounded::<GkJob>();
-        let handles = (0..workers)
-            .map(|_| {
-                let rx = rx.clone();
-                thread::spawn(move || {
-                    // BRANCH: worker loop ends when every sender is dropped
-                    while let Ok(job) = rx.recv() {
-                        job();
-                    }
-                })
-            })
-            .collect();
-        Self {
-            tx: Some(tx),
-            handles,
-        }
-    }
-}
-
-impl GkDispatch for GkStdThreads {
-    fn submit(&self, job: GkJob) {
-        // BRANCH: sender is present until drop
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(job);
-        }
-    }
-}
-
-impl Drop for GkStdThreads {
-    fn drop(&mut self) {
-        self.tx = None;
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -477,7 +430,6 @@ fn measure_cell(
 fn build_strategies(workers: usize) -> Vec<(&'static str, Box<dyn GkDispatch>)> {
     let mut out: Vec<(&'static str, Box<dyn GkDispatch>)> = vec![
         ("inline", Box::new(GkInline)),
-        ("std-threads-pool", Box::new(GkStdThreads::new(workers))),
         (
             "threadpool",
             Box::new(GkThreadPoolCrate {

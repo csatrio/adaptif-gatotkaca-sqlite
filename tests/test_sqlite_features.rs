@@ -65,11 +65,7 @@ fn watchdog() {
 }
 
 fn kinds() -> Vec<GkChannelKind> {
-    #[allow(unused_mut)]
-    let mut v = vec![GkChannelKind::Treiber];
-    #[cfg(feature = "crossbeam-channel")]
-    v.push(GkChannelKind::Crossbeam);
-    v
+    vec![GkChannelKind::Treiber]
 }
 
 fn open_with(config: GkSqliteConfig) -> (tempfile::TempDir, GkSqliteDb) {

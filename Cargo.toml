@@ -10,14 +10,13 @@ readme = "README.md"
 keywords = ["sqlite", "database", "lock-free", "async", "wal"]
 categories = ["database", "concurrency"]
 autotests = false
-# One crate on crates.io: the dev-only pyo3 shim (its own manifest), the Python tests and the repo tooling stay out of the package.
-exclude = ["/tests/pyshim/", "/tests/python/", "/scripts/", "/AGENTS.md", "/.gitattributes", "/.gitignore"]
+# One crate on crates.io: the repo tooling stays out of the package.
+exclude = ["/scripts/", "/AGENTS.md", "/.gitattributes", "/.gitignore"]
 
 [dependencies]
 crossbeam-utils = "0.8.23"
-adaptif-gatotkaca-utils = "0.15.0"
+adaptif-gatotkaca-utils = "0.18.1"
 compact_str = "0.10.0"
-crossbeam-channel = { version = "0.5.17", optional = true }
 log = { version = "0.4.35", features = ["release_max_level_info"] }
 rusqlite = { version = "0.42.0", features = ["bundled"] }
 smallvec = "1.16.5"
@@ -25,15 +24,13 @@ smallvec = "1.16.5"
 tokio = { version = "1.54.1", optional = true, default-features = false, features = ["rt"] }
 
 [features]
-# Writer queue backends. Treiber is the gatotkaca MPSC channel (the standard); crossbeam stays selectable.
+# The writer queue is the gatotkaca Treiber channel (the standard).
 default = ["treiber-channel"]
 treiber-channel = []
-crossbeam-channel = ["dep:crossbeam-channel"]
 tokio = ["dep:tokio"]
 
 [dev-dependencies]
 tempfile = "3.27.0"
-crossbeam-channel = "0.5.17"
 # Comparison pools for tests/bench_read_path.rs only.
 affinitypool = "0.8.0"
 threadpool = "1.8.1"
@@ -107,3 +104,12 @@ panic = "abort"
 overflow-checks = false
 incremental = false
 strip = "symbols"
+
+# Lint levels live here, not in attributes or flags. Warnings are denied by the gate (`just check`).
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+# `undocumented_unsafe_blocks` is not enabled yet: `reply.rs` (the `unsafe impl Send`) has no SAFETY comment of its own.
+# Add one, then enable the lint here.
+missing_safety_doc = "deny"

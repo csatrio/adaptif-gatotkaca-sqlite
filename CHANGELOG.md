@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Removed
+- The `crossbeam-channel` feature, the `crossbeam-channel` dependency (also the dev-dependency), the `crossbeam_channel` re-export and `GkChannelKind::Crossbeam` are gone. `GkChannelKind` has one variant, `Treiber` (the default). Code that enabled the feature must drop it. The crossbeam code paths in `queue.rs` are removed, and the benchmarks lose their crossbeam comparisons (the `std-threads-pool` strategy and the crossbeam rows of `test_reply`).
+- The Python tests (`tests/python`), the dev-only pyo3 shim (`tests/pyshim`) and `scripts/build-pyshim.sh` are gone. `scripts/standalone-check.sh` no longer builds the shim or runs the Python runner, and it reads the `cargo metadata` output with `jq` instead of a Python script. The `.gitignore` entries for Python and the shim were removed with them.
+
 ## 0.2.0 - pluggable writer channel, reader pool, pragmas, async API
 
 ### Breaking

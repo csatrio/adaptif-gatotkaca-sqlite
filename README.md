@@ -10,7 +10,7 @@ A high-performance, zero-contention, lock-free SQLite read/write routing engine 
 
 Callers see a unified connection-like API (`GkSqliteDb`). Internally, queries and statements are automatically classified and routed:
 - **Reads** execute lock-free on thread-local read-only connections with zero channel hops and zero thread contention.
-- **Writes** route through a bounded queue (the gatotkaca Treiber channel by default, crossbeam on request) to a single dedicated writer thread.
+- **Writes** route through a bounded queue (the gatotkaca Treiber channel) to a single dedicated writer thread.
 - **Async reads and writes** (`execute_async`, `query_*_async`, `read`) return runtime-agnostic futures; reads run on a pool you choose: inline, the built-in lock-free reader pool, your own pool, or tokio.
 - **Transactions** (`db.transaction(...)`) execute directly on the writer thread inside savepoints, enabling uncommitted read-your-own-writes isolation within the transaction.
 
@@ -21,7 +21,7 @@ Callers see a unified connection-like API (`GkSqliteDb`). Internally, queries an
 - **Zero Lock Primitives**: Strictly no `Mutex`, `RwLock`, `Condvar`, `parking_lot`, or `once_cell`. All concurrency is orchestrated via atomic counters (`Arc<AtomicU64>`), the lock-free writer queue, a lock-free reply oneshot (`reply_channel`) and the lock-free reader pool (`GkReaderPool`, built on `GkTreiberMpmc`).
 - **Low-Allocation Hot Path** (a write still allocates its SQL `Arc` and one reply `Arc`; a `&'static str` SQL through the async API skips the copy):
   - Statements use structured command enums (`GkSqliteWriteCommand`, `GkSqliteReadCommand`) rather than arbitrary heap-boxed closures (`Box<dyn FnOnce...>`); the closure-based paths are `transaction` and the `read` / `*_async` jobs. SQL text travels as `GkSqlText`: a `&'static str` is carried without a copy.
-  - A reply is one `Arc` allocation (`reply_channel`), about 10x cheaper to create than a crossbeam `bounded(1)` (17 ns against 208 ns create+send+wait on one thread).
+  - A reply is one `Arc` allocation (`reply_channel`).
   - Small parameters (up to 4 arguments) and small strings (up to 24 bytes) use inline stack storage via `GkSqliteParams` (`SmallVec<[GkSqliteValue; 4]>`) and `CompactString` (SSO).
 - **Native Query Classification**:
   - Statements are classified directly via SQLite's native `sqlite3_stmt_readonly` on the thread-local reader (`GkSqliteReader`).
@@ -47,7 +47,12 @@ Add `adaptif-gatotkaca-sqlite` to your `Cargo.toml`:
 ```toml
 [dependencies]
 adaptif-gatotkaca-sqlite = "0.2"
+
+# Optional
+# adaptif-gatotkaca-sqlite = { version = "0.2", features = ["tokio"] }
 ```
+
+SQLite is bundled (`rusqlite` with the `bundled` feature), so no system library is needed. The optional features are listed under [Cargo features](#cargo-features).
 
 ### Basic Usage
 
@@ -91,6 +96,44 @@ fn main() -> Result<(), GkSqliteErrorEnum> {
 }
 ```
 
+### Parameters
+
+Parameters accept:
+
+- `()` for none,
+- tuples of up to several values, such as `("alice", 3)`,
+- arrays or slices of values,
+- `Option<T>` for a nullable value.
+
+Values convert from `i64`, `i32`, `usize`, `f64`, `&str`, `String`, `Vec<u8>` and `Option<T>`.
+
+### Sync API
+
+Writes (`execute`, `execute_batch`, `execute_insert`, `execute_many`) run on the writer thread and return once committed:
+
+```rust
+db.execute("UPDATE users SET name = ?1 WHERE id = ?2", ("bob", 1))?;
+let rowid = db.execute_insert("INSERT INTO users (name) VALUES (?1)", ("carol",))?;
+db.execute_batch("CREATE INDEX IF NOT EXISTS idx_users_name ON users(name);")?;
+```
+
+`execute_many` runs one statement for each set of parameters:
+
+```rust
+use adaptif_gatotkaca_sqlite::GkSqliteParams;
+
+let rows: Vec<GkSqliteParams> = vec![("dave",).into(), ("erin",).into()];
+db.execute_many("INSERT INTO users (name) VALUES (?1)", rows)?;
+```
+
+Reads run on the calling thread:
+
+- `query_row(sql, params, |row| ..)` returns one row.
+- `query_map(sql, params, |row| ..)` returns a `Vec` of rows.
+- `query_records(sql, params)` returns `GkSqliteRowRecord` values, which hold the columns without a closure.
+
+`INSERT ... RETURNING` works with `query_row` and `query_records` and is routed to the writer.
+
 ### Multi-Statement Transactions
 
 To execute atomic transactions that view their own intermediate uncommitted modifications:
@@ -105,6 +148,40 @@ db.transaction(|conn| {
 
 > [!IMPORTANT]
 > **Strict Transaction Requirement**: Closures passed to `db.transaction()` execute directly on the dedicated SQLite writer thread. Closures **must not** perform external network/disk I/O or acquire synchronization locks, preventing worker thread stalls. They must also **not call back into the same `GkSqliteDb`** (`execute`, `query_*`, `transaction`, ...): the nested call waits for the writer thread, which is the thread running the closure, so it deadlocks. Use the `conn` the closure receives.
+
+Inside the closure, reads see the closure's own uncommitted writes:
+
+```rust
+let total: i64 = db.transaction(|conn| {
+    conn.execute("INSERT INTO users (name) VALUES (?1)", ["frank"])?;
+    conn.execute("INSERT INTO users (name) VALUES (?1)", ["grace"])?;
+    let n: i64 = conn.query_row("SELECT count(*) FROM users", [], |r| r.get(0))?;
+    Ok(n)
+})?;
+```
+
+- Explicit `BEGIN`, `COMMIT` and `ROLLBACK` through `execute` return `UseTransactionApi`. Use `transaction` or a session instead.
+
+### Sessions
+
+A session keeps a transaction open across calls. Use it when the steps are not all known up front, such as a request that reads, decides, then writes:
+
+```rust
+let session = db.begin_session()?;
+db.session_execute(session, "INSERT INTO users (name) VALUES (?1)", ("heidi",))?;
+let outcome = db.end_session(session, true)?;   // true = commit, false = roll back
+```
+
+Writes that arrive on other threads while a session is open queue behind it. Keep sessions short. Dropping or closing the database rolls back an open session.
+
+### Checklist when adding it to a project
+
+1. Open one `GkSqliteDb` at startup and clone it where needed. It is cheap to clone: clone it into each thread or task that needs it.
+2. Put the schema in `execute_batch` at startup.
+3. Use `execute` for single writes, and `transaction` for multi-statement writes.
+4. Use `query_row` and `query_map` for reads. Use `*_async` inside async code.
+5. Choose a read mode: inline is fine for most apps. Use the pool or tokio when reads are heavy.
+6. Don't call the database from inside a `transaction` closure.
 
 ---
 
@@ -121,8 +198,7 @@ use std::time::Duration;
 
 let config = GkSqliteConfig::builder()
     .busy_timeout(Duration::from_secs(2))
-    .writer_channel(GkChannelKind::Treiber)          // or Crossbeam (feature `crossbeam-channel`)
-    .writer_queue_size(1024)
+    .writer_channel(GkChannelKind::Treiber)    .writer_queue_size(1024)
     .writer_pragmas(GkSqlitePragmas::writer_default().with_synchronous(GkSynchronous::Full))
     .reader_pragmas(GkSqlitePragmas::reader_default().with_cache_size_kib(16_384))
     .writer_thread(GkThreadOptions::default().named("db-writer").stack_size(512 * 1024))
@@ -132,20 +208,31 @@ let config = GkSqliteConfig::builder()
 let db = GkSqliteDb::open("app.db", config)?;
 ```
 
-Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`.
+Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`. `open` validates the config too.
 
 | Option | Default | Notes |
 |---|---|---|
-| `writer_channel` | `Treiber` | `GkTreiberChannel` from `adaptif-gatotkaca-utils`: one sender per producing thread (created on its first write), FIFO per producer. `Crossbeam` needs the `crossbeam-channel` feature. Throughput of the two is the same within noise (SQLite dominates the writer). |
+| `writer_channel` | `Treiber` | `GkTreiberChannel` from `adaptif-gatotkaca-utils`: one sender per producing thread (created on its first write), FIFO per producer. It is the only writer channel. |
 | `busy_timeout` | 5 s | SQLite busy timeout on every connection; also bounds how long queued sessions wait. |
 | `read_timeout` | 5 ms | How long a read spins for its thread's last write token before falling back to the writer. |
 | `autocommit_mode` | `true` | Group-commit each drained batch (`false` batches until the queue is empty or `max_batch`). |
-| `writer_queue_size` | 1024 | Whole-queue bound for crossbeam; **per producing thread** for Treiber (about 237 KiB of preallocated slab per thread at 1024 messages (`GkSqliteMsg` is 224 bytes); lower it for many producer threads). |
+| `writer_queue_size` | 1024 | Bound **per producing thread** (about 237 KiB of preallocated slab per thread at 1024 messages (`GkSqliteMsg` is 224 bytes); lower it for many producer threads). |
 | `writer_pragmas` | WAL, `synchronous=NORMAL` | `GkSqlitePragmas`: typed `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint`, `journal_size_limit`, `foreign_keys`, `locking_mode`, `query_only`, plus validated `extra` name/value pairs. Values are validated because `PRAGMA` text cannot bind parameters. |
 | `reader_pragmas` | `query_only`, 256 MB mmap, 64 MB cache | `GkSqlitePragmas::reader_low_memory()` for small footprints. |
 | `writer_thread` | `sqlite-writer-0` | `GkThreadOptions`: name prefix, stack size, `on_start`/`on_stop` hooks (pin cores there; the crate has no affinity dependency). |
 | `read_mode` | `Inline` | Where `read` / `*_async` run. See below. |
 | `on_connection_open` | none | Runs on every new writer and reader connection after its pragmas. |
+
+### Pragmas
+
+`GkSqlitePragmas` has typed fields for `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint` and others. Unknown pragmas go through `with_extra(name, value)`, which validates the value:
+
+```rust
+use adaptif_gatotkaca_sqlite::GkSqlitePragmas;
+
+let pragmas = GkSqlitePragmas::writer_default();
+pragmas.validate().expect("valid pragmas");
+```
 
 ## Async API and read modes
 
@@ -160,6 +247,15 @@ let v = db.read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |r| r.get::<
 
 The work starts when the method is called; dropping the future does not cancel it. An acknowledged write is already committed, so `await` a write before the read that must see it (async reads do not wait on the thread-local token).
 
+Methods:
+
+- `execute_async` (writes),
+- `query_row_async` and `query_map_async` (read-only statements),
+- `query_records_async` (reads, and `INSERT ... RETURNING`),
+- `read(|conn| ..)` for any read work with a closure.
+
+Reads run on the `GkReadMode` executor. If the executor rejects a job, the job runs on the caller.
+
 `GkReadMode` chooses where async reads run:
 
 | Mode | Use |
@@ -167,17 +263,99 @@ The work starts when the method is called; dropping the future does not cancel i
 | `Inline` | on the calling thread (no handoff) |
 | `Pool(GkReaderPoolConfig)` | built-in lock-free pool on `GkTreiberMpmc` with stuck-worker rescue; `threads`, `GkThreadOptions`, `max_lanes`, `spin_polls`, `rescue_after`, `max_queue` |
 | `Custom(Arc<dyn GkReaderExecutor>)` | your own pool: implement `spawn(job) -> Result<(), job>` (return `Err(job)` to have the caller run it) |
-| tokio | feature `tokio`: `GkTokioExecutor::new(handle)` uses `spawn_blocking`; bound connections with `max_blocking_threads` |
+| tokio | feature `tokio`: `GkTokioExecutor::new(handle)` or `::current()` uses `spawn_blocking`; bound connections with `max_blocking_threads` |
 
 Reader connections are thread-local and opened lazily, so every executor thread owns one. See Benchmarks below: inline wins for ~1 us point lookups, and a pool pays off for larger reads or when the caller must not block.
+
+### Reader thread pool (`GkReaderPool`)
+
+`GkReaderPool` is the built-in pool of worker threads for read jobs. Each worker keeps its own read-only connection, opened on first use. The job queue is lock-free (`GkTreiberMpmc`), so the pool has no `Mutex`, `RwLock` or `Condvar`.
+
+You can get the pool two ways:
+
+- **Through the database config.** `GkReadMode::Pool(GkReaderPoolConfig)` creates the pool with the database.
+- **Yourself.** Create a `GkReaderPool` and pass it as a custom executor. Clones share the same pool.
+
+```rust
+use std::sync::Arc;
+use std::time::Duration;
+use adaptif_gatotkaca_sqlite::{GkReadMode, GkReaderPool, GkReaderPoolConfig, GkSqliteConfig, GkSqliteDb};
+
+// 1. Through the database
+let db = GkSqliteDb::open(
+    "app.db",
+    GkSqliteConfig::builder()
+        .read_mode(GkReadMode::Pool(GkReaderPoolConfig::default().with_threads(8)))
+        .build()?,
+)?;
+
+// 2. Your own pool, shared by reads from this database
+let pool = GkReaderPool::new(
+    GkReaderPoolConfig::default()
+        .with_threads(8)
+        .with_rescue_after(Duration::from_micros(200)),
+)?;
+let db = GkSqliteDb::open(
+    "app.db",
+    GkSqliteConfig::builder().read_mode(GkReadMode::Custom(Arc::new(pool.clone()))).build()?,
+)?;
+
+println!("{} workers, {} jobs pending", pool.threads(), pool.pending());
+pool.shutdown(); // queued jobs still run; new submits run on the caller
+```
+
+#### Configuration (`GkReaderPoolConfig`)
+
+| Field | Default | What it does |
+| --- | --- | --- |
+| `threads` | `0` | Worker count. `0` means one per available core. Maximum `MAX_READER_THREADS` (4096). |
+| `thread` | name `sqlite-reader` | Thread name prefix, stack size, `on_start` / `on_stop` hooks (`GkThreadOptions`). |
+| `max_lanes` | `64` | Threads that can have jobs queued at the same time. See the lane note below. |
+| `spin_polls` | `128` | Empty polls before a worker sleeps. |
+| `rescue_after` | `Duration::ZERO` | `0`: idle workers share medium-size jobs from a busy worker, so they spread across the pool. Non-zero: an idle worker takes over a job only after the busy worker has been stuck on it that long (for example in `fsync`). |
+| `max_queue` | `None` | `None`: unbounded. `Some(n)`: a submit is refused while `n` jobs are pending. |
+
+Builder methods: `with_threads`, `with_thread`, `with_max_lanes`, `with_spin_polls`, `with_rescue_after`, `with_max_queue`. `validate()` checks the config, and `GkReaderPool::new` calls it.
+
+#### Methods (`GkReaderPool`)
+
+- `GkReaderPool::new(config) -> Result<GkReaderPool, GkReaderPoolError>`: validates the config and starts the workers.
+- `threads()`: worker count.
+- `pending()`: jobs submitted and not yet taken by a worker. Approximate.
+- `is_shutdown()`: whether `shutdown` has been called on any handle.
+- `shutdown()`: stops accepting jobs, lets workers finish what is queued, and joins them. Safe to call more than once. The pool also shuts down when the last handle is dropped.
+
+#### Behaviour to plan for
+
+- **Refused jobs run on the caller.** If a submit is refused (pool shut down, `max_queue` full, or the thread has no lane), the job runs on the calling thread. Reads still succeed, just without the pool.
+- **Lanes are held per submitting thread.** Each thread that submits holds one lane until it exits. The lane is then reused by the next submitting thread. So `max_lanes` limits how many threads can submit at the same time. A server that has more concurrent submitting threads than that should raise `max_lanes`, or submit from a tokio runtime whose threads are reused.
+- **Error values:** `GkReaderPoolError::INVALID_CONFIG` (bad config) and `GkReaderPoolError::SPAWN_FAILED` (the OS refused a worker thread; the workers already started are stopped).
+- **Choosing `rescue_after`:** leave it at zero for mostly short reads or medium reads from a few callers. Set it (for example 50 µs to 1 ms) when reads can block for a long time, so a stuck worker does not hold up jobs queued behind it.
 
 ## Cargo features
 
 | Feature | Default | Effect |
 |---|---|---|
 | `treiber-channel` | yes | marker; the Treiber channel is always built |
-| `crossbeam-channel` | no | enables `GkChannelKind::Crossbeam` and re-exports `crossbeam_channel` |
 | `tokio` | no | enables `GkTokioExecutor` |
+
+---
+
+## Errors
+
+`GkSqliteErrorEnum` variants:
+
+| Variant | Meaning |
+|---|---|
+| `SqliteError(rusqlite::Error)` | the statement failed in SQLite |
+| `WriterDead` | the writer thread stopped |
+| `UseTransactionApi` | explicit `BEGIN`/`COMMIT`/`ROLLBACK` sent through `execute` |
+| `Timeout` | a wait exceeded its limit |
+| `NotAutocommit` | the operation needs autocommit mode |
+| `InvalidInput(&str)` | bad input, such as an invalid config |
+| `ReaderUnavailable` | the reader executor rejected or dropped a read job |
+
+A write error is final for that statement: the crate does not retry it, and neither should your code. The reader path never retries on its own either. Reads have no side effects, so you can retry them yourself if you want.
 
 ---
 
@@ -222,20 +400,20 @@ What this says:
 
 `cargo test --release --test sqlite_bench_read_path -- --ignored --nocapture` compares `GkReadMode::Inline` (the synchronous API) with several pools running the same reads, 8 workers, 32 reads in flight per caller. The built-in pool is `builtin-pool`.
 
-| Reads/s | Callers | inline | builtin-pool | std threads + crossbeam | `threadpool` | `affinitypool` | tokio `spawn_blocking` |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Point lookup (~1 us) | 1 | **820k** | 542k | 517k | 578k | 403k | 476k |
-| Point lookup | 4 | **1.13M** | 886k | 811k | 701k | 571k | 727k |
-| Point lookup | 16 | **1.06M** | 963k | 808k | 741k | 529k | 729k |
-| 200-row range read (~20 us) | 1 | 48k | 145k | **164k** | 160k | 155k | 161k |
-| 200-row range read | 4 | 170k | **223k** | 201k | 184k | 196k | 210k |
-| 200-row range read | 16 | **209k** | 163k | 195k | 206k | 144k | 199k |
+| Reads/s | Callers | inline | builtin-pool | `threadpool` | `affinitypool` | tokio `spawn_blocking` |
+|---|---:|---:|---:|---:|---:|---:|
+| Point lookup (~1 us) | 1 | **820k** | 542k | 578k | 403k | 476k |
+| Point lookup | 4 | **1.13M** | 886k | 701k | 571k | 727k |
+| Point lookup | 16 | **1.06M** | 963k | 741k | 529k | 729k |
+| 200-row range read (~20 us) | 1 | 48k | 145k | 160k | 155k | **161k** |
+| 200-row range read | 4 | 170k | **223k** | 184k | 196k | 210k |
+| 200-row range read | 16 | **209k** | 163k | 206k | 144k | 199k |
 
 Inline always wins for tiny reads (a pool adds a queue hop and a wakeup to a one-microsecond job). Use a pool for the async API, for larger reads where one caller should use several cores, or when the calling thread must not block. The built-in pool is the fastest of the pools on point lookups at 4 and 16 callers and is within noise of the others on range reads, with no `Mutex` or `Condvar` anywhere in it.
 
 ### Write path and writer channel
 
-`cargo test --release --features crossbeam-channel --test sqlite_bench_write_path -- --ignored --nocapture` (1 client, then 4 clients): about 110k and 157k txn/s with the Treiber writer channel, and the same within noise with crossbeam: SQLite itself dominates the writer, so the queue backend is a choice of memory and ordering behaviour, not of speed. For reference, the engine measured about 91k and 140k txn/s before the 0.2.0 work (single statements no longer run inside a savepoint; replies no longer allocate a channel).
+`cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` (1 client, then 4 clients): about 110k and 157k txn/s with the Treiber writer channel. SQLite itself dominates the writer. For reference, the engine measured about 91k and 140k txn/s before the 0.2.0 work (single statements no longer run inside a savepoint; replies no longer allocate a channel).
 
 ## Tests and benchmarks
 
@@ -251,17 +429,8 @@ All tests live in `tests/`; every Rust file is an explicit `[[test]]` target (`a
 | `sqlite_bench_read_path` | `tests/bench_read_path.rs` | inline vs built-in pool vs std/threadpool/affinitypool/tokio (`--ignored --nocapture`) |
 | `sqlite_bench_vs_rusqlite` | `tests/bench_vs_rusqlite.rs` | this crate vs plain rusqlite: reads, single and multi-client writes, mixed load (`--ignored --nocapture`) |
 
-Run them with `cargo test` from this directory. `scripts/standalone-check.sh` copies this repo alone to a scratch directory (no sibling, no
-`../adaptif-gatotkaca`) and runs fmt, `cargo build --all-targets`, clippy (`-D warnings`), `cargo test` and the Python runner there (`STANDALONE_CHECK_ONLY=1` for `cargo check`); the runner exits 0 (some passed), 77 (all skipped, reported as such) or fails the check. The scratch copy is made under `STANDALONE_TMP` (default `$HOME/standalone-check-scratch`, outside the `~/rust-dev` tree; its path is printed, it is removed on success and kept on failure or with `--keep`). The script also scans the copy for stray references to the main repo (explicit allow-list inside the script), asserts through `cargo metadata` that no `adaptif-gatotkaca-*` package comes from outside the closure, and runs `cargo clippy --all-targets -- -D warnings`. `Cargo.lock` is git-ignored in this repo, so a standalone build resolves fresh dependency versions from crates.io (main's lock file does not apply).
-
-Python tests (`tests/python/test_sqlite_api.py`, `test_sqlite_concurrency.py`, `test_aio_sqlite.py`, `test_tortoise.py`) run against this crate only:
-
-- `tests/pyshim/` is a dev-only pyo3 crate (its own manifest and `[workspace]`, depends on this crate by path, pyo3 0.30) that builds the extension `_sqlite_engine` exposing `GkSqliteDb` and its transaction sessions to Python (synchronous calls, GIL released while they wait). `scripts/build-pyshim.sh [--release]` builds it and installs it as `tests/python/_sqlite_engine.so`.
-- `tests/python/sqlite/` is the Python layer over it: `sqlite` (sqlite3-style), `aio_sqlite` (aiosqlite-style, each call runs the sync call on the event loop's default executor, no async runtime) and `tortoise_sqlite` (Tortoise ORM). Errors are the stdlib `sqlite3` classes.
-- `test_sqlite_concurrency.py` hammers `tests/python/http_server.py`, a plain-HTTP stdlib server (`/`, `/health`, `POST /sqlite/write`, `GET /sqlite/read`) with `wrk`. No TLS, no metrics endpoint, no core pinning anywhere.
-- `tests/python/_main.py` loads the extension; when it is not built, `tortoise` or `wrk` is missing, the test prints `SKIP: <reason>` and exits 77. Any other failure propagates.
-
-Run them with `scripts/build-pyshim.sh && python3 tests/python/run_all.py [name ...]` (one process each). Install the optional Python dependencies with `pip install -r tests/python/requirements.txt` into a virtualenv under `$HOME`: `tortoise-orm` for `test_tortoise.py`, `aiosqlite` for the benchmark `bench_vs_aiosqlite.py`; `wrk` for the concurrency test is a system binary. A test whose dependency is missing skips with exit 77.
+Run them with `cargo test` from this directory, or with `just verify`: the gate that also runs the format check, clippy and the shell lint (see the `Justfile`). `scripts/standalone-check.sh` copies this repo alone to a scratch directory (no sibling, no
+`../adaptif-gatotkaca`) and runs fmt, `cargo build --all-targets`, clippy (`-D warnings`) and `cargo test` there (`STANDALONE_CHECK_ONLY=1` for `cargo check`). The scratch copy is made under `STANDALONE_TMP` (default `$HOME/standalone-check-scratch`, outside the `~/rust-dev` tree; its path is printed, it is removed on success and kept on failure or with `--keep`). The script also scans the copy for stray references to the main repo (explicit allow-list inside the script), asserts through `cargo metadata` (read with `jq`) that no `adaptif-gatotkaca-*` package comes from outside the closure, and runs `cargo clippy --all-targets -- -D warnings`. `Cargo.lock` is git-ignored in this repo, so a standalone build resolves fresh dependency versions from crates.io (main's lock file does not apply).
 
 ## License
 

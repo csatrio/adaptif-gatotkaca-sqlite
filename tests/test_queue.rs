@@ -25,11 +25,7 @@ const LIMIT: Duration = Duration::from_secs(20);
 // ============================================================================
 
 fn kinds() -> Vec<GkChannelKind> {
-    #[allow(unused_mut)]
-    let mut kinds = vec![GkChannelKind::Treiber];
-    #[cfg(feature = "crossbeam-channel")]
-    kinds.push(GkChannelKind::Crossbeam);
-    kinds
+    vec![GkChannelKind::Treiber]
 }
 
 fn queue<T: Send + 'static>(

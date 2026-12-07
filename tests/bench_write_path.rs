@@ -1,6 +1,6 @@
 //! Write-path throughput of the existing engine (measurement, `--ignored`): used to compare SQLite compiled with and
 //! without the session/preupdate-hook flags (set `LIBSQLITE3_FLAGS` in the environment), and the writer channel kinds
-//! (Treiber vs crossbeam, the latter with `--features crossbeam-channel`).
+//! (`GkChannelKind::Treiber`, the only writer channel).
 
 // ==== Import Definition ====
 
@@ -62,6 +62,4 @@ fn measure(kind: GkChannelKind) {
 #[test]
 fn write_path_throughput() {
     measure(GkChannelKind::Treiber);
-    #[cfg(feature = "crossbeam-channel")]
-    measure(GkChannelKind::Crossbeam);
 }

@@ -2,8 +2,6 @@
 // Import Definition
 // ============================================================================
 
-#[cfg(feature = "crossbeam-channel")]
-use adaptif_gatotkaca_sqlite::crossbeam_channel::{Receiver, Sender, unbounded};
 use adaptif_gatotkaca_sqlite::crossbeam_utils::Backoff;
 use adaptif_gatotkaca_sqlite::smallvec::SmallVec;
 use adaptif_gatotkaca_sqlite::{
@@ -40,14 +38,7 @@ fn public_paths_used_by_the_python_glue_resolve() {
     let wrap: fn(rusqlite::Error) -> GkSqliteErrorEnum = GkSqliteErrorEnum::SqliteError;
     let _ = wrap;
 
-    // BRANCH: crossbeam_channel, crossbeam_utils, smallvec and rusqlite are re-exported as the same crates
-    #[cfg(feature = "crossbeam-channel")]
-    {
-        // BRANCH: the crossbeam re-export exists only with the `crossbeam-channel` feature
-        let (tx, rx): (Sender<u8>, Receiver<u8>) = unbounded();
-        tx.send(7).unwrap();
-        assert_eq!(rx.recv().unwrap(), 7);
-    }
+    // BRANCH: crossbeam_utils, smallvec and rusqlite are re-exported as the same crates
     let _backoff = Backoff::new();
     let sv: SmallVec<[u8; 4]> = SmallVec::new();
     assert!(sv.is_empty());

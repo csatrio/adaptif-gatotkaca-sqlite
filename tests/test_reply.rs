@@ -543,21 +543,7 @@ fn bench_round_trip() {
     let ns = start.elapsed().as_nanos() as f64 / N as f64;
     println!("reply_channel same-thread create+send+wait: {ns:.1} ns (sum {sum})");
 
-    #[cfg(feature = "crossbeam-channel")]
-    {
-        let start = Instant::now();
-        let mut sum = 0_u64;
-        for i in 0..N {
-            let (tx, rx) = adaptif_gatotkaca_sqlite::crossbeam_channel::bounded::<u64>(1);
-            tx.send(i).unwrap();
-            sum += rx.recv().unwrap();
-        }
-        let ns = start.elapsed().as_nanos() as f64 / N as f64;
-        println!("crossbeam bounded(1) same-thread create+send+recv: {ns:.1} ns (sum {sum})");
-    }
-
-    // Two threads: requests travel over a std mpsc channel (the same for both variants), the
-    // responder replies on the per-request reply channel.
+    // Two threads: requests travel over a std mpsc channel, the responder replies on the per-request reply channel.
     let (req_tx, req_rx) = mpsc::channel::<GkReplySender<u64>>();
     let responder = thread::spawn(move || {
         let mut i = 0_u64;
@@ -576,27 +562,4 @@ fn bench_round_trip() {
     println!("reply_channel two-thread ping-pong (mpsc request transport): {ns:.1} ns");
     drop(req_tx);
     responder.join().unwrap();
-
-    #[cfg(feature = "crossbeam-channel")]
-    {
-        use adaptif_gatotkaca_sqlite::crossbeam_channel::{Sender, bounded};
-        let (req_tx, req_rx) = mpsc::channel::<Sender<u64>>();
-        let responder = thread::spawn(move || {
-            let mut i = 0_u64;
-            while let Ok(reply) = req_rx.recv() {
-                reply.send(i).unwrap();
-                i += 1;
-            }
-        });
-        let start = Instant::now();
-        for _ in 0..M {
-            let (tx, rx) = bounded::<u64>(1);
-            req_tx.send(tx).unwrap();
-            rx.recv().unwrap();
-        }
-        let ns = start.elapsed().as_nanos() as f64 / M as f64;
-        println!("crossbeam bounded(1) two-thread ping-pong (mpsc request transport): {ns:.1} ns");
-        drop(req_tx);
-        responder.join().unwrap();
-    }
 }
