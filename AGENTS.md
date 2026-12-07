@@ -33,6 +33,12 @@ the gate as green on a run where it failed.
   thrashes; don't lower it.
 - The public API is a compatibility surface. Crate-defined public types carry the `Gk` prefix. `tests/api_surface.rs`
   must keep compiling. When a public path changes on purpose, update that test and add the change to CHANGELOG.md.
+- `dyn` is not allowed. Don't write `dyn Trait` or `dyn Fn` in new code, in the crate, its tests or its benches. Where
+  a trait object seems to be needed, write an inline `macro_rules!` inside the function or module that uses it instead:
+  the macro expands to the concrete types, so the compiler sees no trait object. Agents are encouraged to do this.
+  Exception: a signature the standard library fixes, such as `std::error::Error::source`, must keep its `dyn`.
+  The crate already has `dyn` uses (for example `GkReadMode::Custom`, the connection hook and the job boxes). They
+  predate this rule. Don't add new ones, and change an existing one only in a change of its own.
 
 ## Layout
 
