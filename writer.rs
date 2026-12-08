@@ -1007,6 +1007,9 @@ struct GkWriter {
     /// Jobs that arrived while someone else held the writer, with the time each was queued.
     pending_jobs: VecDeque<(GkCallerId, GkJob, Instant)>,
     pending_sessions: VecDeque<GkPendingSession>,
+    /// Sessions rolled back without their asking (idle, or a dropped savepoint that could not be undone), newest last,
+    /// so that their next message says so: until it comes, and at most `LOST_SESSIONS` of them.
+    lost_sessions: VecDeque<u64>,
     /// Who holds the writer, and when their last statement ended.
     lease: Option<(GkHolder, Instant)>,
     /// Writes waiting for the batch's COMMIT.
@@ -1571,6 +1574,14 @@ impl GkWriter {
     /// Ends the lease, undoing what is still open. `lost`: its holder did not ask for that.
     fn release(&mut self, lost: bool) {
         self.rollback();
+        // BRANCH: a session lost without its asking: its next message is told so
+        if lost && let Some((GkHolder::Session(id), _)) = self.lease {
+            // Bounded: a session whose guard never sends again (the raw session API) is forgotten in time.
+            if self.lost_sessions.len() >= LOST_SESSIONS {
+                self.lost_sessions.pop_front();
+            }
+            self.lost_sessions.push_back(id);
+        }
         if let Some((GkHolder::Caller(caller), _)) = self.lease {
             match self.lease_slot.take() {
                 // BRANCH: the thread is told until it acknowledges, or until it exits
@@ -1683,10 +1694,15 @@ impl GkWriter {
                     push_quoted_identifier(&mut sql, name);
                     self.conn.execute_batch(&sql)
                 });
-            // BRANCH: the guard that asked is gone, so the log is the only place left to report it
+            // BRANCH: what was to be undone may stay: the whole session is rolled back, and its next message (its
+            // commit, at the latest) fails with `TransactionAborted`
             if let Err(e) = undone {
-                log::error!("a dropped savepoint {name} could not be undone: {e}");
-                break;
+                log::error!(
+                    "a dropped savepoint {name} could not be undone ({e}); rolling the session back"
+                );
+                self.release(true);
+                self.drain_pending();
+                return;
             }
         }
         self.end_if_closed(false);
@@ -1826,6 +1842,18 @@ impl GkWriter {
             .map_or(true, |statement| !statement.readonly())
     }
 
+    /// Why session `id`, which does not hold the writer, cannot be used: it was lost without its asking
+    /// (`TransactionAborted`, said once), or it is over or unknown.
+    fn session_gone(&mut self, id: u64) -> GkSqliteErrorEnum {
+        match self.lost_sessions.iter().position(|lost| *lost == id) {
+            Some(index) => {
+                self.lost_sessions.remove(index);
+                GkSqliteErrorEnum::TransactionAborted
+            }
+            None => invalid_session(),
+        }
+    }
+
     /// Whether session `id` holds the writer.
     fn holds_session(&self, id: u64) -> bool {
         matches!(self.lease, Some((GkHolder::Session(active), _)) if active == id)
@@ -1842,7 +1870,7 @@ impl GkWriter {
     ) {
         // BRANCH: not the active session
         if !self.holds_session(id) {
-            reply.send(Err(invalid_session()));
+            reply.send(Err(self.session_gone(id)));
             return;
         }
         let result = run(self);
@@ -1854,8 +1882,17 @@ impl GkWriter {
     fn end_session(&mut self, id: u64, commit: bool, reply: Option<GkWriteReply>) {
         // BRANCH: not the active session
         if !self.holds_session(id) {
+            let gone = self.session_gone(id);
             if let Some(r) = reply {
-                r.send(Err(invalid_session()));
+                r.send(match gone {
+                    // BRANCH: a rollback of a session already rolled back: done, as asked
+                    GkSqliteErrorEnum::TransactionAborted if !commit => Ok(GkSqliteWriteOutcome {
+                        rows: 0,
+                        seq: self.committed.load(Ordering::Acquire),
+                        last_insert_rowid: self.conn.last_insert_rowid(),
+                    }),
+                    gone => Err(gone),
+                });
             }
             return;
         }
@@ -1940,6 +1977,9 @@ impl GkWriter {
         }
     }
 }
+
+/// How many sessions lost without their asking the writer remembers, for their next message.
+const LOST_SESSIONS: usize = 64;
 
 fn invalid_session() -> GkSqliteErrorEnum {
     GkSqliteErrorEnum::InvalidInput("Invalid or expired session ID")
@@ -2040,6 +2080,7 @@ fn run_writer_loop(
         next_session_id: 1,
         holder_may_wait: false,
         pending_sessions: VecDeque::new(),
+        lost_sessions: VecDeque::new(),
         pending_jobs: VecDeque::new(),
     };
     // SAFETY: this is the writer thread, and the seat is held from `new` on. The reference lives while this thread

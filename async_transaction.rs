@@ -33,6 +33,7 @@ use rusqlite::{Row, TransactionBehavior};
 use smallvec::SmallVec;
 use std::{
     future::Future,
+    marker::PhantomData,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -166,17 +167,12 @@ macro_rules! async_statements {
         }
 
         /// Runs an `INSERT` of one row in the transaction, and gives its rowid.
-        pub fn execute_insert<S, P>(
+        pub fn execute_insert(
             &mut self,
-            sql: S,
-            params: P,
-        ) -> impl Future<Output = Result<i64, GkSqliteErrorEnum>> + Send + use<S, P>
-        where
-            S: Into<GkSqlText>,
-            P: GkParams,
-        {
-            let outcome = self.execute(sql, params);
-            async move { inserted_rowid(outcome.await?) }
+            sql: impl Into<GkSqlText>,
+            params: impl GkParams,
+        ) -> GkSqliteFuture<i64> {
+            GkSqliteFuture::from_outcome(self.execute(sql, params), inserted_rowid)
         }
 
         /// Every row of a query as values, inside the transaction.
@@ -194,38 +190,40 @@ macro_rules! async_statements {
 
         /// The first row of a query, inside the transaction, as rusqlite's `query_row`. `f` runs when the rows are
         /// back, in the task that polls the future.
-        pub fn query_row<S, P, T, F>(
+        pub fn query_row<T, F>(
             &mut self,
-            sql: S,
-            params: P,
+            sql: impl Into<GkSqlText>,
+            params: impl GkParams,
             f: F,
-        ) -> impl Future<Output = Result<T, GkSqliteErrorEnum>> + Send + use<S, P, T, F>
+        ) -> GkRowFuture<T, F>
         where
-            S: Into<GkSqlText>,
-            P: GkParams,
             T: Send,
-            F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send,
+            F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
         {
-            let records = self.query_records(sql, params);
-            async move { GkSqliteDb::map_first_record(records.await?, f) }
+            GkRowFuture {
+                records: self.query_records(sql, params),
+                f: Some(f),
+                out: PhantomData,
+            }
         }
 
         /// Every row of a query, inside the transaction, as rusqlite's `query_map` collected. `f` runs when the rows
         /// are back, in the task that polls the future.
-        pub fn query_map<S, P, T, F>(
+        pub fn query_map<T, F>(
             &mut self,
-            sql: S,
-            params: P,
+            sql: impl Into<GkSqlText>,
+            params: impl GkParams,
             f: F,
-        ) -> impl Future<Output = Result<Vec<T>, GkSqliteErrorEnum>> + Send + use<S, P, T, F>
+        ) -> GkRowsFuture<T, F>
         where
-            S: Into<GkSqlText>,
-            P: GkParams,
             T: Send,
-            F: FnMut(&Row<'_>) -> rusqlite::Result<T> + Send,
+            F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
         {
-            let records = self.query_records(sql, params);
-            async move { GkSqliteDb::map_records(records.await?, f) }
+            GkRowsFuture {
+                records: self.query_records(sql, params),
+                f: Some(f),
+                out: PhantomData,
+            }
         }
 
         /// The session the guard runs in.
@@ -288,17 +286,23 @@ impl GkAsyncTransaction {
 
     /// Rolls the transaction back, as rusqlite's `rollback`. The rollback is sent now, and happens even if the future
     /// is dropped.
-    pub fn rollback(
-        mut self,
-    ) -> impl Future<Output = Result<(), GkSqliteErrorEnum>> + Send + 'static {
+    pub fn rollback(mut self) -> GkSqliteFuture<()> {
         self.done = true;
-        let ended = self.session.end(false);
-        async move { ended.await.map(drop) }
+        GkSqliteFuture::from_outcome(self.session.end(false), |_| Ok(()))
     }
 }
 
 impl GkAsyncTransaction {
     async_statements!();
+}
+
+impl std::fmt::Debug for GkAsyncTransaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GkAsyncTransaction")
+            .field("session", &self.session.id)
+            .field("done", &self.done)
+            .finish()
+    }
 }
 
 impl Drop for GkAsyncTransaction {
@@ -388,6 +392,16 @@ impl<'a> GkAsyncSavepoint<'a> {
     }
 }
 
+impl std::fmt::Debug for GkAsyncSavepoint<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GkAsyncSavepoint")
+            .field("name", &self.name)
+            .field("session", &self.session.id)
+            .field("done", &self.done)
+            .finish()
+    }
+}
+
 impl Drop for GkAsyncSavepoint<'_> {
     fn drop(&mut self) {
         if !self.done {
@@ -398,10 +412,91 @@ impl Drop for GkAsyncSavepoint<'_> {
 }
 
 // ============================================================================
+// Row Futures Definition
+// ============================================================================
+
+/// The future of a guard's `query_row`: the first row, made into a value by the closure once the rows are back. It
+/// borrows nothing: it may be held across `.await`, and is `Send` when the closure is.
+#[must_use = "the query is sent already, but only its future gives its row: await it"]
+pub struct GkRowFuture<T, F> {
+    records: GkSqliteFuture<Vec<GkSqliteRowRecord>>,
+    /// Taken when the rows are back.
+    f: Option<F>,
+    /// What `f` makes; `fn() -> T` keeps `T` from deciding the future's auto traits.
+    out: PhantomData<fn() -> T>,
+}
+
+/// The future of a guard's `query_map`: every row, each made into a value by the closure once the rows are back.
+#[must_use = "the query is sent already, but only its future gives its rows: await it"]
+pub struct GkRowsFuture<T, F> {
+    records: GkSqliteFuture<Vec<GkSqliteRowRecord>>,
+    /// Taken when the rows are back.
+    f: Option<F>,
+    /// What `f` makes; `fn() -> T` keeps `T` from deciding the future's auto traits.
+    out: PhantomData<fn() -> T>,
+}
+
+// Neither pins the closure: it is moved out of its `Option` before it is called.
+impl<T, F> Unpin for GkRowFuture<T, F> {}
+impl<T, F> Unpin for GkRowsFuture<T, F> {}
+
+impl<T, F> Future for GkRowFuture<T, F>
+where
+    T: Send,
+    F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+{
+    type Output = Result<T, GkSqliteErrorEnum>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let records = std::task::ready!(Pin::new(&mut this.records).poll(cx));
+        Poll::Ready(match this.f.take() {
+            Some(f) => records.and_then(|records| GkSqliteDb::map_first_record(records, f)),
+            None => Err(GkSqliteErrorEnum::Panic(GkPanicError::FUTURE_POLLED_AGAIN)),
+        })
+    }
+}
+
+impl<T, F> Future for GkRowsFuture<T, F>
+where
+    T: Send,
+    F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
+{
+    type Output = Result<Vec<T>, GkSqliteErrorEnum>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let records = std::task::ready!(Pin::new(&mut this.records).poll(cx));
+        Poll::Ready(match this.f.take() {
+            Some(f) => records.and_then(|records| GkSqliteDb::map_records(records, f)),
+            None => Err(GkSqliteErrorEnum::Panic(GkPanicError::FUTURE_POLLED_AGAIN)),
+        })
+    }
+}
+
+impl<T, F> std::fmt::Debug for GkRowFuture<T, F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GkRowFuture")
+            .field("records", &self.records)
+            .finish()
+    }
+}
+
+impl<T, F> std::fmt::Debug for GkRowsFuture<T, F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GkRowsFuture")
+            .field("records", &self.records)
+            .finish()
+    }
+}
+
+// ============================================================================
 // Begin Definition
 // ============================================================================
 
 enum GkBeginState {
+    /// Not polled yet: nothing is sent until it is, so a future made early holds nothing up.
+    Unsent(TransactionBehavior),
     /// Sent to the writer; the ticket settles who ends the session if this future is dropped first.
     Sent(
         GkReplyReceiver<Result<u64, GkSqliteErrorEnum>>,
@@ -413,7 +508,8 @@ enum GkBeginState {
     Done,
 }
 
-/// The future of [`GkSqliteDb::transaction_async`]: the transaction, once the writer has begun it.
+/// The future of [`GkSqliteDb::transaction_async`]: the transaction, once the writer has begun it. The `BEGIN` is sent
+/// when it is first polled.
 ///
 /// Dropping it before it is ready is safe: a transaction begun meanwhile is rolled back, and one not yet begun never
 /// is, so no session is left holding the writer.
@@ -425,12 +521,31 @@ pub struct GkBeginFuture {
 
 impl Unpin for GkBeginFuture {}
 
+impl std::fmt::Debug for GkBeginFuture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = match &self.state {
+            GkBeginState::Unsent(_) => "unsent",
+            GkBeginState::Sent(..) => "sent",
+            GkBeginState::Failed(_) => "failed",
+            GkBeginState::Done => "done",
+        };
+        f.debug_struct("GkBeginFuture")
+            .field("state", &state)
+            .finish()
+    }
+}
+
 impl Future for GkBeginFuture {
     type Output = Result<GkAsyncTransaction, GkSqliteErrorEnum>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
+        // BRANCH: the first poll: the `BEGIN` goes now
+        if let GkBeginState::Unsent(behavior) = this.state {
+            this.state = this.db.send_begin(behavior);
+        }
         let reply = match &mut this.state {
+            GkBeginState::Unsent(_) => unreachable!("sent above"),
             GkBeginState::Sent(answer, _) => std::task::ready!(Pin::new(answer).poll(cx)),
             GkBeginState::Failed(error) => {
                 let error = error
@@ -495,6 +610,14 @@ impl GkSqliteDb {
 
     /// [`transaction_async`](Self::transaction_async), starting with the `BEGIN` of `behavior`.
     pub fn transaction_async_with_behavior(&self, behavior: TransactionBehavior) -> GkBeginFuture {
+        GkBeginFuture {
+            state: GkBeginState::Unsent(behavior),
+            db: self.counted(),
+        }
+    }
+
+    /// Sends the `BEGIN` of an async transaction, with the ticket that settles it if its future is dropped first.
+    fn send_begin(&self, behavior: TransactionBehavior) -> GkBeginState {
         let ticket = GkBeginTicket::new();
         let sent = self.writer.submit(|reply| {
             GkSqliteMsg::Internal(GkInternalMsg::begin_session(
@@ -504,12 +627,9 @@ impl GkSqliteDb {
                 reply,
             ))
         });
-        GkBeginFuture {
-            state: match sent {
-                Ok(answer) => GkBeginState::Sent(answer, ticket),
-                Err(e) => GkBeginState::Failed(Some(e)),
-            },
-            db: self.counted(),
+        match sent {
+            Ok(answer) => GkBeginState::Sent(answer, ticket),
+            Err(e) => GkBeginState::Failed(Some(e)),
         }
     }
 }

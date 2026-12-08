@@ -18,11 +18,11 @@ macro_rules! erased_closure {
         {$($extra:ident: $extra_ty:ty),*}) => {
         $(#[$meta])*
         $vis struct $name {
-            $($extra: $extra_ty,)*
             /// The `Box<F>` that `new` leaked.
             data: ::std::ptr::NonNull<()>,
             call_fn: unsafe fn(::std::ptr::NonNull<()>, $($ty),*) -> $ret,
             drop_fn: unsafe fn(::std::ptr::NonNull<()>),
+            $($extra: $extra_ty,)*
         }
 
         impl Drop for $name {

@@ -27,7 +27,9 @@ pub mod writer;
 
 pub use adaptif_gatotkaca_utils::{FastU64Map, GkRefCounted, SqliteFastU64Map};
 pub use async_api::GkSqliteFuture;
-pub use async_transaction::{GkAsyncSavepoint, GkAsyncTransaction, GkBeginFuture};
+pub use async_transaction::{
+    GkAsyncSavepoint, GkAsyncTransaction, GkBeginFuture, GkRowFuture, GkRowsFuture,
+};
 pub use config::*;
 pub use counter::*;
 pub use crossbeam_utils;
@@ -46,7 +48,7 @@ pub use writer::*;
 
 use queue::{GkWriterQueueConfig, GkWriterTx};
 use refcount::intrusive_refcount;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 static DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -166,6 +168,10 @@ pub struct GkSqliteDb {
     setup: GkRefCounted<setup::GkSetupList>,
     /// Each thread's slot of this database (its reader, its last write), closed all at once when the database drops.
     slots: GkRefCounted<reader::GkSlotRegistry>,
+    /// The box this lives in, as `Box::into_raw` gave it: the pointer a handle made from `&self` must hold, since one
+    /// made from the reference could only read, and the last handle frees the box through its pointer. Set once by
+    /// `open`, before the database is shared.
+    this: AtomicPtr<GkSqliteDb>,
     refs: AtomicU32,
 }
 
@@ -292,8 +298,9 @@ impl GkSqliteDb {
             writer.set_autobatch(false)?;
         }
 
-        Ok(Self {
+        let db = Self {
             refs: AtomicU32::new(0),
+            this: AtomicPtr::new(std::ptr::null_mut()),
             id,
             path: normalized_path,
             reader_options,
@@ -303,7 +310,10 @@ impl GkSqliteDb {
             setup,
             slots,
         }
-        .into_counted())
+        .into_counted();
+        // Relaxed: the database is published to other threads only through a handle sent after this.
+        db.this.store(db.as_ptr().cast_mut(), Ordering::Relaxed);
+        Ok(db)
     }
 
     /// A handle of its own to this database, for work that outlives the call: a pooled read, an async transaction.
@@ -312,9 +322,10 @@ impl GkSqliteDb {
         // Relaxed, as a clone of a handle: the caller borrows through a live handle, so the count is not 0 and cannot
         // reach it meanwhile.
         self.inc_ref_count(Ordering::Relaxed);
-        // SAFETY: a `GkSqliteDb` is made only by `open`, through `into_counted`, and lives in that box until its last
-        // handle drops (no handle gives it away by value); the count now includes the handle made here.
-        unsafe { GkRefCounted::from_raw(self) }
+        // SAFETY: a `GkSqliteDb` is made only by `open`, which stores in `this` the pointer of the box `into_counted`
+        // made, with the provenance `Box::into_raw` gave it; the box lives until its last handle drops (no handle gives
+        // the database away by value), and the count now includes the handle made here.
+        unsafe { GkRefCounted::from_raw(self.this.load(Ordering::Relaxed)) }
     }
 
     #[inline(always)]

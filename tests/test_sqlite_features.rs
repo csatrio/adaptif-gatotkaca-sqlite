@@ -1912,6 +1912,50 @@ mod pooled_reads {
     }
 
     #[test]
+    fn a_waiting_read_takes_whichever_thread_frees_first() {
+        let (_dir, db) = open_seeded();
+        let pool = pool(2, 0, GkWhenFull::Wait);
+        let (release_a, _) = occupy(&db, &pool);
+        let (release_b, _) = occupy(&db, &pool);
+        let db_ref: &GkSqliteDb = &db;
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                release_b.send(()).unwrap();
+            });
+            // The other thread stays busy until after this read: it must not wait for that one.
+            let name = block_on(db_ref.read_on(&pool, |_| Ok(thread_name()))).unwrap();
+            assert!(name.starts_with("gk-read-"));
+        });
+        release_a.send(()).unwrap();
+    }
+
+    #[test]
+    fn a_pool_whose_thread_cannot_start_is_an_error() {
+        let options = GkThreadOptions::default().on_start(|index| {
+            assert!(index == 0, "expected by the test");
+        });
+        let made =
+            GkReadPool::with_options(NonZeroUsize::new(2).unwrap(), 1, GkWhenFull::Wait, &options);
+        assert!(made.is_err());
+    }
+
+    #[test]
+    fn a_pooled_read_is_refused_inside_the_threads_transaction() {
+        let (_dir, db) = open_seeded();
+        let pool = pool(1, 1, GkWhenFull::RunHere);
+        db.execute_batch("BEGIN; INSERT INTO t VALUES (2);")
+            .unwrap();
+        let read =
+            block_on(db.query_row_on(&pool, "SELECT count(*) FROM t", (), |r| r.get::<_, i64>(0)));
+        assert!(
+            matches!(read, Err(GkSqliteErrorEnum::InvalidInput(_))),
+            "{read:?}"
+        );
+        db.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
     fn a_read_the_pool_drops_ends_its_future_with_an_error() {
         let (_dir, db) = open_seeded();
         struct GkRefuse;
@@ -2054,24 +2098,97 @@ mod async_guards {
     #[test]
     fn a_begin_dropped_before_its_answer_leaves_no_session() {
         let (_dir, db) = open_strict();
-        // Dropped at once: the writer may begin it before or after the drop.
+        let mut cx = Context::from_waker(Waker::noop());
+        // Made and not polled: nothing is sent, so nothing waits for it.
+        let unpolled = db.transaction_async();
+        writes_at_once(&db, 200);
+        drop(unpolled);
+        // Polled once and dropped at once: the writer may begin it before or after the drop.
         for id in 0..50 {
-            drop(db.transaction_async());
+            let mut begin = db.transaction_async();
+            let _ = Pin::new(&mut begin).poll(&mut cx);
+            drop(begin);
             writes_at_once(&db, id);
         }
         // Dropped while it waits behind another caller's transaction: it is never begun.
         let held = block_on(db.transaction_async()).unwrap();
         let mut waiting = db.transaction_async();
-        let mut cx = Context::from_waker(Waker::noop());
         assert!(Pin::new(&mut waiting).poll(&mut cx).is_pending());
         drop(waiting);
         block_on(held.commit()).unwrap();
         writes_at_once(&db, 100);
-        // Polled after its answer arrived, then dropped: the guard it made ends it.
-        let begun = db.transaction_async();
+        // Answered but not polled again, then dropped: the session it began is rolled back.
+        let mut begun = db.transaction_async();
+        assert!(Pin::new(&mut begun).poll(&mut cx).is_pending());
         thread::sleep(Duration::from_millis(20));
         drop(begun);
         writes_at_once(&db, 101);
+    }
+
+    #[test]
+    fn a_guards_futures_borrow_nothing_and_move_between_threads() {
+        let (_dir, db) = open_strict();
+        let mut txn = block_on(db.transaction_async()).unwrap();
+        let inserted = txn.execute_insert(String::from("INSERT INTO t VALUES (9)"), ());
+        let select = String::from("SELECT id FROM t");
+        let one = txn.query_row(select.clone(), (), |r| r.get::<_, i64>(0));
+        let all = txn.query_map(select, (), |r| r.get::<_, i64>(0));
+        // Moved to another thread while the guard stays here, as a spawned task's future is.
+        let (inserted, one, all) =
+            thread::spawn(move || (block_on(inserted), block_on(one), block_on(all)))
+                .join()
+                .unwrap();
+        assert_eq!(
+            (inserted.unwrap(), one.unwrap(), all.unwrap()),
+            (9, 9, vec![9])
+        );
+        block_on(txn.rollback()).unwrap();
+        assert_eq!(count(&db), 0);
+    }
+
+    #[test]
+    fn a_transaction_lost_to_idleness_says_so() {
+        let (_dir, db) = open_with(
+            GkSqliteConfig::builder()
+                .idle_transaction_timeout(Duration::from_millis(100))
+                .build()
+                .unwrap(),
+        );
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+            .unwrap();
+        let mut txn = block_on(db.transaction_async()).unwrap();
+        block_on(txn.execute("INSERT INTO t VALUES (1)", ())).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        let ended = block_on(txn.commit());
+        assert!(
+            matches!(ended, Err(GkSqliteErrorEnum::TransactionAborted)),
+            "{ended:?}"
+        );
+        assert_eq!(count(&db), 0);
+        // A rollback of one lost so is what was asked: no error.
+        let mut txn = block_on(db.transaction_async()).unwrap();
+        block_on(txn.execute("INSERT INTO t VALUES (2)", ())).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        block_on(txn.rollback()).unwrap();
+    }
+
+    #[test]
+    fn a_dropped_savepoint_that_cannot_be_undone_fails_the_commit() {
+        let (_dir, db) = open_strict();
+        let mut txn = block_on(db.transaction_async()).unwrap();
+        {
+            let mut sp = block_on(txn.savepoint()).unwrap();
+            block_on(sp.execute("INSERT INTO t VALUES (1)", ())).unwrap();
+            // Released behind the guard's back: its undo cannot find it.
+            block_on(sp.execute_batch("RELEASE _gk_sp_1")).unwrap();
+        }
+        let ended = block_on(txn.commit());
+        assert!(
+            matches!(ended, Err(GkSqliteErrorEnum::TransactionAborted)),
+            "{ended:?}"
+        );
+        assert_eq!(count(&db), 0, "nothing of it was kept");
+        writes_at_once(&db, 1);
     }
 
     #[test]

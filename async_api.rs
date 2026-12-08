@@ -36,6 +36,11 @@ enum GkFutureState<T> {
         GkReplyReceiver<Result<GkSqliteRows, GkSqliteErrorEnum>>,
         fn(GkSqliteRows) -> T,
     ),
+    /// Waiting for a write's outcome, which becomes the result.
+    Outcome(
+        GkReplyReceiver<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>,
+        fn(GkSqliteWriteOutcome) -> Result<T, GkSqliteErrorEnum>,
+    ),
 }
 
 /// Result of an `*_async` call: a plain `std::future::Future` driven by `std::task::Waker`, so any executor that
@@ -43,11 +48,27 @@ enum GkFutureState<T> {
 ///
 /// A read has already run, on the calling thread, when the method returns, so its future is complete. A write is
 /// on its way to the writer thread; dropping the future does not cancel it.
+#[must_use = "a write is sent already, but only its future says whether it worked: await it"]
 pub struct GkSqliteFuture<T> {
     state: GkFutureState<T>,
 }
 
 impl<T> Unpin for GkSqliteFuture<T> {}
+
+impl<T> std::fmt::Debug for GkSqliteFuture<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = match &self.state {
+            GkFutureState::Ready(Some(_)) => "ready",
+            GkFutureState::Ready(None) => "taken",
+            GkFutureState::Pending(_) | GkFutureState::Rows(..) | GkFutureState::Outcome(..) => {
+                "pending"
+            }
+        };
+        f.debug_struct("GkSqliteFuture")
+            .field("state", &state)
+            .finish()
+    }
+}
 
 impl<T: Send> GkSqliteFuture<T> {
     pub(crate) fn ready(result: Result<T, GkSqliteErrorEnum>) -> Self {
@@ -65,6 +86,23 @@ impl<T: Send> GkSqliteFuture<T> {
                 state: GkFutureState::Pending(rx),
             },
             Err(e) => Self::ready(Err(e)),
+        }
+    }
+
+    /// The future of a write sent to the writer thread, whose outcome `outcome` makes the result.
+    pub(crate) fn from_outcome(
+        write: GkSqliteFuture<GkSqliteWriteOutcome>,
+        outcome: fn(GkSqliteWriteOutcome) -> Result<T, GkSqliteErrorEnum>,
+    ) -> Self {
+        match write.state {
+            GkFutureState::Pending(rx) => Self {
+                state: GkFutureState::Outcome(rx, outcome),
+            },
+            GkFutureState::Ready(Some(done)) => Self::ready(done.and_then(outcome)),
+            // A write's future is never anything else when it is made.
+            _ => Self::ready(Err(GkSqliteErrorEnum::Panic(
+                GkPanicError::FUTURE_POLLED_AGAIN,
+            ))),
         }
     }
 
@@ -96,6 +134,16 @@ impl<T: Send> Future for GkSqliteFuture<T> {
                 let reply = std::task::ready!(Pin::new(rx).poll(cx));
                 *state = GkFutureState::Ready(None);
                 Poll::Ready(reply.unwrap_or(Err(GkSqliteErrorEnum::WriterDead)))
+            }
+            GkFutureState::Outcome(rx, outcome) => {
+                let outcome = *outcome;
+                let reply = std::task::ready!(Pin::new(rx).poll(cx));
+                *state = GkFutureState::Ready(None);
+                Poll::Ready(
+                    reply
+                        .unwrap_or(Err(GkSqliteErrorEnum::WriterDead))
+                        .and_then(outcome),
+                )
             }
             GkFutureState::Rows(rx, rows) => {
                 let rows = *rows;
@@ -247,8 +295,10 @@ impl GkSqliteDb {
     /// read for an async runtime, whose worker threads should not run SQLite. `f` must not call back into this
     /// database.
     ///
-    /// As [`read`](Self::read), it does not wait for earlier writes (`await` them first), and sees no open
-    /// transaction. Dropping the future does not cancel the read.
+    /// As [`read`](Self::read), it does not wait for earlier writes (`await` them first). While the calling thread
+    /// holds a transaction (`BEGIN`), it is refused, since the pool's thread could not see it. Dropping the future does
+    /// not cancel the read. A write through the `*_on` methods (`INSERT ... RETURNING`) does not change the calling
+    /// thread's `last_insert_rowid` or `changes`.
     pub fn read_on<P, T, F>(&self, pool: &P, f: F) -> GkSqliteFuture<T>
     where
         P: GkDbAsyncRead,
@@ -326,6 +376,13 @@ impl GkSqliteDb {
         T: Send + 'static,
         F: FnOnce(&GkSqliteDb) -> Result<T, GkSqliteErrorEnum> + Send + 'static,
     {
+        // BRANCH: the pool's thread could not see the transaction this thread holds, and would read past it
+        if self.in_transaction() {
+            return GkSqliteFuture::ready(Err(GkSqliteErrorEnum::InvalidInput(
+                "this thread holds a transaction, which a pooled read cannot see; use query_records_async, which reads \
+                 inside it",
+            )));
+        }
         let (reply, answer) = reply_channel();
         pool.spawn_read(GkReadJob::new(self.counted(), reply, read));
         GkSqliteFuture::from_writer(Ok(answer))

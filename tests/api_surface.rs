@@ -103,6 +103,28 @@ fn async_guards_and_pooled_reads_resolve_and_are_send() {
     send_static::<GkReadJob>();
     send_sync::<GkReadPool>();
     send_static::<GkSqliteFuture<Vec<i64>>>();
+    fn row(
+        r: &adaptif_gatotkaca_sqlite::rusqlite::Row<'_>,
+    ) -> adaptif_gatotkaca_sqlite::rusqlite::Result<i64> {
+        r.get(0)
+    }
+    send_static::<
+        adaptif_gatotkaca_sqlite::GkRowFuture<
+            i64,
+            fn(
+                &adaptif_gatotkaca_sqlite::rusqlite::Row<'_>,
+            ) -> adaptif_gatotkaca_sqlite::rusqlite::Result<i64>,
+        >,
+    >();
+    send_static::<
+        adaptif_gatotkaca_sqlite::GkRowsFuture<
+            i64,
+            fn(
+                &adaptif_gatotkaca_sqlite::rusqlite::Row<'_>,
+            ) -> adaptif_gatotkaca_sqlite::rusqlite::Result<i64>,
+        >,
+    >();
+    let _ = row;
 
     // A pool of the caller's own: the trait takes one concrete job type.
     struct GkInline;

@@ -27,6 +27,7 @@ use std::{
         mpsc::{self, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 // ============================================================================
@@ -91,8 +92,16 @@ impl GkReadJob {
     {
         let reply = GkReadReply(Some(reply));
         Self(GkReadTask::new(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| read(&db)))
-                .unwrap_or(Err(GkSqliteErrorEnum::Panic(GkPanicError::POOLED_READ)));
+            let result = catch_unwind(AssertUnwindSafe(|| read(&db))).unwrap_or_else(|panic| {
+                // The panic hook printed it already; the log keeps it beside the crate's own reports.
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("(not a string)");
+                log::error!("a pooled read panicked: {message}");
+                Err(GkSqliteErrorEnum::Panic(GkPanicError::POOLED_READ))
+            });
             reply.send(result);
             // The handle goes last: if it is the database's last, the database closes here, after the answer.
             drop(db);
@@ -166,7 +175,8 @@ struct GkReadWorker {
 /// [`try_spawn`](Self::try_spawn) gives the read back. A queue of 0 takes a read only when its thread is idle.
 ///
 /// The pool does not hold the databases: a read holds its own. Dropping the pool lets each thread finish the reads
-/// queued for it, then joins it; the threads' read connections close as they exit.
+/// queued for it, then joins it; the threads' read connections close as they exit. (Dropped by a read on one of its
+/// own threads, it joins the others; that one finishes its queue after the drop returns.)
 pub struct GkReadPool {
     workers: Box<[GkReadWorker]>,
     /// The thread the next read tries first.
@@ -205,13 +215,31 @@ impl GkReadPool {
         let mut workers = Vec::with_capacity(threads.get());
         for index in 0..threads.get() {
             let (queue, jobs) = mpsc::sync_channel::<GkReadJob>(queue_per_thread);
+            // Says the thread is ready: after `on_start`, which may panic and end it.
+            let (ready, is_ready) = mpsc::sync_channel::<()>(1);
             let spawned = options.spawn_thread(index, move || {
+                // `Err`: `with_options` stopped waiting; the queue says whether to go on.
+                let _ = ready.send(());
                 // Ends when the pool drops its sender and the queue is empty.
                 while let Ok(job) = jobs.recv() {
-                    job.run();
+                    // A read's own panic is caught inside `run`; this one is from dropping what it held (a hook in a
+                    // database that closed there): the thread goes on, so the pool keeps its size.
+                    if catch_unwind(AssertUnwindSafe(|| job.run())).is_err() {
+                        log::error!("a read pool thread caught a panic after a read");
+                    }
                 }
             });
-            match spawned {
+            let started = spawned.and_then(|thread| match is_ready.recv() {
+                Ok(()) => Ok(thread),
+                // BRANCH: the thread ended before it was ready: `on_start` panicked
+                Err(_) => {
+                    let _ = thread.join();
+                    Err(io::Error::other(
+                        "a read pool thread's on_start hook panicked",
+                    ))
+                }
+            });
+            match started {
                 Ok(thread) => workers.push(GkReadWorker {
                     thread: Some(thread),
                     queue: Some(queue),
@@ -242,39 +270,54 @@ impl GkReadPool {
     /// Queues the read on the next thread whose queue has room, without waiting. `Err(job)`: every queue is full (or
     /// every thread is gone), and the read is the caller's again.
     pub fn try_spawn(&self, job: GkReadJob) -> Result<(), GkReadJob> {
+        self.try_queue(job).map_err(|(job, _)| job)
+    }
+
+    /// [`try_spawn`](Self::try_spawn), which also says, when it fails, whether some thread is still there to wait for.
+    fn try_queue(&self, job: GkReadJob) -> Result<(), (GkReadJob, bool)> {
         let threads = self.workers.len();
+        // Wraps after `usize::MAX` reads, which only moves where the turn starts.
         let first = self.next.fetch_add(1, Ordering::Relaxed);
         let mut job = job;
+        let mut alive = false;
         for offset in 0..threads {
-            let Some(queue) = &self.workers[(first + offset) % threads].queue else {
+            let Some(queue) = &self.workers[first.wrapping_add(offset) % threads].queue else {
                 continue;
             };
             match queue.try_send(job) {
                 Ok(()) => return Ok(()),
-                // BRANCH: full, or its thread is gone: the next one
-                Err(TrySendError::Full(back) | TrySendError::Disconnected(back)) => job = back,
+                // BRANCH: full: the next one, and this one is worth waiting for
+                Err(TrySendError::Full(back)) => {
+                    alive = true;
+                    job = back;
+                }
+                // BRANCH: its thread is gone: the next one
+                Err(TrySendError::Disconnected(back)) => job = back,
             }
         }
-        Err(job)
+        Err((job, alive))
     }
 
-    /// Queues the read, waiting for room in a queue when every one is full. A read no thread can take any more is
+    /// Queues the read, waiting until any thread's queue has room when every one is full: it looks again, awake for a
+    /// moment, then sleeping a little longer each time, up to a millisecond. A read no thread can take any more is
     /// dropped, and its future ends with [`GkSqliteErrorEnum::ReadNotRun`].
     pub fn spawn_waiting(&self, job: GkReadJob) {
-        let Err(job) = self.try_spawn(job) else {
-            return;
-        };
-        let threads = self.workers.len();
-        let first = self.next.fetch_add(1, Ordering::Relaxed);
+        let backoff = crossbeam_utils::Backoff::new();
+        let mut asleep = Duration::from_micros(20);
         let mut job = job;
-        for offset in 0..threads {
-            let Some(queue) = &self.workers[(first + offset) % threads].queue else {
-                continue;
-            };
-            match queue.send(job) {
+        loop {
+            match self.try_queue(job) {
                 Ok(()) => return,
-                // BRANCH: its thread is gone: the next one
-                Err(mpsc::SendError(back)) => job = back,
+                // BRANCH: every thread is gone: dropped, which answers its future
+                Err((_, false)) => return,
+                Err((back, true)) => job = back,
+            }
+            // BRANCH: awake a moment first, then asleep: no lock or condition variable on the read path
+            if backoff.is_completed() {
+                thread::sleep(asleep);
+                asleep = (asleep * 2).min(Duration::from_millis(1));
+            } else {
+                backoff.snooze();
             }
         }
     }
