@@ -87,3 +87,43 @@ fn batching_rows_and_journal_mode_paths_resolve() {
     ) -> Result<(), GkSqliteErrorEnum> = GkSqliteDb::set_memory;
     let _ = set_memory;
 }
+
+#[test]
+fn async_guards_and_pooled_reads_resolve_and_are_send() {
+    use adaptif_gatotkaca_sqlite::{
+        GkAsyncSavepoint, GkAsyncTransaction, GkBeginFuture, GkDbAsyncRead, GkReadJob, GkReadPool,
+        GkSqliteFuture, GkWhenFull,
+    };
+    fn send<T: Send>() {}
+    fn send_static<T: Send + 'static>() {}
+    fn send_sync<T: Send + Sync>() {}
+    send_static::<GkAsyncTransaction>();
+    send_static::<GkBeginFuture>();
+    send::<GkAsyncSavepoint<'static>>();
+    send_static::<GkReadJob>();
+    send_sync::<GkReadPool>();
+    send_static::<GkSqliteFuture<Vec<i64>>>();
+
+    // A pool of the caller's own: the trait takes one concrete job type.
+    struct GkInline;
+    impl GkDbAsyncRead for GkInline {
+        fn spawn_read(&self, job: GkReadJob) {
+            job.run();
+        }
+    }
+    let begin: fn(&GkSqliteDb) -> GkBeginFuture = GkSqliteDb::transaction_async;
+    let _ = begin;
+    let when = GkWhenFull::RunHere;
+    assert_ne!(when, GkWhenFull::Wait);
+    let db = GkSqliteDb::open(":memory:", GkSqliteConfig::default()).unwrap();
+    let read = db.read_on(&GkInline, |conn| {
+        Ok(conn.query_row("SELECT 7", [], |r| r.get::<_, i64>(0))?)
+    });
+    let mut read = std::pin::pin!(read);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(
+        std::future::Future::poll(read.as_mut(), &mut cx),
+        std::task::Poll::Ready(Ok(7))
+    ));
+    let _ = GkSqliteErrorEnum::ReadNotRun;
+}

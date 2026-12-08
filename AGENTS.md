@@ -50,14 +50,19 @@ README; rules for working on the code belong here.
   pointer. Tests rarely need either: use a `static` or `thread::scope`. The exception is a signature the standard
   library fixes, such as `Wake`, which takes an `Arc`.
 - Tests and benchmarks use no `Mutex` either. Give each thread its own state instead of sharing it behind a lock.
-- The crate starts one `std::thread`, the writer, and no other; reads run on the calling thread. A plain synchronous
+- The crate starts one `std::thread`, the writer, and no other of its own accord; reads run on the calling thread,
+  or on a thread of the `GkDbAsyncRead` the caller hands them to. `GkReadPool` (`read_pool.rs`) is the one pool the
+  crate has: plain `std` threads the application asks for, each with its own bounded `std::sync::mpsc::sync_channel`,
+  no shared queue and no lock. `GkWhenFull::Wait` is the one blocking wait reachable from the async API, and only when
+  the application picks it. A plain synchronous
   write may run on the calling thread too, through the writer's seat (`GkWriterSeat` in `writer.rs`): only the thread
   holding the seat touches the writer's state; the writer lends it only while it sleeps with no transaction, session,
   batch or queued work, in autocommit mode, and reclaims it before each message; a caller backs off while anything is
   queued, so that it never overtakes its own earlier writes. Transaction control and connection statements never take
-  the seat. Keep `tests/test_sqlite_features.rs`' "calling thread" tests passing when changing it. Don't add a thread
+  the seat. Keep `tests/test_sqlite_features.rs`' "calling thread" tests passing when changing it. Don't add another thread
   pool, a pluggable executor or an MPMC queue: the writer's `GkTreiberChannel` (many producers, one consumer) is the
-  only queue.
+  writer's only queue, and reads go to a pool only through `GkDbAsyncRead`, which takes one concrete job type
+  (`GkReadJob`, made by `erased_closure!`), never a trait object.
 - Two APIs: `sync_api.rs` returns results, `async_api.rs` returns futures driven by `poll` alone. Don't add an async
   runtime, not even as a dev-dependency, or a blocking wait to the async API.
 - A closure passed to `transaction`, `read` or the `*_async` methods must not call back into the same
@@ -112,7 +117,11 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `transaction_api.rs`: `GkTransaction` and `GkSavepoint`, rusqlite-style guards built on sessions.
 - `setup.rs`: the lock-free list of run-time registrations each reader applies before its next use. A keyed
   registration replaces the older one of its key; only the writer thread changes the list.
-- `async_api.rs`: `GkSqliteFuture`, `read` and the `*_async` methods.
+- `async_api.rs`: `GkSqliteFuture`, `read`, the `*_async` methods and the `*_on` methods (reads through a pool).
+- `async_transaction.rs`: `GkAsyncTransaction` and `GkAsyncSavepoint`, the async guards, and `GkBeginFuture`. A
+  future dropped before its answer must leave no session holding the writer (`GkBeginTicket` in `writer.rs`), and a
+  guard's undo sent from `Drop` must not be overtaken by its next message.
+- `read_pool.rs`: `GkDbAsyncRead`, `GkReadJob` and `GkReadPool`.
 - `sqltext.rs`: `GkSqlText`.
 - `sqlscan.rs`: byte-level and SIMD string helpers (blanks and comments, words, whole-word search, UTF-8, quoted
   identifiers). String work on the read and write paths goes through it; measure before changing its thresholds.

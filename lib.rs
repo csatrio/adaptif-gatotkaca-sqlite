@@ -3,6 +3,7 @@
 // ============================================================================
 
 pub mod async_api;
+mod async_transaction;
 pub mod config;
 mod connection_api;
 pub mod counter;
@@ -10,6 +11,7 @@ mod erased;
 pub mod error;
 pub mod pragma;
 pub mod queue;
+pub mod read_pool;
 pub mod reader;
 mod refcount;
 pub mod reply;
@@ -25,12 +27,14 @@ pub mod writer;
 
 pub use adaptif_gatotkaca_utils::{FastU64Map, GkRefCounted, SqliteFastU64Map};
 pub use async_api::GkSqliteFuture;
+pub use async_transaction::{GkAsyncSavepoint, GkAsyncTransaction, GkBeginFuture};
 pub use config::*;
 pub use counter::*;
 pub use crossbeam_utils;
 pub use error::{GkOptionalExtension, GkPanicError, GkSqliteError, GkSqliteErrorEnum};
 pub use pragma::{GkJournalMode, GkSqlitePragmas};
 pub use queue::GkQueueError;
+pub use read_pool::{GkDbAsyncRead, GkReadJob, GkReadPool, GkWhenFull};
 pub use reader::{GkSqliteReader, query_map, query_row};
 pub use router::{is_explicit_transaction_sql, is_readonly_batch, is_readonly_statement};
 pub use rusqlite;
@@ -300,6 +304,17 @@ impl GkSqliteDb {
             slots,
         }
         .into_counted())
+    }
+
+    /// A handle of its own to this database, for work that outlives the call: a pooled read, an async transaction.
+    pub(crate) fn counted(&self) -> GkRefCounted<Self> {
+        use adaptif_gatotkaca_utils::GkIntrinsicRefCounted;
+        // Relaxed, as a clone of a handle: the caller borrows through a live handle, so the count is not 0 and cannot
+        // reach it meanwhile.
+        self.inc_ref_count(Ordering::Relaxed);
+        // SAFETY: a `GkSqliteDb` is made only by `open`, through `into_counted`, and lives in that box until its last
+        // handle drops (no handle gives it away by value); the count now includes the handle made here.
+        unsafe { GkRefCounted::from_raw(self) }
     }
 
     #[inline(always)]

@@ -211,7 +211,10 @@ impl GkSqliteDb {
     }
 
     /// Runs `f` over the first row the writer returned.
-    fn map_first_record<T, F>(records: Vec<GkSqliteRowRecord>, f: F) -> Result<T, GkSqliteErrorEnum>
+    pub(crate) fn map_first_record<T, F>(
+        records: Vec<GkSqliteRowRecord>,
+        f: F,
+    ) -> Result<T, GkSqliteErrorEnum>
     where
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
@@ -230,7 +233,7 @@ impl GkSqliteDb {
     }
 
     /// Runs `f` over every row the writer returned.
-    fn map_records<T, F>(
+    pub(crate) fn map_records<T, F>(
         records: Vec<GkSqliteRowRecord>,
         mut f: F,
     ) -> Result<Vec<T>, GkSqliteErrorEnum>
@@ -257,7 +260,7 @@ impl GkSqliteDb {
 
 /// The rowid of an insert of one row. With nothing inserted, the connection still holds an earlier one, perhaps of
 /// another caller; with several, it names only the last.
-fn inserted_rowid(outcome: GkSqliteWriteOutcome) -> Result<i64, GkSqliteErrorEnum> {
+pub(crate) fn inserted_rowid(outcome: GkSqliteWriteOutcome) -> Result<i64, GkSqliteErrorEnum> {
     if outcome.rows != 1 {
         return Err(GkSqliteErrorEnum::SqliteError(
             rusqlite::Error::StatementChangedRows(outcome.rows),

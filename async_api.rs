@@ -9,8 +9,9 @@ use crate::{
     GkPanicError, GkParams, GkSqlText, GkSqliteDb, GkSqliteRowRecord, GkSqliteRows,
     GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
+    read_pool::{GkDbAsyncRead, GkReadJob},
     reader,
-    reply::GkReplyReceiver,
+    reply::{GkReplyReceiver, reply_channel},
     writer::{GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, records_from_conn},
 };
 use rusqlite::{Connection, Row};
@@ -49,14 +50,14 @@ pub struct GkSqliteFuture<T> {
 impl<T> Unpin for GkSqliteFuture<T> {}
 
 impl<T: Send> GkSqliteFuture<T> {
-    fn ready(result: Result<T, GkSqliteErrorEnum>) -> Self {
+    pub(crate) fn ready(result: Result<T, GkSqliteErrorEnum>) -> Self {
         Self {
             state: GkFutureState::Ready(Some(result)),
         }
     }
 
     /// The future of a message sent to the writer thread.
-    fn from_writer(
+    pub(crate) fn from_writer(
         sent: Result<GkReplyReceiver<Result<T, GkSqliteErrorEnum>>, GkSqliteErrorEnum>,
     ) -> Self {
         match sent {
@@ -68,7 +69,7 @@ impl<T: Send> GkSqliteFuture<T> {
     }
 
     /// The future of a statement sent to the writer thread, whose rows `rows` makes the result.
-    fn from_rows(
+    pub(crate) fn from_rows(
         sent: Result<GkReplyReceiver<Result<GkSqliteRows, GkSqliteErrorEnum>>, GkSqliteErrorEnum>,
         rows: fn(GkSqliteRows) -> T,
     ) -> Self {
@@ -239,6 +240,95 @@ impl GkSqliteDb {
                 .submit(|reply| GkSqliteMsg::ReadFallback { caller, cmd, reply }),
             |rows| rows.records,
         )
+    }
+
+    /// Runs `f` on a thread `pool` chooses, with that thread's read-only connection, and returns a future of its
+    /// result. The calling thread opens no connection and waits for nothing (unless `pool` makes it): this is the
+    /// read for an async runtime, whose worker threads should not run SQLite. `f` must not call back into this
+    /// database.
+    ///
+    /// As [`read`](Self::read), it does not wait for earlier writes (`await` them first), and sees no open
+    /// transaction. Dropping the future does not cancel the read.
+    pub fn read_on<P, T, F>(&self, pool: &P, f: F) -> GkSqliteFuture<T>
+    where
+        P: GkDbAsyncRead,
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, GkSqliteErrorEnum> + Send + 'static,
+    {
+        self.pooled(pool, move |db| db.with_reader(f))
+    }
+
+    /// [`query_row`](Self::query_row) on a thread `pool` chooses, as [`read_on`](Self::read_on). A statement that
+    /// writes (`INSERT ... RETURNING`) goes to the writer from there, as `query_row` sends it.
+    pub fn query_row_on<P, T, F>(
+        &self,
+        pool: &P,
+        sql: impl Into<GkSqlText>,
+        params: impl GkParams,
+        f: F,
+    ) -> GkSqliteFuture<T>
+    where
+        P: GkDbAsyncRead,
+        T: Send + 'static,
+        F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let sql: GkSqlText = sql.into();
+        match params.into_params() {
+            Ok(params) => self.pooled(pool, move |db| db.query_row(&sql, params, f)),
+            // BRANCH: a parameter could not be converted
+            Err(e) => GkSqliteFuture::ready(Err(e.into())),
+        }
+    }
+
+    /// [`query_map`](Self::query_map) on a thread `pool` chooses, as [`query_row_on`](Self::query_row_on).
+    pub fn query_map_on<P, T, F>(
+        &self,
+        pool: &P,
+        sql: impl Into<GkSqlText>,
+        params: impl GkParams,
+        f: F,
+    ) -> GkSqliteFuture<Vec<T>>
+    where
+        P: GkDbAsyncRead,
+        T: Send + 'static,
+        F: FnMut(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let sql: GkSqlText = sql.into();
+        match params.into_params() {
+            Ok(params) => self.pooled(pool, move |db| db.query_map(&sql, params, f)),
+            // BRANCH: a parameter could not be converted
+            Err(e) => GkSqliteFuture::ready(Err(e.into())),
+        }
+    }
+
+    /// [`query_records`](Self::query_records) on a thread `pool` chooses, as [`query_row_on`](Self::query_row_on).
+    pub fn query_records_on<P>(
+        &self,
+        pool: &P,
+        sql: impl Into<GkSqlText>,
+        params: impl GkParams,
+    ) -> GkSqliteFuture<Vec<GkSqliteRowRecord>>
+    where
+        P: GkDbAsyncRead,
+    {
+        let sql: GkSqlText = sql.into();
+        match params.into_params() {
+            Ok(params) => self.pooled(pool, move |db| db.query_records(&sql, params)),
+            // BRANCH: a parameter could not be converted
+            Err(e) => GkSqliteFuture::ready(Err(e.into())),
+        }
+    }
+
+    /// Hands `read` to `pool`, and returns the future it answers.
+    fn pooled<P, T, F>(&self, pool: &P, read: F) -> GkSqliteFuture<T>
+    where
+        P: GkDbAsyncRead,
+        T: Send + 'static,
+        F: FnOnce(&GkSqliteDb) -> Result<T, GkSqliteErrorEnum> + Send + 'static,
+    {
+        let (reply, answer) = reply_channel();
+        pool.spawn_read(GkReadJob::new(self.counted(), reply, read));
+        GkSqliteFuture::from_writer(Ok(answer))
     }
 
     fn require_readonly(&self, sql: &str) -> Result<(), GkSqliteErrorEnum> {

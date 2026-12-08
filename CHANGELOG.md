@@ -23,6 +23,7 @@
 - `GkSqliteConfig` has a new public field, `autobatch`, and its fields are in a new order: a struct literal without `..Default::default()` must add it.
 - `GkSqliteErrorEnum` has a new variant, `WriterSpawn(std::io::Error)`: the operating system would not start the writer thread. It was `InvalidInput`, with the cause only in the log.
 - `GkSqliteMsg::SessionQuery` answers with a `GkSqliteRows`, as `ReadFallback` does.
+- `GkSqliteErrorEnum` has a new variant, `ReadNotRun`: a read handed to a `GkDbAsyncRead` was dropped without being run.
 - `pragma_update(.., "journal_mode", mode)` fails with `JournalModeRefused` when SQLite keeps another mode, as `open` does; rusqlite's returns `Ok`.
 - `GkSqlitePragmas::apply` (and so `open`) refuses an extra pragma (`with_extra`) SQLite does not know, which SQLite ignores without an error: a misspelt name did nothing, unnoticed.
 
@@ -31,6 +32,8 @@
 - `apply_to_connections_keyed`: a registration that a later one of the same key replaces.
 - Memory budgets: `GkMemoryBudget { mmap_size, cache_size_kib }` (presets `SMALL`, `IN_MEMORY`, `LARGE`), and `GkMemorySizing::{Auto, Fixed}`, set explicitly when opening with the builder's `memory`, `reader_memory` and `writer_memory` (config fields `reader_memory`, `writer_memory`), at run time with `set_memory`, `set_reader_memory` and `set_writer_memory`, and for one thread's reader with `set_thread_reader_memory`, which goes over the database's setting. README, "Memory: mmap and page cache".
 - `GkJournalMode` is re-exported at the crate root.
+- Reads through a pool: the `GkDbAsyncRead` trait (`spawn_read(&self, GkReadJob)`), and `read_on`, `query_row_on`, `query_map_on` and `query_records_on`, which hand the read to one and return its future, so an async runtime's worker threads run no SQLite and open no read connections. `GkReadPool` is the default: `std` threads with bounded queues, and `GkWhenFull::{Wait, RunHere}` for when they are full, or `try_spawn` to overflow elsewhere (`spawn_blocking`). README, "Reads through a pool".
+- Async transaction guards: `transaction_async` and `transaction_async_with_behavior` give a `GkBeginFuture` of a `GkAsyncTransaction`, `Send + 'static`, with savepoints (`GkAsyncSavepoint`) and methods that return futures. Dropping any of them, or the begin future, at any point leaves no session holding the writer. README, "Transactions in async code".
 
 ### Fixed
 - A crate feature turns on the crate features its rusqlite feature turns on: `window` brings `functions`, `preupdate_hook` and `session` bring `hooks`, and so on, so `--features window` alone builds and has `create_window_function`. `modern-full` turns on every crate feature it covers, not only rusqlite's.

@@ -34,6 +34,8 @@ pub enum GkSqliteErrorEnum {
     },
     /// The operating system would not start the writer thread (too many threads, no memory for its stack): the cause.
     WriterSpawn(std::io::Error),
+    /// A read handed to a `GkDbAsyncRead` was dropped without being run: the pool was shut down, or refused it.
+    ReadNotRun,
 }
 
 pub type GkSqliteError = GkSqliteErrorEnum;
@@ -73,6 +75,8 @@ impl GkPanicError {
     /// A registration made with `apply_to_connections` (or a function, collation or hook registered at run time)
     /// panicked while a reader applied it.
     pub const REGISTRATION: Self = Self(6);
+    /// A read run through a `GkDbAsyncRead` panicked on the thread that ran it.
+    pub const POOLED_READ: Self = Self(7);
 
     /// The numeric code.
     #[inline(always)]
@@ -90,6 +94,7 @@ impl GkPanicError {
             4 => "the calling thread is exiting",
             5 => "the writer thread panicked while starting",
             6 => "a registration for every connection panicked on a reader",
+            7 => "a pooled read panicked",
             _ => "unknown panic",
         }
     }
@@ -124,6 +129,10 @@ impl fmt::Display for GkSqliteErrorEnum {
             Self::WriterSpawn(err) => {
                 write!(f, "The SQLite writer thread could not be started: {err}")
             }
+            Self::ReadNotRun => write!(
+                f,
+                "The read was dropped by the pool it was handed to without being run (shut down, or refused)"
+            ),
         }
     }
 }

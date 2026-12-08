@@ -83,9 +83,102 @@ const CTL_PRUNE: u32 = 7;
 const CTL_CLOSE_SLOTS: u32 = 8;
 
 /// A command only the crate sends: its fields are private, so it cannot be built outside the crate.
-pub struct GkInternalMsg {
-    reply: Option<GkReplySender<Result<u64, GkSqliteErrorEnum>>>,
-    cmd: u32,
+pub struct GkInternalMsg(GkInternal);
+
+enum GkInternal {
+    /// A control command of the crate's own (`CTL_PRUNE`, `CTL_CLOSE_SLOTS`).
+    Control {
+        reply: Option<GkReplySender<Result<u64, GkSqliteErrorEnum>>>,
+        cmd: u32,
+    },
+    /// A session begun by a future, which may be dropped before it is answered: the ticket settles who ends it.
+    BeginSession {
+        caller: GkCallerId,
+        behavior: TransactionBehavior,
+        ticket: GkRefCounted<GkBeginTicket>,
+        reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
+    },
+    /// Savepoints of a session whose guards were dropped unended: each is rolled back to and released, innermost
+    /// first, before the message sent after this one. The first that fails stops the rest, as rusqlite's do.
+    SessionUnwind {
+        names: SmallVec<[GkCompactStr; 2]>,
+        session_id: u64,
+    },
+}
+
+impl GkInternalMsg {
+    /// Begins a session for a future, settled through `ticket`.
+    pub(crate) fn begin_session(
+        caller: GkCallerId,
+        behavior: TransactionBehavior,
+        ticket: GkRefCounted<GkBeginTicket>,
+        reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
+    ) -> Self {
+        Self(GkInternal::BeginSession {
+            caller,
+            behavior,
+            ticket,
+            reply,
+        })
+    }
+
+    /// Undoes and releases the savepoints `names` (innermost first) of session `session_id`.
+    pub(crate) fn session_unwind(session_id: u64, names: SmallVec<[GkCompactStr; 2]>) -> Self {
+        Self(GkInternal::SessionUnwind { names, session_id })
+    }
+}
+
+/// Settles a session begun for a future that may be dropped before it is answered. Whichever side moves first decides:
+/// the writer, once the session has started, marks it so; the future, when dropped, marks it abandoned. A session
+/// started and then abandoned is the future's to end; one abandoned before it started is never begun, or is rolled
+/// back by the writer at once.
+pub(crate) struct GkBeginTicket {
+    /// The session's id, once started.
+    id: AtomicU64,
+    refs: AtomicU32,
+    state: AtomicU8,
+}
+
+intrusive_refcount!(GkBeginTicket);
+
+const TICKET_WAITING: u8 = 0;
+const TICKET_STARTED: u8 = 1;
+const TICKET_ABANDONED: u8 = 2;
+
+impl GkBeginTicket {
+    pub(crate) fn new() -> GkRefCounted<Self> {
+        Self {
+            id: AtomicU64::new(0),
+            refs: AtomicU32::new(0),
+            state: AtomicU8::new(TICKET_WAITING),
+        }
+        .into_counted()
+    }
+
+    /// The future gives up on the session. `Some(id)`: it had started, and is now the caller's to end.
+    pub(crate) fn abandon(&self) -> Option<u64> {
+        // Acquire: the id stored before the writer marked it started.
+        (self.state.swap(TICKET_ABANDONED, Ordering::AcqRel) == TICKET_STARTED)
+            .then(|| self.id.load(Ordering::Relaxed))
+    }
+
+    fn abandoned(&self) -> bool {
+        self.state.load(Ordering::Acquire) == TICKET_ABANDONED
+    }
+
+    /// The writer has started session `id`. `false`: the future gave up first, and the writer must end it.
+    fn started(&self, id: u64) -> bool {
+        self.id.store(id, Ordering::Relaxed);
+        // Release: the id is seen by an `abandon` that sees the session started.
+        self.state
+            .compare_exchange(
+                TICKET_WAITING,
+                TICKET_STARTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
 }
 
 // ============================================================================
@@ -157,12 +250,14 @@ erased_closure!(
 type GkWriteReply = GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>;
 /// Where the writer returns the rows of one statement.
 type GkRowsReply = GkReplySender<Result<GkSqliteRows, GkSqliteErrorEnum>>;
-/// A session waiting for the writer: id, reply channel, time queued, the `BEGIN` it starts with.
+/// A session waiting for the writer: id, reply channel, time queued, the `BEGIN` it starts with, and the ticket of a
+/// future that began it.
 type GkPendingSession = (
     u64,
     GkReplySender<Result<u64, GkSqliteErrorEnum>>,
     Instant,
     &'static str,
+    Option<GkRefCounted<GkBeginTicket>>,
 );
 
 /// Identifies the thread a message comes from. A transaction opened with `BEGIN` or `SAVEPOINT` belongs to it, as it
@@ -734,10 +829,10 @@ impl GkSqliteWriterHandle {
             return;
         }
         let asked = self.call(|reply| {
-            GkSqliteMsg::Internal(GkInternalMsg {
+            GkSqliteMsg::Internal(GkInternalMsg(GkInternal::Control {
                 reply: Some(reply),
                 cmd: CTL_CLOSE_SLOTS,
-            })
+            }))
         });
         // BRANCH: the writer could not be asked; it is stopped and joined first, so that it unlinks nothing meanwhile
         if asked.is_err() {
@@ -750,10 +845,12 @@ impl GkSqliteWriterHandle {
     /// Asks the writer to forget the threads that exited, without waiting.
     pub(crate) fn prune_threads(&self) {
         // `Err`: the writer is gone, and with it what there was to prune.
-        let _ = self.sender.send(GkSqliteMsg::Internal(GkInternalMsg {
-            reply: None,
-            cmd: CTL_PRUNE,
-        }));
+        let _ = self
+            .sender
+            .send(GkSqliteMsg::Internal(GkInternalMsg(GkInternal::Control {
+                reply: None,
+                cmd: CTL_PRUNE,
+            })));
     }
 
     /// Whether a statement a reader cannot prepare may still work on the writer.
@@ -1532,17 +1629,32 @@ impl GkWriter {
         }
     }
 
-    /// Leases the writer to session `id`. `false` when its transaction cannot start (the caller is told why).
+    /// Leases the writer to session `id`. `false` when its transaction cannot start (the caller is told why), or the
+    /// future that began it gave up.
     fn start_session(
         &mut self,
         id: u64,
         reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
         begin: &'static str,
+        ticket: Option<GkRefCounted<GkBeginTicket>>,
     ) -> bool {
+        // BRANCH: nobody waits for it any more: not begun
+        if ticket.as_ref().is_some_and(|t| t.abandoned()) {
+            reply.send(Err(abandoned_session()));
+            return false;
+        }
         // The batch's writes come first: they were queued before the session began.
         self.flush();
         match exec_cached(&self.conn, begin) {
             Ok(()) => {
+                // BRANCH: the future gave up between the look above and now: undone at once
+                if let Some(ticket) = ticket
+                    && !ticket.started(id)
+                {
+                    self.rollback();
+                    reply.send(Err(abandoned_session()));
+                    return false;
+                }
                 self.hold(Some(GkHolder::Session(id)));
                 reply.send(Ok(id));
                 true
@@ -1554,11 +1666,39 @@ impl GkWriter {
         }
     }
 
+    /// Rolls back to and releases the savepoints `names` of session `id`, innermost first, stopping at the first that
+    /// fails: a release after a failed `ROLLBACK TO` would keep what was to be undone. Sent ahead of the next message
+    /// of the session's guard, which has no way to wait for it in `Drop`.
+    fn unwind_session(&mut self, id: u64, names: &[GkCompactStr]) {
+        // BRANCH: the session is over: there is nothing left to undo
+        if !self.holds_session(id) {
+            return;
+        }
+        for name in names {
+            let undone = ["ROLLBACK TO ", "RELEASE "]
+                .into_iter()
+                .try_for_each(|verb| {
+                    let mut sql = String::with_capacity(verb.len() + name.len() + 2);
+                    sql.push_str(verb);
+                    push_quoted_identifier(&mut sql, name);
+                    self.conn.execute_batch(&sql)
+                });
+            // BRANCH: the guard that asked is gone, so the log is the only place left to report it
+            if let Err(e) = undone {
+                log::error!("a dropped savepoint {name} could not be undone: {e}");
+                break;
+            }
+        }
+        self.end_if_closed(false);
+        self.mark_used();
+    }
+
     fn begin_session(
         &mut self,
         caller: GkCallerId,
         behavior: TransactionBehavior,
         reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
+        ticket: Option<GkRefCounted<GkBeginTicket>>,
     ) {
         let begin = begin_sql(behavior);
         // BRANCH: waiting for a transaction the caller holds would never end
@@ -1572,10 +1712,10 @@ impl GkWriter {
         self.next_session_id += 1;
         // BRANCH: the writer is free, or the session waits for its turn
         if self.lease.is_none() {
-            self.start_session(id, reply, begin);
+            self.start_session(id, reply, begin, ticket);
         } else {
             self.pending_sessions
-                .push_back((id, reply, Instant::now(), begin));
+                .push_back((id, reply, Instant::now(), begin, ticket));
         }
     }
 
@@ -1587,10 +1727,11 @@ impl GkWriter {
     /// Answers what has waited behind the held transaction for `busy_timeout` by `now`. Both queues are in arrival
     /// order, so only their fronts are looked at, and nothing reads the clock.
     fn expire_pending(&mut self, now: Instant) {
-        while let Some((_, reply, _, _)) =
-            self.pending_sessions.pop_front_if(|(_, _, queued_at, _)| {
-                now.saturating_duration_since(*queued_at) >= self.busy_timeout
-            })
+        while let Some((_, reply, _, _, _)) =
+            self.pending_sessions
+                .pop_front_if(|(_, _, queued_at, _, _)| {
+                    now.saturating_duration_since(*queued_at) >= self.busy_timeout
+                })
         {
             reply.send(Err(GkSqliteErrorEnum::Timeout));
         }
@@ -1608,7 +1749,7 @@ impl GkWriter {
         let idle = self
             .idle_limit
             .saturating_sub(now.saturating_duration_since(used));
-        let session = self.pending_sessions.front().map(|(_, _, at, _)| *at);
+        let session = self.pending_sessions.front().map(|(_, _, at, _, _)| *at);
         let job = self.pending_jobs.front().map(|(_, _, at)| *at);
         session.into_iter().chain(job).min().map_or(idle, |at| {
             idle.min(
@@ -1625,18 +1766,19 @@ impl GkWriter {
             // BRANCH: the writer is free and the oldest of what waits is a session (the two queues are served in
             // arrival order: a session must not overtake a write its thread queued before it)
             if self.lease.is_none()
-                && let Some(&(_, _, session_at, _)) = self.pending_sessions.front()
+                && let Some(&(_, _, session_at, _, _)) = self.pending_sessions.front()
                 && self
                     .pending_jobs
                     .front()
                     .is_none_or(|(_, _, job_at)| *job_at > session_at)
-                && let Some((id, reply, queued_at, begin)) = self.pending_sessions.pop_front()
+                && let Some((id, reply, queued_at, begin, ticket)) =
+                    self.pending_sessions.pop_front()
             {
                 // BRANCH: expired, or started (a session that fails to start leaves the writer free)
                 if self.expired(queued_at, Instant::now()) {
                     reply.send(Err(GkSqliteErrorEnum::Timeout));
                 } else {
-                    self.start_session(id, reply, begin);
+                    self.start_session(id, reply, begin, ticket);
                 }
                 continue;
             }
@@ -1801,6 +1943,11 @@ impl GkWriter {
 
 fn invalid_session() -> GkSqliteErrorEnum {
     GkSqliteErrorEnum::InvalidInput("Invalid or expired session ID")
+}
+
+/// The answer to a future that gave up on the session it began: nobody reads it.
+fn abandoned_session() -> GkSqliteErrorEnum {
+    GkSqliteErrorEnum::InvalidInput("the session was abandoned before it started")
 }
 
 /// The error of a write that was lost with its transaction: SQLite's code, and no message of its own, so that failing
@@ -2016,7 +2163,7 @@ fn run_writer_loop(
                 caller,
                 behavior,
                 reply,
-            } => writer.begin_session(caller, behavior, reply),
+            } => writer.begin_session(caller, behavior, reply, None),
             GkSqliteMsg::SessionExecute {
                 session_id,
                 cmd,
@@ -2056,7 +2203,18 @@ fn run_writer_loop(
                 commit,
                 reply,
             } => writer.end_session(session_id, commit, reply),
-            GkSqliteMsg::Internal(GkInternalMsg { reply, cmd }) => writer.control(cmd, 0, reply),
+            GkSqliteMsg::Internal(GkInternalMsg(internal)) => match internal {
+                GkInternal::Control { reply, cmd } => writer.control(cmd, 0, reply),
+                GkInternal::BeginSession {
+                    caller,
+                    behavior,
+                    ticket,
+                    reply,
+                } => writer.begin_session(caller, behavior, reply, Some(ticket)),
+                GkInternal::SessionUnwind { names, session_id } => {
+                    writer.unwind_session(session_id, &names);
+                }
+            },
             // BRANCH: a crate-only command sent by hand
             GkSqliteMsg::Control {
                 cmd: CTL_PRUNE | CTL_CLOSE_SLOTS,

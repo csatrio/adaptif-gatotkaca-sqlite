@@ -89,6 +89,11 @@ macro_rules! erased_closure {
         erased_closure!($(#[$meta])* $vis struct $name: Fn($($arg: $ty),*) -> ());
     };
 
+    // `FnOnce` that returns nothing.
+    ($(#[$meta:meta])* $vis:vis struct $name:ident: FnOnce($($arg:ident: $ty:ty),*)) => {
+        erased_closure!($(#[$meta])* $vis struct $name: FnOnce($($arg: $ty),*) -> ());
+    };
+
     ($(#[$meta:meta])* $vis:vis struct $name:ident: FnOnce($($arg:ident: $ty:ty),*) -> $ret:ty) => {
         erased_closure!(@holder $(#[$meta])* $vis $name ($($arg: $ty),*) -> $ret, {});
 

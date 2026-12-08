@@ -12,7 +12,7 @@ Callers see a unified connection-like handle (`GkSqliteDb`) with two APIs, a syn
 - **Reads** execute lock-free on thread-local read-only connections with zero channel hops and zero thread contention.
 - **Writes** route through a bounded queue (the gatotkaca Treiber channel) to a single dedicated writer thread.
 - **Async reads and writes** (`execute_async`, `query_*_async`, `read`) return runtime-agnostic futures. A write future waits for the writer thread; a read runs on the calling thread and its future is already complete.
-- **One thread of its own**: the writer. The crate starts no other thread, and needs no async runtime.
+- **One thread of its own**: the writer. The crate starts no other thread unless you make a `GkReadPool`, and needs no async runtime.
 - **Transactions** (`db.transaction(...)`) execute directly on the writer thread inside savepoints, enabling uncommitted read-your-own-writes isolation within the transaction.
 
 ---
@@ -280,7 +280,7 @@ What differs:
 2. Put the schema in `execute_batch` at startup.
 3. Use `execute` for single writes, and `transaction` for multi-statement writes.
 4. Use `query_row` and `query_map` for reads. Use `*_async` inside async code.
-5. Reads run on the thread that asks. If a long read must not block an async executor, run it on a thread of your own (for example through your runtime's blocking call).
+5. Reads run on the thread that asks. On an async runtime, read through a pool with the `*_on` methods (`GkDbAsyncRead`, `GkReadPool`), and use `transaction_async` for transactions: thread-held `BEGIN` and the sync guards block the worker, and a `BEGIN` belongs to the thread, not the task.
 6. Don't call the database from inside a `transaction` closure.
 
 ---
@@ -405,6 +405,62 @@ What happens where:
 - **A write is sent to the writer thread when you call the method.** Dropping the future does not cancel it. `await` it before a read that must see it: an acknowledged write is already committed.
 
 Reader connections are thread-local and opened on a thread's first read, so every thread that reads owns one.
+
+### Reads through a pool (`GkDbAsyncRead`)
+
+On an async runtime, a read on the calling thread stalls that worker thread for the read's length, and every worker that reads opens a connection. The `*_on` methods hand the read to a pool instead and return a future of its result: `read_on`, `query_row_on`, `query_map_on`, `query_records_on`. Only the pool's threads read, so their number bounds the read connections, and the calling thread opens none.
+
+A pool is anything that implements `GkDbAsyncRead`: one method, `spawn_read(&self, job: GkReadJob)`, which runs the job once on a thread of its choosing (`job.run()`), or drops it (the future then ends with `GkSqliteErrorEnum::ReadNotRun`). `GkReadJob` is one concrete `Send + 'static` type whatever read it carries, so the trait needs no generics and no trait objects.
+
+The default is `GkReadPool`, plain `std` threads, each with a bounded queue (`std::sync::mpsc::sync_channel`). A read goes to the next thread in turn whose queue has room; when all are full, `GkWhenFull` decides: `Wait` blocks the caller until there is room, `RunHere` runs the read on the calling thread. `try_spawn` gives the read back instead, for a pool that overflows elsewhere:
+
+```rust
+use adaptif_gatotkaca_sqlite::{GkDbAsyncRead, GkReadJob, GkReadPool, GkWhenFull};
+use std::num::NonZeroUsize;
+
+// Four reading threads, eight queued reads each; past that, tokio's blocking threads take the overflow.
+struct GkReads(GkReadPool);
+
+impl GkDbAsyncRead for GkReads {
+    fn spawn_read(&self, job: GkReadJob) {
+        if let Err(job) = self.0.try_spawn(job) {
+            tokio::task::spawn_blocking(move || job.run());
+        }
+    }
+}
+
+let reads = GkReads(GkReadPool::new(NonZeroUsize::new(4).unwrap(), 8, GkWhenFull::Wait)?);
+let n: i64 = db.query_row_on(&reads, "SELECT COUNT(*) FROM users", (), |r| r.get(0)).await?;
+```
+
+- The read's closure, SQL and parameters move to the pool's thread: they are `Send + 'static`. A read keeps its database open until it has run.
+- It runs outside any transaction of the calling thread, and, as `read`, does not wait for earlier writes: `await` them first.
+- A statement that writes (`INSERT ... RETURNING`) goes to the writer from the pool's thread.
+- A panic in the read becomes `Panic(GkPanicError::POOLED_READ)`; the thread goes on.
+- Dropping a `GkReadPool` runs what is queued, then joins its threads. `GkReadPool::with_options` takes `GkThreadOptions` (names, stack size, hooks).
+- A queue of 0 takes a read only while its thread is waiting for one.
+
+### Transactions in async code
+
+`transaction_async()` (`BEGIN DEFERRED`) and `transaction_async_with_behavior(behavior)` return a future of a `GkAsyncTransaction`: a session, as the guards of the sync API are, whose methods return futures instead of blocking. It owns a handle to its database and belongs to no thread: it is `Send + 'static`, so a task holds it across `.await` and moves between workers with it.
+
+```rust
+let mut txn = db.transaction_async().await?;
+txn.execute("INSERT INTO users (name) VALUES (?1)", ("Ann",)).await?;
+let n: i64 = txn.query_row("SELECT COUNT(*) FROM users", (), |r| r.get(0)).await?; // sees the insert
+{
+    let mut sp = txn.savepoint().await?;
+    sp.execute("DELETE FROM users", ()).await?;
+    // dropped without commit: undone
+}
+txn.commit().await?;
+```
+
+- Methods: `execute`, `execute_batch`, `execute_insert`, `query_records`, `query_row`, `query_map` (the closure runs on the returned rows, in the polling task), `savepoint`, `savepoint_with_name`, `commit`, `rollback`. `GkAsyncSavepoint` has the same statements, `commit` and `rollback`.
+- Each statement is sent when the method is called; dropping its future does not take it back. Await each before the next: messages sent from different threads may be reordered.
+- **Cancellation is safe.** A `transaction_async()` future dropped before its answer leaves no session behind: one not yet begun never is, one begun meanwhile is rolled back. A guard dropped unended is rolled back without waiting. A savepoint dropped unended (or whose opening future was dropped) is rolled back to and released ahead of the transaction's next message.
+- `transaction_async` waits, without blocking, for a transaction another caller holds (up to `busy_timeout`), including a `BEGIN` the calling thread sent through `execute`.
+- Writes through it do not change the thread's `last_insert_rowid` or `changes`; the outcome each method returns has them.
 
 ---
 
