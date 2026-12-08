@@ -2,6 +2,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::counter::GkCompactStr;
 use crate::refcount::intrusive_refcount;
 use adaptif_gatotkaca_utils::GkRefCounted;
 use std::{fmt, ops::Deref, sync::atomic::AtomicU32};
@@ -40,21 +41,30 @@ impl Deref for GkSqlString {
 // SQL Text Definition
 // ============================================================================
 
-/// SQL text handed to the engine. A `&'static str` is carried as is (no copy, no allocation); anything
-/// else is copied once and shared. Cloning is at most a reference-count increment.
+/// SQL text handed to the engine. A `&'static str` is carried as is (no copy, no allocation). The SQL of one call is
+/// owned: inline up to 24 bytes, otherwise one allocation. SQL that is cloned many times (one statement for many rows)
+/// is shared, and a clone of it is a reference-count increment; a clone of owned SQL copies it.
 #[derive(Clone)]
 pub enum GkSqlText {
     /// Constant SQL: zero allocation.
     Static(&'static str),
-    /// Heap SQL, shared between the caller, the queue and the statement lookups.
+    /// The SQL of one call: no allocation up to 24 bytes, one above.
+    Owned(GkCompactStr),
+    /// Heap SQL, shared between its clones: two allocations (the text and the struct that counts its owners), then
+    /// none per clone.
     Shared(GkRefCounted<GkSqlString>),
 }
 
 impl GkSqlText {
-    /// Copies a borrowed `&str` into shared storage: two allocations (the text and the struct that counts its owners),
-    /// which a `&'static str` avoids.
+    /// Copies a borrowed `&str`, inline when it is short.
     #[inline]
     pub fn from_copy(sql: &str) -> Self {
+        Self::Owned(GkCompactStr::new(sql))
+    }
+
+    /// Copies a borrowed `&str` into shared storage, for SQL that will be cloned many times.
+    #[inline]
+    pub fn shared(sql: &str) -> Self {
         Self::Shared(GkSqlString::new(sql))
     }
 
@@ -63,6 +73,7 @@ impl GkSqlText {
         // BRANCH: static or shared storage
         match self {
             Self::Static(s) => s,
+            Self::Owned(s) => s,
             Self::Shared(s) => s,
         }
     }
@@ -73,6 +84,7 @@ impl fmt::Debug for GkSqlText {
         // BRANCH: the variant is part of the output, and the handle alone would print as a pointer
         let variant = match self {
             Self::Static(_) => "Static",
+            Self::Owned(_) => "Owned",
             Self::Shared(_) => "Shared",
         };
         f.debug_tuple(variant).field(&self.as_str()).finish()
@@ -95,9 +107,10 @@ impl From<&'static str> for GkSqlText {
 }
 
 impl From<String> for GkSqlText {
+    /// Takes the `String`'s buffer over when it is long; short text is moved inline.
     #[inline]
     fn from(sql: String) -> Self {
-        Self::Shared(GkSqlString::new(sql))
+        Self::Owned(GkCompactStr::from(sql))
     }
 }
 

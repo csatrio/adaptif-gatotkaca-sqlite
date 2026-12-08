@@ -6,8 +6,8 @@
 // ============================================================================
 
 use crate::{
-    GkCallerId, GkSavepointAction, GkSqlText, GkSqliteDb, GkSqliteParams, GkSqliteRowRecord,
-    GkSqliteWriteOutcome,
+    GkCallerId, GkCompactStr, GkSavepointAction, GkSqlText, GkSqliteDb, GkSqliteParams,
+    GkSqliteRowRecord, GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
     reader,
     reply::reply_channel,
@@ -18,7 +18,7 @@ use crate::{
     },
 };
 use rusqlite::{Connection, Row};
-use std::cell::Cell;
+use std::{cell::Cell, fmt::Write};
 
 // ============================================================================
 // Writes And Reads Definition
@@ -107,10 +107,11 @@ impl GkSqliteDb {
         sql: &str,
         params_vec: Vec<GkSqliteParams>,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
-        let sql_arc = GkSqlText::from_copy(sql);
+        // One text for every row: shared, so that a clone is a count, and the writer sees the same text each time.
+        let shared = GkSqlText::shared(sql);
         let statements = params_vec
             .into_iter()
-            .map(|p| (sql_arc.clone(), p))
+            .map(|p| (shared.clone(), p))
             .collect();
         self.send_write(GkSqliteWriteCommand::TransactionStatements { statements })
     }
@@ -270,13 +271,21 @@ fn with_replay_connection<R>(
 
 /// A `SELECT` that gives bound values back under these column names. The writer returns values, and the caller's
 /// closure wants a `Row`: selecting them makes one.
-fn replay_sql(columns: &[Box<str>]) -> String {
+fn replay_sql(columns: &[GkCompactStr]) -> String {
     let mut sql = String::from("SELECT ");
     for (i, name) in columns.iter().enumerate() {
         if i > 0 {
             sql.push_str(", ");
         }
-        sql.push_str(&format!("?{} AS \"{}\"", i + 1, name.replace('"', "\"\"")));
+        // Written in place: no string per column. (Writing to a `String` cannot fail.)
+        let _ = write!(sql, "?{} AS \"", i + 1);
+        for part in name.split_inclusive('"') {
+            sql.push_str(part);
+            if part.ends_with('"') {
+                sql.push('"');
+            }
+        }
+        sql.push('"');
     }
     sql
 }

@@ -20,6 +20,8 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
 - A `transaction` closure sent while a session is open waits for it, up to `busy_timeout`, like any write. Before, it failed with `Timeout` at once, without waiting.
 - `checkpoint` waits, up to `busy_timeout`, for a transaction or session another caller holds, instead of failing with `Timeout` at once. From the thread that holds the transaction it is `InvalidInput`. `set_autocommit_mode` takes effect while a transaction is open instead of failing with `Timeout`.
 - `GkSqliteWriterHandle::new` takes the idle transaction timeout as a last argument.
+- `GkSqlText` has an `Owned(GkCompactStr)` variant, which `from_copy` and `From<String>` now give: the SQL of one call costs one allocation, none up to 24 bytes, instead of two. `GkSqlText::shared` gives the shared form, for SQL cloned many times. A `match` on `GkSqlText` needs the new arm, and `GkSqliteMsg` is 248 bytes (was 240).
+- `GkColumnNames` dereferences to `[GkCompactStr]` and `GkColumnNames::new` takes a `Box<[GkCompactStr]>` (were `[Box<str>]`): a column name of up to 24 bytes no longer costs an allocation of its own.
 - `PRAGMA user_version` is read on the calling thread's reader, as other values kept in the database are.
 - `PRAGMA` statements that set or do something, and reads of the writer's own settings (`foreign_keys` among them), run on the writer. `query_row_async` and `query_map_async` refuse them.
 - `open` rejects an empty path and private in-memory URIs: every connection got a database of its own.
@@ -30,7 +32,7 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
   - `close` is now an associated function: write `GkSqliteDb::close(&mut db)` instead of `db.close()`.
   - `writer_queue` and `GkSqliteDb::writer_sender` give a `GkRefCounted<GkWriterTx<_>>`.
   - `GkSqliteCommitCounter::new` and `GkConnectionHook::new` return the counted handle, and `GkSqliteWriterHandle::new`, `GkConnectionOptions::hook` and `GkSqliteConfig::on_connection_open` take it.
-  - `GkSqliteRowRecord::column_names` is a `GkRefCounted<GkColumnNames>`, which dereferences to `[Box<str>]`.
+  - `GkSqliteRowRecord::column_names` is a `GkRefCounted<GkColumnNames>`, which dereferences to `[GkCompactStr]`.
   - `GkSqlText::Shared` holds a `GkRefCounted<GkSqlString>`, and `From<Arc<str>>` for `GkSqlText` is now `From<GkRefCounted<GkSqlString>>`.
 - The `executor` module is now `thread_options`; `GkThreadOptions` is still exported from the crate root.
 - `GkSqliteFuture::wait` is gone: the future is driven by `poll` only. Use the synchronous method to block.

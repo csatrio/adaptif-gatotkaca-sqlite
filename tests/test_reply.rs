@@ -6,7 +6,7 @@ use adaptif_gatotkaca_sqlite::reply::*;
 
 use std::{
     future::Future,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -66,7 +66,7 @@ fn thread_waker() -> (Arc<GkTestThreadWaker>, Waker) {
 fn block_on<F: Future>(future: F, limit: Duration) -> F::Output {
     let (_inner, waker) = thread_waker();
     let mut cx = Context::from_waker(&waker);
-    let mut future = Box::pin(future);
+    let mut future = pin!(future);
     let deadline = Instant::now() + limit;
     loop {
         if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {

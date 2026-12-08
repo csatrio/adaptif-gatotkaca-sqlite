@@ -562,3 +562,33 @@ fn an_unsigned_value_beyond_i64_is_an_error_not_a_negative_number() {
         usize::BITS == 64
     );
 }
+
+#[test]
+fn a_row_from_the_writer_keeps_its_column_names_quotes_included() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "CREATE TABLE t(a)");
+    // Returned by the writer, and handed to the closure as a row with the same names.
+    let names = db
+        .query_row(
+            r#"INSERT INTO t VALUES (1) RETURNING a AS "say ""hi""", a AS a_column_name_longer_than_24_bytes"#,
+            (),
+            |r| {
+                let stmt = r.as_ref();
+                Ok((
+                    stmt.column_name(0)?.to_owned(),
+                    stmt.column_name(1)?.to_owned(),
+                    r.get::<_, i64>(r#"say "hi""#)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        names,
+        (
+            r#"say "hi""#.to_owned(),
+            "a_column_name_longer_than_24_bytes".to_owned(),
+            1
+        )
+    );
+}

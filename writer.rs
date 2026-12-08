@@ -50,16 +50,17 @@ pub const CTL_SHUTDOWN: u32 = 5;
 // Message & Command Definitions
 // ============================================================================
 
-/// The column names of one result set, shared by its rows as `GkRefCounted<GkColumnNames>`.
+/// The column names of one result set, shared by its rows as `GkRefCounted<GkColumnNames>`. A name of up to 24 bytes
+/// is held inline, so most result sets cost one allocation for their names, not one per column.
 pub struct GkColumnNames {
     refs: AtomicU32,
-    names: Box<[Box<str>]>,
+    names: Box<[GkCompactStr]>,
 }
 
 intrusive_refcount!(GkColumnNames);
 
 impl GkColumnNames {
-    pub fn new(names: Box<[Box<str>]>) -> GkRefCounted<Self> {
+    pub fn new(names: Box<[GkCompactStr]>) -> GkRefCounted<Self> {
         Self {
             refs: AtomicU32::new(0),
             names,
@@ -69,9 +70,9 @@ impl GkColumnNames {
 }
 
 impl Deref for GkColumnNames {
-    type Target = [Box<str>];
+    type Target = [GkCompactStr];
     #[inline]
-    fn deref(&self) -> &[Box<str>] {
+    fn deref(&self) -> &[GkCompactStr] {
         &self.names
     }
 }
@@ -1599,7 +1600,7 @@ pub(crate) fn records_from_conn(
 }
 
 fn column_names_of(stmt: &Statement<'_>) -> GkRefCounted<GkColumnNames> {
-    GkColumnNames::new(stmt.column_names().map(Box::from).collect())
+    GkColumnNames::new(stmt.column_names().map(GkCompactStr::new).collect())
 }
 
 fn record_from_row(
