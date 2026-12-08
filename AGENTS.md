@@ -16,6 +16,13 @@ README; rules for working on the code belong here.
 - The toolchain is pinned in `rust-toolchain.toml`. Don't change the pin in an unrelated change.
 - `Cargo.lock` is git-ignored, so every fresh checkout resolves dependencies again.
 
+## Commits
+
+- Never commit `skills/`. It is untracked on purpose and must stay that way, whatever `.gitignore` says and whatever
+  `git status` or `git add -A` suggests. Don't stage it, don't force-add it, and don't mention it in a commit. Check
+  `git status` before committing, unstage `skills/` if it ever appears there, and stage explicit paths instead of the
+  whole tree.
+
 ## Code rules
 
 - No `Mutex`, `RwLock`, `Condvar`, `parking_lot` or `once_cell` on the read or write path. Concurrency uses atomics,
