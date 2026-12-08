@@ -44,6 +44,8 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
 - Dropping the last `GkWriterTx` wakes the receiver at once. An idle writer no longer wakes every 25 ms.
 - Writer batches no longer wait on a timer: a batch is committed when the queue is drained. In non-autocommit mode it is also committed before any message that is not a write or a transaction closure, and a full or 5 ms old batch is still committed while writes keep coming.
 - Writes queued behind a session that is rolled back for being idle now run (unless they waited longer than `busy_timeout`). Before, they all failed with `Timeout`.
+- Faster writes: the writer and a blocked caller spin and yield for a few microseconds before they sleep, with settings per platform (Apple, and all others). The writer's window restarts with every message. This trades CPU for throughput while writes keep coming: about two cores for one thread writing back to back, none when idle.
+- `execute_many` checks and looks up its statement once instead of once per row.
 
 ### Fixed
 - When SQLite rolled a whole batch back (`OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk), later writes of that batch ran outside a transaction, were committed, and were still reported as failed.

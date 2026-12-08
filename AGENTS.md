@@ -44,6 +44,11 @@ README; rules for working on the code belong here.
   Exception: a signature the standard library fixes, such as `std::error::Error::source`, must keep its `dyn`.
   The only `dyn` left is that `source` signature. A closure that must be stored (a hook, the transaction body) goes in
   a type made by `erased_closure!` (`erased.rs`).
+- Order the fields of every struct from the largest to the smallest, so any padding sits at the end. Judge a field by
+  the size of its own type: `&T`, `Box<T>` and counted pointers are pointer-sized, not the size of `T`. Ties may be in
+  any order; keep related fields next to each other. New structs are written ordered, and a struct you touch is
+  reordered in the same change. This applies to the crate, its tests and its benches. The exception is a type whose
+  layout is fixed by attribute, such as a `#[repr(transparent)]` newtype.
 
 ## Layout
 
@@ -56,6 +61,8 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `router.rs`: read and write classification.
 - `queue.rs`: the writer queue (the Treiber channel).
 - `reply.rs`: the reply oneshot (the `adaptif-gatotkaca-utils` oneshot, with pooled nodes).
+- `spin.rs`: how the writer and a blocked caller wait awake before sleeping, with the settings per platform. Measure
+  throughput and CPU use before changing them.
 - `counter.rs`: values, parameters, the write outcome and the commit counter.
 - `thread_options.rs`: `GkThreadOptions`, for the writer thread.
 - `erased.rs`: `erased_closure!`, which stores a closure without a trait object.

@@ -13,6 +13,7 @@ pub mod reader;
 mod refcount;
 pub mod reply;
 pub mod router;
+mod spin;
 pub mod sqltext;
 mod sync_api;
 pub mod thread_options;

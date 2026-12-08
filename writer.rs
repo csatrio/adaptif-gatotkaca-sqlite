@@ -13,13 +13,14 @@ use crate::{
     error::{GkPanicError, GkSqliteErrorEnum},
     queue::{GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx, writer_queue},
     router::{GkTxnVerb, is_explicit_transaction_sql, transaction_verb},
+    spin::{WRITER_WINDOW, wait_awake},
     sqltext::GkSqlText,
     thread_options::GkThreadOptions,
 };
 use adaptif_gatotkaca_utils::GkRefCounted;
 use rusqlite::{
-    Batch, Connection, OpenFlags, Params, Row, Statement, fallible_iterator::FallibleIterator,
-    types::ValueRef,
+    Batch, CachedStatement, Connection, OpenFlags, Params, Row, Statement,
+    fallible_iterator::FallibleIterator, types::ValueRef,
 };
 use smallvec::SmallVec;
 use std::{
@@ -1182,14 +1183,19 @@ fn run_writer_loop(
             Some(msg) => msg,
             None if closing => break,
             None => {
-                // The queue is drained: commit and acknowledge, then sleep until a producer wakes us.
+                // The queue is drained: commit and acknowledge. Then stay awake for the next message, in a window that
+                // starts again after every one, and sleep only when it passes without one.
                 writer.flush();
-                let received = match writer.lease {
+                let received = match (
+                    wait_awake(WRITER_WINDOW, || receiver.try_recv()),
+                    writer.lease,
+                ) {
+                    (Some(msg), _) => Ok(msg),
                     // BRANCH: wake up in time to roll an idle transaction back
-                    Some((_, used)) => {
+                    (None, Some((_, used))) => {
                         receiver.recv_timeout(SESSION_IDLE_LIMIT.saturating_sub(used.elapsed()))
                     }
-                    None => receiver.recv(),
+                    (None, None) => receiver.recv(),
                 };
                 match received {
                     Ok(msg) => msg,
@@ -1354,9 +1360,20 @@ fn execute_write_command(
         }
         GkSqliteWriteCommand::TransactionStatements { statements } => {
             let mut total_rows = 0;
+            // `execute_many` repeats one SQL text: it is checked and looked up once, not once per row.
+            let mut last: Option<(&str, CachedStatement<'_>)> = None;
             for (sql, params) in statements {
-                refuse_transaction_control(sql)?;
-                let mut stmt = conn.prepare_cached(sql)?;
+                let sql: &str = sql;
+                let stmt = match &mut last {
+                    // BRANCH: the very text of the row before
+                    Some((text, stmt)) if std::ptr::eq(*text, sql) => stmt,
+                    _ => {
+                        refuse_transaction_control(sql)?;
+                        // Back to the cache first, where the next lookup may find it.
+                        last = None;
+                        &mut last.insert((sql, conn.prepare_cached(sql)?)).1
+                    }
+                };
                 total_rows += stmt.execute(rusqlite::params_from_iter(params.iter()))?;
             }
             Ok((total_rows, conn.last_insert_rowid()))

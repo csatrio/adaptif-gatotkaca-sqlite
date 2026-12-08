@@ -8,6 +8,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::spin::wait_for_reply;
 use crate::{GkSqliteErrorEnum, GkSqliteRowRecord, GkSqliteWriteOutcome};
 use adaptif_gatotkaca_utils::{
     GkOneshotPool, GkOneshotReceiver, GkOneshotSender, GkTaskThreadWaiter, GkTreiberChannelError,
@@ -116,12 +117,15 @@ impl<T> GkReplyReceiver<T> {
         Ok(self.0.try_recv()?)
     }
 
-    /// Blocks until the value arrives or the sender is dropped. Spins briefly, then parks.
+    /// Blocks until the value arrives or the sender is dropped. Spins and yields for a short window, then parks.
     ///
     /// The sender unparks the calling thread, so a stray unpark token may remain after
     /// return; code that parks the same thread later must tolerate spurious wakeups (as
     /// `std::thread::park` always requires).
-    pub fn wait(self) -> Result<T, GkReplyError> {
+    pub fn wait(mut self) -> Result<T, GkReplyError> {
+        if let Some(reply) = wait_for_reply(|| self.0.try_recv().transpose()) {
+            return Ok(reply?);
+        }
         Ok(with_waiter(|waiter| self.0.recv(waiter))?)
     }
 

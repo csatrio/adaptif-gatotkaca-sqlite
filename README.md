@@ -24,6 +24,10 @@ Callers see a unified connection-like handle (`GkSqliteDb`) with two APIs, a syn
   - Statements use structured command enums (`GkSqliteWriteCommand`, `GkSqliteReadCommand`) rather than arbitrary heap-boxed closures; the closure-based path is `transaction`. The crate stores closures without trait objects. SQL text travels as `GkSqlText`: a `&'static str` is carried without a copy.
   - Replies to the writer protocol use oneshot nodes from a per-thread `GkTreiberPool` (64 per thread and reply type, then the heap).
   - Small parameters (up to 4 arguments) and small strings (up to 24 bytes) use inline stack storage via `GkSqliteParams` (`SmallVec<[GkSqliteValue; 4]>`) and `CompactString` (SSO).
+- **Brief Waiting Before Sleeping**: waking a sleeping thread costs more than a small write, so both ends of the writer queue stay awake for a moment first, spinning and then yielding.
+  - The writer's window restarts with every message, and it sleeps once the window passes without one. A blocked synchronous caller looks for its reply for 20 µs, then sleeps. Futures are polled and never spin.
+  - Writer window: 20 µs, or 5 µs on Apple platforms. Callers awake at once, in the whole process: a quarter of the CPUs (at least one), or one on Apple platforms.
+  - CPU cost: a thread writing back to back keeps about two cores busy (itself and the writer), where sleeping used about one. An idle database uses none. On a single CPU nothing spins. On a busy machine the threads stop yielding, and a caller whose replies keep arriving late stops waiting awake for a while.
 - **Native Query Classification**:
   - Statements are classified directly via SQLite's native `sqlite3_stmt_readonly` on the thread-local reader (`GkSqliteReader`).
   - Non-readonly statements are dropped immediately without entering the compiled statement cache, avoiding statement cache pollution.
@@ -322,24 +326,28 @@ Measured with `--release` on one laptop (Apple M3, 8 logical CPUs, macOS) with o
 
 | Scenario | This crate | rusqlite | Ratio |
 |---|---:|---:|---:|
-| Point reads, 1 thread | 687k reads/s | 706k | 0.97x |
-| Point reads, 4 threads | 2.95M | 2.91M | 1.01x |
-| Point reads, 8 threads | 1.41M | 1.45M | 0.98x |
-| Writes, 1 client, every insert committed and acknowledged | 116k txn/s | 164k | 0.71x |
-| Writes, 4 clients, each acknowledged (rusqlite connections busy-wait for the write lock) | 154k txn/s | 82k | **1.89x** |
-| Mixed, 1 writer + 4 readers: reads | 851k reads/s | 799k | 1.07x |
-| Mixed, 1 writer + 4 readers: writes | 27k writes/s | 45k | 0.59x |
-| Mixed, 1 writer + 1 reader: reads / writes | 201k / 88k | 204k / 129k | 0.99x / 0.68x |
+| Point reads, 1 thread | 683k reads/s | 697k | 0.98x |
+| Point reads, 4 threads | 2.91M | 3.03M | 0.96x |
+| Point reads, 8 threads | 1.44M | 1.44M | 1.00x |
+| Writes, 1 client, every insert committed and acknowledged | 132k txn/s | 164k | 0.81x |
+| Writes, 4 clients, each acknowledged (rusqlite connections busy-wait for the write lock) | 154k txn/s | 71k | **2.16x** |
+| Mixed, 1 writer + 4 readers: reads | 823k reads/s | 837k | 0.98x |
+| Mixed, 1 writer + 4 readers: writes | 27k writes/s | 44k | 0.60x |
+| Mixed, 1 writer + 1 reader: reads / writes | 197k / 111k | 197k / 127k | 1.00x / 0.87x |
 
 What this says:
-- **Reads match plain rusqlite** (within about 3%): routing and classification cost almost nothing, and you get that without managing connections. Reads in the mixed runs are on par too; those figures move by about 10% from one session to another.
-- **Concurrent writers are faster** (1.9x): the writer thread group-commits whatever queued up while it was busy, and callers never fight over the SQLite write lock.
-- **A single in-process writer is slower than calling rusqlite directly** (0.71x), and so is the writer in the mixed runs (0.6x to 0.7x): every write is a handoff to the writer thread and back, and with busy reader threads on every core that wakeup waits for a core. If one thread does all your writing and nothing else competes, direct rusqlite autocommit is faster; what you buy here is that many threads can write and read without locks, plus the async API.
+- **Reads match plain rusqlite** (within about 4%): routing and classification cost almost nothing, and you get that without managing connections. Reads in the mixed runs are on par too; those figures move by about 10% from one session to another.
+- **Concurrent writers are faster** (2.2x): the writer thread group-commits whatever queued up while it was busy, and callers never fight over the SQLite write lock.
+- **A single in-process writer is slower than calling rusqlite directly** (0.81x), and so is the writer when four readers run (0.6x): every write is a handoff to the writer thread and back, and with busy reader threads on every core that wakeup waits for a core. If one thread does all your writing and nothing else competes, direct rusqlite autocommit is faster; what you buy here is that many threads can write and read without locks, plus the async API.
 - Batching 1000 inserts per explicit transaction in rusqlite reaches about 3.0M inserts/s, but those inserts are not individually acknowledged; it is a ceiling, not a like-for-like comparison. Use `execute_many` or `transaction` for that pattern here.
 
 ### Write path
 
-`cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` (1 client, then 4 clients): about 116k and 158k txn/s. SQLite itself dominates the writer. For reference, the engine measured about 91k and 140k txn/s before the 0.2.0 work (single statements no longer run inside a savepoint; replies no longer allocate a channel).
+`cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` (1 client, then 4 clients): about 133k and 160k txn/s.
+
+### Linux
+
+On Linux a sleeping thread takes longer to wake, so waiting awake matters more. In a Linux VM on the same laptop (8 CPUs, database on tmpfs), one client writing back to back went from 31k to 231k txn/s, and statements inside a session or a SQL transaction from 36k to 700k/s. Measure on your own hardware.
 
 ## Tests and benchmarks
 
