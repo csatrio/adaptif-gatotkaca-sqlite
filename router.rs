@@ -22,13 +22,6 @@ const READONLY_CACHE_LIMIT: usize = 4096;
 /// Longest batch whose classification is remembered: a long script is not run often enough to be worth keeping.
 const CACHED_BATCH_LIMIT: usize = 4096;
 
-#[inline]
-fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    s.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-}
-
 /// `sql` without leading whitespace and comments, and without empty statements when `semicolons` is set.
 fn skip_blank(mut sql: &str, semicolons: bool) -> &str {
     loop {
@@ -104,22 +97,183 @@ pub fn is_explicit_transaction_sql(sql: &str) -> bool {
     transaction_verb(sql).is_some()
 }
 
-/// Returns true if the statement is a PRAGMA that mutates database or WAL state.
-pub fn is_state_modifying_pragma(sql: &str) -> bool {
-    let statement = from_first_keyword(sql);
-    // BRANCH: not a PRAGMA at all
-    if !starts_with_ignore_ascii_case(statement, "PRAGMA") {
-        return false;
+// ============================================================================
+// Connection Statements
+// ============================================================================
+
+// A rusqlite program has one connection in autocommit mode. Here the writer wraps its writes in a transaction and the
+// readers are other connections, so statements about the connection itself need care.
+
+/// PRAGMAs that answer about the schema or the file, with or without an argument: any connection will do.
+const SCHEMA_PRAGMAS: [&str; 10] = [
+    "table_info",
+    "table_xinfo",
+    "table_list",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "foreign_key_list",
+    "foreign_key_check",
+    "integrity_check",
+    "quick_check",
+];
+
+/// PRAGMAs that do something even without a value.
+const ACTION_PRAGMAS: [&str; 4] = [
+    "wal_checkpoint",
+    "optimize",
+    "incremental_vacuum",
+    "shrink_memory",
+];
+
+/// PRAGMAs whose value is the writer connection's, so that reading them asks the writer too.
+const WRITER_PRAGMAS: [&str; 9] = [
+    "journal_mode",
+    "synchronous",
+    "user_version",
+    "foreign_keys",
+    "recursive_triggers",
+    "defer_foreign_keys",
+    "ignore_check_constraints",
+    "locking_mode",
+    "database_list",
+];
+
+/// PRAGMAs that SQLite refuses or silently ignores inside a transaction.
+const AUTOCOMMIT_PRAGMAS: [&str; 6] = [
+    "journal_mode",
+    "synchronous",
+    "foreign_keys",
+    "temp_store",
+    "page_size",
+    "auto_vacuum",
+];
+
+/// `PRAGMA [schema.]name`, followed or not by `= value` or `(value)`.
+struct GkPragma<'a> {
+    name: &'a str,
+    has_value: bool,
+}
+
+impl GkPragma<'_> {
+    fn is_one_of(&self, names: &[&str]) -> bool {
+        names
+            .iter()
+            .any(|name| self.name.eq_ignore_ascii_case(name))
     }
-    let rest = statement["PRAGMA".len()..].trim_start();
-    [
-        "JOURNAL_MODE",
-        "SYNCHRONOUS",
-        "WAL_CHECKPOINT",
-        "USER_VERSION",
-    ]
-    .iter()
-    .any(|kw| starts_with_ignore_ascii_case(rest, kw))
+
+    /// Whether running it changes the connection or the database.
+    fn changes_something(&self) -> bool {
+        !self.is_one_of(&SCHEMA_PRAGMAS) && (self.has_value || self.is_one_of(&ACTION_PRAGMAS))
+    }
+}
+
+/// One identifier, bare or quoted, and what follows it.
+fn split_name(sql: &str) -> (&str, &str) {
+    let close = match sql.as_bytes().first() {
+        Some(b'"') => '"',
+        Some(b'`') => '`',
+        Some(b'\'') => '\'',
+        Some(b'[') => ']',
+        _ => {
+            let end = sql
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(sql.len());
+            return sql.split_at(end);
+        }
+    };
+    sql[1..].split_once(close).unwrap_or(("", sql))
+}
+
+fn parse_pragma(sql: &str) -> Option<GkPragma<'_>> {
+    let (word, rest) = split_word(from_first_keyword(sql));
+    if !word.eq_ignore_ascii_case("PRAGMA") {
+        return None;
+    }
+    let (mut name, mut rest) = split_name(skip_blank(rest, false));
+    rest = skip_blank(rest, false);
+    // BRANCH: what came first was the schema's name
+    if let Some(qualified) = rest.strip_prefix('.') {
+        (name, rest) = split_name(skip_blank(qualified, false));
+        rest = skip_blank(rest, false);
+    }
+    Some(GkPragma {
+        name,
+        has_value: rest.starts_with(['=', '(']),
+    })
+}
+
+/// Whether the statement starts with one of these keywords.
+fn starts_with_keyword(sql: &str, keywords: &[&str]) -> bool {
+    let word = split_word(from_first_keyword(sql)).0;
+    keywords.iter().any(|k| word.eq_ignore_ascii_case(k))
+}
+
+/// Whether one of these words is anywhere in the text, strings and comments included.
+fn mentions(sql: &str, words: &[&str]) -> bool {
+    sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|word| words.iter().any(|w| word.eq_ignore_ascii_case(w)))
+}
+
+/// Returns true if the statement is a PRAGMA that belongs to the writer connection: one that sets or does something,
+/// or reads a setting of the writer.
+pub fn is_state_modifying_pragma(sql: &str) -> bool {
+    parse_pragma(sql).is_some_and(|p| p.changes_something() || p.is_one_of(&WRITER_PRAGMAS))
+}
+
+/// Whether the statement goes to the writer whatever SQLite says about it being read-only. (SQLite calls `ATTACH`
+/// read-only, and applies some PRAGMAs while it prepares them: neither may reach a reader.)
+pub(crate) fn belongs_to_writer(sql: &str) -> bool {
+    is_explicit_transaction_sql(sql)
+        || is_state_modifying_pragma(sql)
+        || starts_with_keyword(sql, &["ATTACH", "DETACH", "VACUUM"])
+}
+
+/// [`belongs_to_writer`] for a batch, judged by the words in it.
+pub(crate) fn batch_belongs_to_writer(sql: &str) -> bool {
+    mentions(sql, &["PRAGMA", "ATTACH", "DETACH", "VACUUM"])
+}
+
+/// Whether the statement, or batch, may change the journal mode. A lone read of it does not.
+pub(crate) fn may_change_journal_mode(sql: &str) -> bool {
+    mentions(sql, &["journal_mode"])
+        && !parse_pragma(sql)
+            .is_some_and(|p| p.name.eq_ignore_ascii_case("journal_mode") && !p.has_value)
+}
+
+/// Whether the statement must run outside a transaction to work as it does on a plain connection.
+pub(crate) fn needs_autocommit(sql: &str) -> bool {
+    if let Some(p) = parse_pragma(sql) {
+        return p.name.eq_ignore_ascii_case("wal_checkpoint")
+            || (p.has_value && p.is_one_of(&AUTOCOMMIT_PRAGMAS));
+    }
+    starts_with_keyword(sql, &["ATTACH", "DETACH", "VACUUM"])
+}
+
+/// What the statement's text says about it, before SQLite is asked: `Some(true)` it changes something, `Some(false)`
+/// it is a PRAGMA that only reads. `None`: ask SQLite.
+pub(crate) fn changes_by_text(sql: &str) -> Option<bool> {
+    if let Some(p) = parse_pragma(sql) {
+        return Some(p.changes_something());
+    }
+    starts_with_keyword(sql, &["ATTACH", "DETACH", "VACUUM"]).then_some(true)
+}
+
+/// Whether the statement is a PRAGMA.
+pub(crate) fn is_pragma(sql: &str) -> bool {
+    parse_pragma(sql).is_some()
+}
+
+/// Whether the statement gives the writer connection something the readers will not have: an attached database or a
+/// temporary object.
+pub(crate) fn creates_private_schema(sql: &str) -> bool {
+    starts_with_keyword(sql, &["ATTACH"])
+        || (starts_with_keyword(sql, &["CREATE"]) && mentions(sql, &["TEMP", "TEMPORARY"]))
+}
+
+/// [`creates_private_schema`] for a batch, judged by the words in it.
+pub(crate) fn batch_may_create_private_schema(sql: &str) -> bool {
+    mentions(sql, &["ATTACH", "TEMP", "TEMPORARY"])
 }
 
 /// Returns the cached classification for `sql` on this thread, if it was classified before.
@@ -137,8 +291,8 @@ pub fn cached_readonly(sql: &str) -> Option<bool> {
 /// answer per thread. Parses with `conn.prepare()` (not the statement cache) so write statements
 /// never occupy a slot in the reader's compiled-statement cache.
 pub fn is_readonly_statement(conn: &Connection, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
-    // BRANCH: Transaction control and state-modifying PRAGMAs go to the writer, whatever SQLite calls them
-    if is_explicit_transaction_sql(sql) || is_state_modifying_pragma(sql) {
+    // BRANCH: Transaction control and statements about the connection go to the writer, whatever SQLite calls them
+    if belongs_to_writer(sql) {
         return Ok(false);
     }
 
@@ -164,7 +318,8 @@ fn remember_readonly(sql: &str, readonly: bool) {
 }
 
 /// Classifies an entire batch of statements.
-/// If any statement in the batch is non-readonly, returns false (route entire batch to writer).
+/// If any statement in the batch is non-readonly, returns false (route entire batch to writer). So does a batch that
+/// mentions `PRAGMA`, `ATTACH`, `DETACH` or `VACUUM`, without a look at it: preparing some PRAGMAs applies them.
 ///
 /// SQLite splits the batch, so semicolons in strings, comments and trigger bodies do not.
 pub fn is_readonly_batch(conn: &Connection, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
@@ -172,18 +327,53 @@ pub fn is_readonly_batch(conn: &Connection, sql: &str) -> Result<bool, GkSqliteE
     if let Some(readonly) = cached_readonly(sql) {
         return Ok(readonly);
     }
+    let mut readonly = !batch_belongs_to_writer(sql);
     let mut statements = Batch::new(conn, sql);
-    let mut readonly = true;
     // Stops at the first write: a later statement may need what an earlier one creates.
     while readonly && let Some(statement) = statements.next()? {
         let text = statement.expanded_sql().unwrap_or_default();
-        readonly = !is_explicit_transaction_sql(&text)
-            && !is_state_modifying_pragma(&text)
-            && statement.readonly();
+        readonly = !is_explicit_transaction_sql(&text) && statement.readonly();
     }
     // BRANCH: short enough to keep
     if sql.len() <= CACHED_BATCH_LIMIT {
         remember_readonly(sql, readonly);
     }
     Ok(readonly)
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pragma_is_read_with_its_schema_quotes_and_comments() {
+        for sql in [
+            "PRAGMA foreign_keys=OFF",
+            " ;/* a */ pragma\n main . foreign_keys ( 0 )",
+            "PRAGMA \"main\".[foreign_keys] = 0",
+        ] {
+            assert!(
+                is_state_modifying_pragma(sql) && needs_autocommit(sql),
+                "{sql}"
+            );
+        }
+        assert!(!is_state_modifying_pragma("PRAGMA table_info(t)"));
+        assert!(!is_state_modifying_pragma("PRAGMA cache_size"));
+        assert!(is_state_modifying_pragma("PRAGMA cache_size=1"));
+        assert!(!needs_autocommit("PRAGMA user_version=1"));
+        assert!(!is_pragma("SELECT 'PRAGMA foreign_keys=0'"));
+    }
+
+    #[test]
+    fn only_setting_the_journal_mode_may_change_it() {
+        assert!(!may_change_journal_mode("PRAGMA journal_mode;"));
+        assert!(may_change_journal_mode("PRAGMA journal_mode=DELETE"));
+        assert!(may_change_journal_mode(
+            "PRAGMA foreign_keys=0; PRAGMA journal_mode=DELETE"
+        ));
+    }
 }

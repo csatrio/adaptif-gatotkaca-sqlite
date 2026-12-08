@@ -147,9 +147,7 @@ impl GkSqliteDb {
         if let Err(e) = self.require_readonly(&sql) {
             return GkSqliteFuture::ready(Err(e));
         }
-        self.read(|conn| {
-            reader::query_row(conn, &sql, rusqlite::params_from_iter(params.iter()), f)
-        })
+        self.read(|conn| reader::query_row_bound(conn, &sql, &params, f))
     }
 
     /// Async multi-row query. The statement must be read-only.
@@ -169,9 +167,7 @@ impl GkSqliteDb {
         if let Err(e) = self.require_readonly(&sql) {
             return GkSqliteFuture::ready(Err(e));
         }
-        self.read(|conn| {
-            reader::query_map(conn, &sql, rusqlite::params_from_iter(params.iter()), f)
-        })
+        self.read(|conn| reader::query_map_bound(conn, &sql, &params, f))
     }
 
     /// Async query returning concrete row records. Read-only statements run on the calling thread; a
@@ -190,9 +186,7 @@ impl GkSqliteDb {
         };
         // BRANCH: read-only statement runs on a reader
         if readonly {
-            return self.read(|conn| {
-                records_from_conn(conn, &sql, rusqlite::params_from_iter(params.iter()))
-            });
+            return self.read(|conn| records_from_conn(conn, &sql, &params));
         }
         let cmd = GkSqliteReadCommand::QueryAll { sql, params };
         let caller = GkCallerId::current();

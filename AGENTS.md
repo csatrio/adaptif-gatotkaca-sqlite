@@ -41,6 +41,11 @@ README; rules for working on the code belong here.
 - A closure passed to `transaction`, `read` or the `*_async` methods must not call back into the same
   `GkSqliteDb`, and a row callback must not read from it again. Writer-side closures use the `conn` they receive.
 - A write error is final. Don't add retries to the write path. The crate never retries reads itself.
+- `rusqlite` is not pinned, on purpose: the requirement has a floor and no ceiling (`>=`), so the latest release is
+  used. Don't add a ceiling or pin it. When a new release breaks the build, fix the code and raise the floor.
+- The writer wraps writes in a transaction and the readers are other connections. A statement about the connection
+  itself (`PRAGMA`, `ATTACH`, `VACUUM`) is routed by its text (`router.rs`) and must not be prepared on a reader.
+  Add a case to `tests/test_parity.rs` when you change that.
 - The statement cache holds 256 statements per connection (`STATEMENT_CACHE_CAPACITY`). rusqlite's default of 16
   thrashes; don't lower it.
 - The public API is a compatibility surface. Crate-defined public types carry the `Gk` prefix. `tests/api_surface.rs`

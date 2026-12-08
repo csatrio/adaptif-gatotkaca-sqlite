@@ -3,7 +3,7 @@ name = "adaptif-gatotkaca-sqlite"
 description = "SQLite engine: lock-free thread-local readers, one writer thread, session routing"
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.93"
 authors = ["PT Adaptif Sinergi Dinamis"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
@@ -18,7 +18,8 @@ crossbeam-utils = "0.8.23"
 adaptif-gatotkaca-utils = "0.18.1"
 compact_str = "0.10.0"
 log = { version = "0.4.35", features = ["release_max_level_info"] }
-rusqlite = { version = "0.42.0", features = ["bundled"] }
+# Not pinned on purpose: always the latest rusqlite. (crates.io refuses "*", so this is a floor with no ceiling.)
+rusqlite = { version = ">=0.43", features = ["bundled"] }
 smallvec = "1.16.5"
 
 [dev-dependencies]
@@ -42,6 +43,10 @@ path = "tests/api_surface.rs"
 [[test]]
 name = "sqlite_features"
 path = "tests/test_sqlite_features.rs"
+
+[[test]]
+name = "sqlite_parity"
+path = "tests/test_parity.rs"
 
 [[test]]
 name = "sqlite_pragma"

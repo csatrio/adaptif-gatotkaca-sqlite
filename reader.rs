@@ -4,8 +4,9 @@
 
 use crate::SqliteFastU64Map;
 use crate::config::GkConnectionOptions;
+use crate::counter::GkSqliteParams;
 use crate::error::{GkPanicError, GkSqliteErrorEnum};
-use rusqlite::{Connection, OpenFlags, Params, Row};
+use rusqlite::{Connection, OpenFlags, Params, Row, Rows};
 use std::{cell::RefCell, collections::hash_map::Entry};
 
 // ============================================================================
@@ -120,13 +121,7 @@ where
     F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
 {
     let mut stmt = conn.prepare_cached(sql)?;
-    let mut rows = stmt.query(params)?;
-    let Some(row) = rows.next()? else {
-        return Err(GkSqliteErrorEnum::SqliteError(
-            rusqlite::Error::QueryReturnedNoRows,
-        ));
-    };
-    Ok(f(row)?)
+    first_row(stmt.query(params)?, f)
 }
 
 /// Executes a query mapping over all rows into a vector.
@@ -135,17 +130,59 @@ pub fn query_map<T, P, F>(
     conn: &Connection,
     sql: &str,
     params: P,
-    mut f: F,
+    f: F,
 ) -> Result<Vec<T>, GkSqliteErrorEnum>
 where
     P: Params,
     F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
 {
     let mut stmt = conn.prepare_cached(sql)?;
-    let mut rows = stmt.query(params)?;
+    all_rows(stmt.query(params)?, f)
+}
+
+/// [`query_row`] with this crate's parameters, which may be named.
+pub(crate) fn query_row_bound<T>(
+    conn: &Connection,
+    sql: &str,
+    params: &GkSqliteParams,
+    f: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<T, GkSqliteErrorEnum> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let bound = params.bound_to(&stmt)?;
+    first_row(stmt.query(bound)?, f)
+}
+
+/// [`query_map`] with this crate's parameters, which may be named.
+pub(crate) fn query_map_bound<T>(
+    conn: &Connection,
+    sql: &str,
+    params: &GkSqliteParams,
+    f: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, GkSqliteErrorEnum> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let bound = params.bound_to(&stmt)?;
+    all_rows(stmt.query(bound)?, f)
+}
+
+fn first_row<T>(
+    mut rows: Rows<'_>,
+    f: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<T, GkSqliteErrorEnum> {
+    let Some(row) = rows.next()? else {
+        return Err(GkSqliteErrorEnum::SqliteError(
+            rusqlite::Error::QueryReturnedNoRows,
+        ));
+    };
+    Ok(f(row)?)
+}
+
+fn all_rows<T>(
+    mut rows: Rows<'_>,
+    mut f: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, GkSqliteErrorEnum> {
     let mut results = Vec::new();
-    while let Some(r) = rows.next()? {
-        results.push(f(r)?);
+    while let Some(row) = rows.next()? {
+        results.push(f(row)?);
     }
     Ok(results)
 }

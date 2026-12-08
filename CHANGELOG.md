@@ -12,6 +12,12 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
 - `read` and the read-only `*_async` calls run on the calling thread before they return, as `GkReadMode::Inline` (the default) did. Their closures no longer need `Send + 'static`. To keep a long read off an async runtime's threads, wrap it in the runtime's blocking call.
 - `GkChannelKind`, `GkSqliteConfig::writer_channel`, the builder's `writer_channel`, `GkWriterQueueConfig::kind` / `with_kind` and the `kind()` methods of `GkWriterTx` / `GkWriterRx` are gone: there is one writer channel.
 - The `treiber-channel` feature is gone, so the crate has no Cargo features. A manifest that names it must drop it.
+- The minimum Rust version is 1.93 (was 1.89).
+- `rusqlite`, which the crate re-exports, is `>=0.43` with no upper bound (was `0.42`): the latest release is used.
+- `GkSqliteParams` has a second, private field for parameter names: build it with a conversion or `new`, not `GkSqliteParams(..)`.
+- `execute_insert` and `session_execute_insert` return `StatementChangedRows(0)` when nothing was inserted. Before, they returned the rowid of an earlier insert, possibly another caller's.
+- `PRAGMA` statements that set or do something, and reads of the writer's own settings (`foreign_keys` among them), run on the writer. `query_row_async` and `query_map_async` refuse them.
+- `open` rejects an empty path and private in-memory URIs: every connection got a database of its own.
 - `GkThreadOptions::on_start` / `on_stop` take the closure itself instead of an `Arc` of it, and `thread_options::GkThreadHook` is gone.
 - `GkSqliteMsg::TransactionClosure` carries a `GkTransactionBody` (build it with `GkTransactionBody::new`) instead of a boxed closure.
 - `Arc` is replaced by intrusive reference counting: a shared type counts its own owners and is held as `GkRefCounted<T>` (re-exported from the crate root).
@@ -36,6 +42,8 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
 - A `:memory:` database uses SQLite's `memdb` VFS instead of a shared cache: a read waits for the write in progress (an open session included) up to `busy_timeout`, and the database is limited to 1 GiB (SQLite's default for `memdb`).
 
 ### Added
+- Named parameters (`GkSqliteParams::named`, `gk_named_params!`), `gk_params!`, tuples of up to 16 values, and conversions from `bool`, the smaller integers, `f32`, `&[u8]`, `Cow<str>`, `Box<str>` and `rusqlite::types::Value`. `GkSqliteValue::from_to_sql` takes anything rusqlite can bind.
+- `GkOptionalExtension`: `.optional()` on a query result.
 - `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT` and `RELEASE` work through `execute`, `execute_batch`, `execute_async` and the `session_execute` methods, with SQLite's meaning. A transaction opened this way belongs to the thread that opened it; `GkSqliteDb::in_transaction` tells whether the calling thread holds one.
 - A panic in a `transaction` closure or in the `on_connection_open` hook is caught and returned as `Panic(GkPanicError)`, a one-byte code. A panicking closure no longer stops the writer. (Under `panic = "abort"` the process still ends.)
 - Polling a completed `GkSqliteFuture` returns `Panic(GkPanicError::FUTURE_POLLED_AGAIN)`, and a call from a thread-local destructor returns `Panic(GkPanicError::THREAD_EXITING)`, instead of panicking. A writer thread name with a NUL byte is an error.
@@ -50,6 +58,12 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
 - `execute_many` checks and looks up its statement once instead of once per row.
 
 ### Fixed
+- `VACUUM`, `PRAGMA journal_mode`, `PRAGMA synchronous` and `PRAGMA wal_checkpoint` failed, because they ran inside the writer's transaction.
+- `PRAGMA foreign_keys = OFF` did nothing, and `PRAGMA recursive_triggers = ON` and other settings changed a reader instead of the writer. All reported success. Classifying a batch could also turn off a reader's `query_only`.
+- `ATTACH` attached the database to one reader only, and temporary tables could not be written or read.
+- After `ALTER TABLE`, `query_records` and the writer's rows kept the cached statement's old columns, silently leaving new ones out.
+- On a `:memory:` database, `session_query_row` and `session_query_map` could fail with `database is locked`.
+- A write or session queued behind a busy transaction was answered with `Timeout` only when that transaction ended, long after `busy_timeout`.
 - When SQLite rolled a whole batch back (`OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk), later writes of that batch ran outside a transaction, were committed, and were still reported as failed.
 - The same inside a session: later session statements were committed on their own. The session now ends.
 - `INSERT ... RETURNING` and other writes sent through `query_*` while a session was open ran inside the session's transaction, so its rollback undid them after they had been reported as done. They now wait for the session, like `execute`. A session's own statements must use the `session_*` methods.

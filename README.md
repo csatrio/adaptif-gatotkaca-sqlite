@@ -54,7 +54,9 @@ Add `adaptif-gatotkaca-sqlite` to your `Cargo.toml`:
 adaptif-gatotkaca-sqlite = "0.3"
 ```
 
-SQLite is bundled (`rusqlite` with the `bundled` feature), so no system library is needed.
+SQLite is bundled (`rusqlite` with the `bundled` feature), so no system library is needed. The minimum Rust version is 1.93.
+
+The `rusqlite` dependency has no upper bound (`>=0.43`): the crate builds against the latest release, which it re-exports as `adaptif_gatotkaca_sqlite::rusqlite`. A breaking `rusqlite` release can therefore break your build until this crate catches up; your `Cargo.lock` keeps the version you have until you update it.
 
 ### Basic Usage
 
@@ -103,11 +105,12 @@ fn main() -> Result<(), GkSqliteErrorEnum> {
 Parameters accept:
 
 - `()` for none,
-- tuples of up to several values, such as `("alice", 3)`,
-- arrays or slices of values,
-- `Option<T>` for a nullable value.
+- tuples of up to 16 values, such as `("alice", 3)`,
+- `gk_params![..]` for any number of values of mixed types, as rusqlite's `params!`,
+- `gk_named_params! { ":id": 1, ":name": "ann" }` to bind by name, as rusqlite's `named_params!`,
+- arrays, slices, `Vec<GkSqliteValue>` or anything collected into `GkSqliteParams`.
 
-Values convert from `i64`, `i32`, `usize`, `f64`, `&str`, `String`, `Vec<u8>` and `Option<T>`.
+Values convert from `bool`, the integer types up to `i64` and `u32` (and `isize`, `usize`), `f32`, `f64`, text (`&str`, `String`, `Cow<str>`, `Box<str>`), bytes (`Vec<u8>`, `&[u8]`, `&[u8; N]`), `rusqlite::types::Value` and `Option<T>` for a nullable one. For anything else rusqlite can bind, such as the types of its `chrono` or `uuid` features, use `GkSqliteValue::from_to_sql(&value)?`.
 
 ### Sync API
 
@@ -135,6 +138,16 @@ Reads run on the calling thread:
 - `query_records(sql, params)` returns `GkSqliteRowRecord` values, which hold the columns without a closure.
 
 `INSERT ... RETURNING` works with `query_row` and `query_records` and is routed to the writer.
+
+For a row that may not be there, add `GkOptionalExtension` and call `.optional()`, as with rusqlite:
+
+```rust
+use adaptif_gatotkaca_sqlite::GkOptionalExtension;
+
+let id: Option<i64> = db.query_row("SELECT id FROM users WHERE name = ?1", ("zoe",), |r| r.get(0)).optional()?;
+```
+
+`execute_insert` returns the new rowid. A statement that inserts nothing, such as `INSERT OR IGNORE` on a duplicate, is `StatementChangedRows(0)`.
 
 A row callback must not read from the database again on the same thread: it gets an `InvalidInput` error. Collect the rows first, then query.
 
@@ -204,7 +217,17 @@ let outcome = db.end_session(session, true)?;   // true = commit, false = roll b
 
 A session is a transaction held by an id instead of a thread: any thread, or any async task, that has the id may use it. `COMMIT` or `ROLLBACK` sent through `session_execute` ends it.
 
-Writes that arrive while a session is open queue behind it, including `INSERT ... RETURNING` through `query_*`. A `transaction`, `set_autocommit_mode` or `checkpoint` does not queue: it fails with `Timeout` at once. So use the `session_*` methods for the session's own statements: a plain write from the thread that holds the session waits for it, and fails when the session is rolled back as idle. Keep sessions short. Plain `query_*` calls do not see a session's uncommitted writes; use `session_query_*`. A session ends by itself, with a rollback, when it is idle for 15 s, when SQLite rolls its transaction back (for example `INSERT OR ROLLBACK`), or when the database is dropped or closed.
+Writes that arrive while a session is open queue behind it, including `INSERT ... RETURNING` through `query_*`, and fail with `Timeout` after `busy_timeout`. A `transaction`, `set_autocommit_mode` or `checkpoint` does not queue: it fails with `Timeout` at once. So use the `session_*` methods for the session's own statements: a plain write from the thread that holds the session waits for it, and times out. Keep sessions short. Plain `query_*` calls do not see a session's uncommitted writes; use `session_query_*`. A session ends by itself, with a rollback, when it is idle for 15 s, when SQLite rolls its transaction back (for example `INSERT OR ROLLBACK`), or when the database is dropped or closed.
+
+### Coming from rusqlite
+
+A `rusqlite` program has one connection. Here there is a writer connection and a reader connection per reading thread, and the crate routes each statement:
+
+- **Statements about the connection** work as usual: `PRAGMA name = value`, `VACUUM`, `ATTACH`, `DETACH` run on the writer, outside any transaction where SQLite needs that. A batch holding one that cannot run in a transaction runs as SQLite runs a script, not atomically. A PRAGMA set this way does not change the readers: set theirs with `reader_pragmas` or `on_connection_open`.
+- **Attached databases and temporary tables** made with `execute`, `execute_batch` or a session live on the writer connection. Reading them works, but those reads run on the writer, one at a time, and wait for an open transaction. `query_row_async` and `query_map_async` refuse them (use `query_records_async`), and `read` cannot see them. To attach a database for every connection, so that reads stay parallel, do it in `on_connection_open`. Two limits: a temporary table made inside a `transaction` closure is reachable only from closures, and a temporary table with the name of a real one is not what plain reads see.
+- **Leaving WAL** (`PRAGMA journal_mode = DELETE`) needs every other connection closed, so it fails once other threads have read. Set `writer_pragmas.journal_mode` when opening instead.
+- **Everything else on `Connection`** (prepared statements, `query_one`, blobs, backup, interrupt handles, savepoint guards) is reachable through `read(|conn| ..)` for reading and `transaction(|conn| ..)` for writing. Register functions, collations, hooks and extensions in `on_connection_open`, which runs on every connection. For rusqlite's optional features, name it in your own manifest with the features you want: `rusqlite = { version = ">=0.43", features = ["functions"] }`.
+- **Not available:** opening a database read-only or with other open flags, and an empty path or a private in-memory URI (each connection would get its own database).
 
 ### Checklist when adding it to a project
 
@@ -244,7 +267,7 @@ Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`. `open`
 |---|---|---|
 | `busy_timeout` | 5 s | SQLite busy timeout on every connection; also bounds how long queued sessions wait. |
 | `autocommit_mode` | `true` | Group-commit each drained batch (`false` also puts transaction closures into the batch; a batch ends when the queue is empty, at `max_batch`, or after 5 ms). |
-| `writer_queue_size` | 1024 | The writer queue is `GkTreiberChannel` from `adaptif-gatotkaca-utils`: one sender per producing thread (created on its first write), FIFO per producer. The size is a bound **per producing thread** (about 237 KiB of preallocated slab per thread at 1024 messages (`GkSqliteMsg` is 224 bytes); lower it for many producer threads). |
+| `writer_queue_size` | 1024 | The writer queue is `GkTreiberChannel` from `adaptif-gatotkaca-utils`: one sender per producing thread (created on its first write), FIFO per producer. The size is a bound **per producing thread** (about 253 KiB of preallocated slab per thread at 1024 messages (`GkSqliteMsg` is 240 bytes); lower it for many producer threads). |
 | `writer_pragmas` | WAL, `synchronous=NORMAL` | `GkSqlitePragmas`: typed `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint`, `journal_size_limit`, `foreign_keys`, `locking_mode`, `query_only`, plus validated `extra` name/value pairs. Values are validated because `PRAGMA` text cannot bind parameters. |
 | `reader_pragmas` | `query_only`, 256 MB mmap, 64 MB cache | `GkSqlitePragmas::reader_low_memory()` for small footprints. |
 | `writer_thread` | `sqlite-writer-0` | `GkThreadOptions`: name prefix, stack size, `on_start`/`on_stop` hooks (pin cores there; the crate has no affinity dependency). |
@@ -300,7 +323,7 @@ Reader connections are thread-local and opened on a thread's first read, so ever
 | `TransactionAborted` | this thread's transaction was rolled back without its asking |
 | `Panic(GkPanicError)` | something panicked or would have; the one-byte code says what (transaction closure, connection hook, future polled again, thread exiting) |
 | `Timeout` | a wait exceeded its limit |
-| `NotAutocommit` | the operation needs autocommit mode |
+| `NotAutocommit` | a `read` closure left its reader inside a transaction |
 | `InvalidInput(&str)` | bad input, such as an invalid config |
 
 A write error is final for that statement: the crate does not retry it, and neither should your code. The reader path never retries on its own either. Reads have no side effects, so you can retry them yourself if you want.
@@ -359,6 +382,7 @@ All tests live in `tests/`; every Rust file is an explicit `[[test]]` target (`a
 | `sqlite_bench_write_path` | `tests/bench_write_path.rs` | write-path measurement; an in-tests bench, `#[ignore]`d: `cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` |
 | `sqlite_api_surface` | `tests/api_surface.rs` | compile test: every public path of this crate (including `FastU64Map` from `adaptif-gatotkaca-utils`) still resolves |
 | `sqlite_features` | `tests/test_sqlite_features.rs` | writer channel, pragmas, connection hook, writer thread options, async API, session and batch regressions |
+| `sqlite_parity` | `tests/test_parity.rs` | what a `rusqlite` program expects: connection statements, attached and temporary tables, parameters, rows |
 | `sqlite_pragma` / `sqlite_reply` / `sqlite_queue` | `tests/test_{pragma,reply,queue}.rs` | the pragma, reply-oneshot and writer-queue modules |
 | `sqlite_bench_vs_rusqlite` | `tests/bench_vs_rusqlite.rs` | this crate vs plain rusqlite: reads, single and multi-client writes, mixed load (`--ignored --nocapture`) |
 

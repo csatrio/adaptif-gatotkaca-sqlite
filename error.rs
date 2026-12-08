@@ -24,6 +24,22 @@ pub enum GkSqliteErrorEnum {
 
 pub type GkSqliteError = GkSqliteErrorEnum;
 
+/// `optional()` on a result of this crate, as rusqlite's `OptionalExtension` gives on one of its own: no row becomes
+/// `Ok(None)`.
+pub trait GkOptionalExtension<T> {
+    fn optional(self) -> Result<Option<T>, GkSqliteErrorEnum>;
+}
+
+impl<T> GkOptionalExtension<T> for Result<T, GkSqliteErrorEnum> {
+    fn optional(self) -> Result<Option<T>, GkSqliteErrorEnum> {
+        match self {
+            Ok(value) => Ok(Some(value)),
+            Err(GkSqliteErrorEnum::SqliteError(rusqlite::Error::QueryReturnedNoRows)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// Where a panic was caught or avoided: one byte, no allocation. The panic's own message went to the panic hook.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -44,3 +44,17 @@ fn public_paths_used_by_the_python_glue_resolve() {
     assert!(sv.is_empty());
     assert!(!rusqlite::version().is_empty());
 }
+
+#[test]
+fn the_parameter_and_optional_helpers_resolve() {
+    use adaptif_gatotkaca_sqlite::{GkOptionalExtension, gk_named_params, gk_params};
+
+    assert!(gk_params![].is_empty() && gk_named_params! {}.is_empty());
+    assert_eq!(gk_params![1, "two"].len(), 2);
+    assert_eq!(
+        gk_named_params! { ":a": true },
+        GkSqliteParams::named([(":a", 1.into())])
+    );
+    let missing: Result<(), GkSqliteErrorEnum> = Err(rusqlite::Error::QueryReturnedNoRows.into());
+    assert!(missing.optional().is_ok_and(|row| row.is_none()));
+}

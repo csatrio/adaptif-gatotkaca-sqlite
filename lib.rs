@@ -24,7 +24,7 @@ pub use async_api::GkSqliteFuture;
 pub use config::*;
 pub use counter::*;
 pub use crossbeam_utils;
-pub use error::{GkPanicError, GkSqliteError, GkSqliteErrorEnum};
+pub use error::{GkOptionalExtension, GkPanicError, GkSqliteError, GkSqliteErrorEnum};
 pub use pragma::GkSqlitePragmas;
 pub use queue::GkQueueError;
 pub use reader::{GkSqliteReader, query_map, query_row};
@@ -87,6 +87,16 @@ impl GkSqliteDb {
         config: GkSqliteConfig,
     ) -> Result<GkRefCounted<Self>, GkSqliteErrorEnum> {
         config.validate()?;
+        // BRANCH: SQLite would give the writer and every reader a database of its own
+        if path.is_empty()
+            || (path.starts_with("file:")
+                && (path.starts_with("file::memory:") || path.contains("mode=memory"))
+                && !path.contains("cache=shared"))
+        {
+            return Err(GkSqliteErrorEnum::InvalidInput(
+                "the path gives every connection a database of its own; use \":memory:\"",
+            ));
+        }
         let id = DB_COUNTER.fetch_add(1, Ordering::Relaxed);
         let normalized_path: Box<str> = if path == ":memory:" {
             // The `memdb` VFS shares one database between connections, with ordinary locks that wait out
@@ -166,7 +176,31 @@ impl GkSqliteDb {
             // Transaction-control SQL is never cached as classified, so this is safe to short-circuit.
             return Ok(readonly);
         }
-        self.with_reader(|conn| router::is_readonly_statement(conn, sql))
+        // BRANCH: the text alone says so: no reader is needed, or opened
+        if router::belongs_to_writer(sql) {
+            self.make_way_for(sql);
+            return Ok(false);
+        }
+        self.on_reader_or_writer(|conn| router::is_readonly_statement(conn, sql))
+    }
+
+    /// Leaving WAL needs every other connection closed, and this thread's reader is the one that can be.
+    fn make_way_for(&self, sql: &str) {
+        if router::may_change_journal_mode(sql) {
+            GkSqliteReader::close_thread_reader(self.id);
+        }
+    }
+
+    /// Asks this thread's reader whether SQL is read-only. When it cannot prepare it but the writer connection has
+    /// attached databases or temporary objects, the SQL goes to the writer, which can tell.
+    fn on_reader_or_writer(
+        &self,
+        classify: impl FnOnce(&rusqlite::Connection) -> Result<bool, GkSqliteErrorEnum>,
+    ) -> Result<bool, GkSqliteErrorEnum> {
+        match self.with_reader(classify) {
+            Err(GkSqliteErrorEnum::SqliteError(_)) if self.writer.has_private_schema() => Ok(false),
+            result => result,
+        }
     }
 
     /// `execute` of a read-only statement: it runs on this thread's reader and changes no rows.
@@ -177,7 +211,8 @@ impl GkSqliteDb {
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare_cached(sql)?;
-            stmt.execute(rusqlite::params_from_iter(params.iter()))?;
+            let bound = params.bound_to(&stmt)?;
+            stmt.execute(bound)?;
             Ok(GkSqliteWriteOutcome {
                 rows: 0,
                 seq: self.last_committed(),

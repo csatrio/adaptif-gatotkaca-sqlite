@@ -6,8 +6,12 @@ pub use compact_str::CompactString;
 pub type GkCompactStr = CompactString;
 use crate::refcount::intrusive_refcount;
 use adaptif_gatotkaca_utils::GkRefCounted;
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, Null, ToSql, ToSqlOutput, ValueRef};
-use smallvec::{SmallVec, smallvec};
+use rusqlite::types::{
+    FromSql, FromSqlError, FromSqlResult, Null, ToSql, ToSqlOutput, Value, ValueRef,
+};
+use rusqlite::{ParamsFromIter, Statement, params_from_iter};
+use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // ============================================================================
@@ -54,17 +58,18 @@ impl FromSql for GkSqliteValue {
     }
 }
 
-impl From<i64> for GkSqliteValue {
-    fn from(v: i64) -> Self {
-        Self::Integer(v)
-    }
+/// The integer types SQLite holds without loss, with `bool` as 0 or 1: those rusqlite binds without a feature.
+macro_rules! integer_values {
+    ($($int:ty),+) => {$(
+        impl From<$int> for GkSqliteValue {
+            fn from(v: $int) -> Self {
+                Self::Integer(v as i64)
+            }
+        }
+    )+};
 }
 
-impl From<i32> for GkSqliteValue {
-    fn from(v: i32) -> Self {
-        Self::Integer(v as i64)
-    }
-}
+integer_values!(bool, i8, i16, i32, i64, isize, u8, u16, u32);
 
 impl From<usize> for GkSqliteValue {
     fn from(v: usize) -> Self {
@@ -75,6 +80,75 @@ impl From<usize> for GkSqliteValue {
 impl From<f64> for GkSqliteValue {
     fn from(v: f64) -> Self {
         Self::Real(v)
+    }
+}
+
+impl From<f32> for GkSqliteValue {
+    fn from(v: f32) -> Self {
+        Self::Real(f64::from(v))
+    }
+}
+
+impl From<&String> for GkSqliteValue {
+    fn from(v: &String) -> Self {
+        Self::Text(GkCompactStr::new(v))
+    }
+}
+
+impl From<Box<str>> for GkSqliteValue {
+    fn from(v: Box<str>) -> Self {
+        Self::Text(GkCompactStr::new(v))
+    }
+}
+
+impl From<Cow<'_, str>> for GkSqliteValue {
+    fn from(v: Cow<'_, str>) -> Self {
+        Self::Text(GkCompactStr::new(v))
+    }
+}
+
+impl From<&[u8]> for GkSqliteValue {
+    fn from(v: &[u8]) -> Self {
+        Self::Blob(SmallVec::from_slice(v))
+    }
+}
+
+impl<const N: usize> From<&[u8; N]> for GkSqliteValue {
+    fn from(v: &[u8; N]) -> Self {
+        Self::Blob(SmallVec::from_slice(v))
+    }
+}
+
+impl From<Null> for GkSqliteValue {
+    fn from(_: Null) -> Self {
+        Self::Null
+    }
+}
+
+impl From<Value> for GkSqliteValue {
+    fn from(v: Value) -> Self {
+        match v {
+            Value::Null => Self::Null,
+            Value::Integer(i) => Self::Integer(i),
+            Value::Real(f) => Self::Real(f),
+            Value::Text(s) => Self::from(s),
+            Value::Blob(b) => Self::from(b),
+        }
+    }
+}
+
+impl GkSqliteValue {
+    /// A parameter from anything rusqlite can bind, such as the types its `chrono`, `uuid` or `serde_json` features
+    /// add.
+    pub fn from_to_sql(value: &impl ToSql) -> rusqlite::Result<Self> {
+        match value.to_sql()? {
+            ToSqlOutput::Borrowed(borrowed) => Ok(Self::column_result(borrowed)?),
+            ToSqlOutput::Owned(owned) => Ok(Self::from(owned)),
+            // Kinds that rusqlite's features add and that are not a value, such as a zeroed blob.
+            _ => Err(rusqlite::Error::ToSqlConversionFailure(
+                "this parameter is not a plain SQL value".into(),
+            )),
+        }
     }
 }
 
@@ -116,8 +190,14 @@ impl<T: Into<GkSqliteValue>> From<Option<T>> for GkSqliteValue {
 
 /// Zero-allocation parameter storage for <= 4 parameters (covers ~90% of OLTP queries, inline < 140 bytes),
 /// with standard library drop/move semantics via SmallVec and transparent spill for larger queries.
+///
+/// Positional by default; [`named`](Self::named) (or [`gk_named_params!`](crate::gk_named_params)) binds by name.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct GkSqliteParams(pub SmallVec<[GkSqliteValue; 4]>);
+pub struct GkSqliteParams(
+    pub SmallVec<[GkSqliteValue; 4]>,
+    /// For named parameters, the name of each value. Empty for positional ones.
+    Box<[GkCompactStr]>,
+);
 
 impl std::ops::Deref for GkSqliteParams {
     type Target = [GkSqliteValue];
@@ -137,9 +217,27 @@ impl std::ops::DerefMut for GkSqliteParams {
 impl GkSqliteParams {
     #[inline(always)]
     pub fn new() -> Self {
-        Self(SmallVec::new())
+        Self::default()
     }
 
+    /// Parameters bound by name. A name carries its prefix, as in the SQL: `":id"`, `"@id"` or `"$id"`. A parameter
+    /// of the statement that is not named here is bound to `NULL`; a name the statement lacks is an error.
+    pub fn named<N: Into<GkCompactStr>>(
+        pairs: impl IntoIterator<Item = (N, GkSqliteValue)>,
+    ) -> Self {
+        let mut values = SmallVec::new();
+        let names = pairs
+            .into_iter()
+            .map(|(name, value)| {
+                values.push(value);
+                name.into()
+            })
+            .collect();
+        Self(values, names)
+    }
+
+    /// Adds a positional value. Named parameters are built all at once with [`named`](Self::named): a value added to
+    /// them has no name, and binding them then fails.
     #[inline(always)]
     pub fn push(&mut self, val: impl Into<GkSqliteValue>) {
         self.0.push(val.into());
@@ -149,74 +247,124 @@ impl GkSqliteParams {
     pub fn as_slice(&self) -> &[GkSqliteValue] {
         self.0.as_slice()
     }
+
+    /// The values in the order of the parameters of `stmt`.
+    pub(crate) fn bound_to(
+        &self,
+        stmt: &Statement<'_>,
+    ) -> rusqlite::Result<ParamsFromIter<SmallVec<[&GkSqliteValue; 8]>>> {
+        // BRANCH: positional, where rusqlite checks that the count is right
+        if self.1.is_empty() {
+            return Ok(params_from_iter(self.0.iter().collect()));
+        }
+        if self.1.len() != self.0.len() {
+            return Err(rusqlite::Error::InvalidParameterCount(
+                self.0.len(),
+                self.1.len(),
+            ));
+        }
+        let mut bound = SmallVec::from_elem(&GkSqliteValue::Null, stmt.parameter_count());
+        for (name, value) in self.1.iter().zip(&self.0) {
+            let index = stmt
+                .parameter_index(name)?
+                .ok_or_else(|| rusqlite::Error::InvalidParameterName(name.to_string()))?;
+            bound[index - 1] = value;
+        }
+        Ok(params_from_iter(bound))
+    }
+}
+
+/// Positional parameters of any number and mix of types, as rusqlite's `params!`.
+#[macro_export]
+macro_rules! gk_params {
+    ($($value:expr),* $(,)?) => {
+        <$crate::GkSqliteParams as ::std::iter::FromIterator<$crate::GkSqliteValue>>::from_iter(
+            [$($crate::GkSqliteValue::from($value)),*],
+        )
+    };
+}
+
+/// Named parameters, as rusqlite's `named_params!`: `gk_named_params! { ":id": 1, ":name": "ann" }`.
+#[macro_export]
+macro_rules! gk_named_params {
+    () => {
+        $crate::GkSqliteParams::new()
+    };
+    ($($name:literal: $value:expr),+ $(,)?) => {
+        $crate::GkSqliteParams::named([$(($name, $crate::GkSqliteValue::from($value))),+])
+    };
 }
 
 impl From<SmallVec<[GkSqliteValue; 4]>> for GkSqliteParams {
     #[inline(always)]
     fn from(v: SmallVec<[GkSqliteValue; 4]>) -> Self {
-        Self(v)
+        Self(v, Box::default())
     }
 }
 
 impl From<Vec<GkSqliteValue>> for GkSqliteParams {
     #[inline(always)]
     fn from(v: Vec<GkSqliteValue>) -> Self {
-        Self(SmallVec::from_vec(v))
+        Self::from(SmallVec::<[GkSqliteValue; 4]>::from_vec(v))
+    }
+}
+
+impl<T: Into<GkSqliteValue>> FromIterator<T> for GkSqliteParams {
+    fn from_iter<I: IntoIterator<Item = T>>(values: I) -> Self {
+        Self::from(
+            values
+                .into_iter()
+                .map(Into::into)
+                .collect::<SmallVec<[GkSqliteValue; 4]>>(),
+        )
     }
 }
 
 impl From<()> for GkSqliteParams {
     #[inline(always)]
     fn from(_: ()) -> Self {
-        Self(SmallVec::new())
+        Self::new()
     }
 }
 
-impl<T: Into<GkSqliteValue>> From<(T,)> for GkSqliteParams {
-    #[inline(always)]
-    fn from((a,): (T,)) -> Self {
-        Self(smallvec![a.into()])
-    }
+/// Tuples of up to 16 values, as far as rusqlite takes them.
+macro_rules! tuple_params {
+    ($($ty:ident $value:ident),+) => {
+        impl<$($ty: Into<GkSqliteValue>),+> From<($($ty,)+)> for GkSqliteParams {
+            #[inline(always)]
+            fn from(($($value,)+): ($($ty,)+)) -> Self {
+                Self::from(SmallVec::<[GkSqliteValue; 4]>::from_iter([$($value.into()),+]))
+            }
+        }
+    };
 }
 
-impl<T1: Into<GkSqliteValue>, T2: Into<GkSqliteValue>> From<(T1, T2)> for GkSqliteParams {
-    #[inline(always)]
-    fn from((a, b): (T1, T2)) -> Self {
-        Self(smallvec![a.into(), b.into()])
-    }
-}
-
-impl<T1: Into<GkSqliteValue>, T2: Into<GkSqliteValue>, T3: Into<GkSqliteValue>> From<(T1, T2, T3)>
-    for GkSqliteParams
-{
-    #[inline(always)]
-    fn from((a, b, c): (T1, T2, T3)) -> Self {
-        Self(smallvec![a.into(), b.into(), c.into()])
-    }
-}
-
-impl<
-    T1: Into<GkSqliteValue>,
-    T2: Into<GkSqliteValue>,
-    T3: Into<GkSqliteValue>,
-    T4: Into<GkSqliteValue>,
-> From<(T1, T2, T3, T4)> for GkSqliteParams
-{
-    #[inline(always)]
-    fn from((a, b, c, d): (T1, T2, T3, T4)) -> Self {
-        Self(smallvec![a.into(), b.into(), c.into(), d.into()])
-    }
-}
+tuple_params!(A a);
+tuple_params!(A a, B b);
+tuple_params!(A a, B b, C c);
+tuple_params!(A a, B b, C c, D d);
+tuple_params!(A a, B b, C c, D d, E e);
+tuple_params!(A a, B b, C c, D d, E e, F f);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k, L l);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k, L l, M m);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k, L l, M m, N n);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k, L l, M m, N n, O o);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k, L l, M m, N n, O o, P p);
 
 impl<T: Into<GkSqliteValue>, const N: usize> From<[T; N]> for GkSqliteParams {
     fn from(arr: [T; N]) -> Self {
-        Self(arr.into_iter().map(Into::into).collect())
+        arr.into_iter().collect()
     }
 }
 
 impl<T: Into<GkSqliteValue> + Clone> From<&[T]> for GkSqliteParams {
     fn from(slice: &[T]) -> Self {
-        Self(slice.iter().cloned().map(Into::into).collect())
+        slice.iter().cloned().collect()
     }
 }
 

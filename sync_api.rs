@@ -17,7 +17,8 @@ use crate::{
         records_from_conn,
     },
 };
-use rusqlite::Row;
+use rusqlite::{Connection, Row};
+use std::cell::Cell;
 
 // ============================================================================
 // Writes And Reads Definition
@@ -65,9 +66,14 @@ impl GkSqliteDb {
     /// A batch without transaction control is atomic. One with `BEGIN`, `COMMIT` and the like runs as SQLite runs a
     /// script: it stops at the first error, and a transaction it leaves open stays this thread's.
     pub fn execute_batch(&self, sql: &str) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
-        let is_readonly = !self.in_transaction()
-            && !is_explicit_transaction_sql(sql)
-            && self.with_reader(|conn| router::is_readonly_batch(conn, sql))?;
+        let for_writer = self.in_transaction()
+            || is_explicit_transaction_sql(sql)
+            || router::batch_belongs_to_writer(sql);
+        if for_writer {
+            self.make_way_for(sql);
+        }
+        let is_readonly =
+            !for_writer && self.on_reader_or_writer(|conn| router::is_readonly_batch(conn, sql))?;
 
         if is_readonly {
             self.with_reader(|conn| {
@@ -86,13 +92,14 @@ impl GkSqliteDb {
         }
     }
 
+    /// Runs an `INSERT` and returns the new rowid. A statement that inserts nothing (`INSERT OR IGNORE` on a
+    /// duplicate) is `StatementChangedRows(0)`, as rusqlite's `Statement::insert` has it.
     pub fn execute_insert(
         &self,
         sql: &str,
         params: impl Into<GkSqliteParams>,
     ) -> Result<i64, GkSqliteErrorEnum> {
-        let outcome = self.execute(sql, params)?;
-        Ok(outcome.last_insert_rowid)
+        inserted_rowid(self.execute(sql, params)?)
     }
 
     pub fn execute_many(
@@ -124,13 +131,11 @@ impl GkSqliteDb {
                 params,
             };
             let records = self.query_on_writer(cmd)?;
-            return self.map_first_record(records, f);
+            return Self::map_first_record(records, f);
         }
 
         // Execute directly on thread-local reader connection
-        self.with_reader(|conn| {
-            reader::query_row(conn, sql, rusqlite::params_from_iter(params.iter()), f)
-        })
+        self.with_reader(|conn| reader::query_row_bound(conn, sql, &params, f))
     }
 
     /// Executes a read query mapping all rows on a thread-local reader connection.
@@ -152,12 +157,10 @@ impl GkSqliteDb {
                 params,
             };
             let records = self.query_on_writer(cmd)?;
-            return self.map_records(records, f);
+            return Self::map_records(records, f);
         }
 
-        self.with_reader(|conn| {
-            reader::query_map(conn, sql, rusqlite::params_from_iter(params.iter()), f)
-        })
+        self.with_reader(|conn| reader::query_map_bound(conn, sql, &params, f))
     }
 
     /// Executes a read query returning concrete row records.
@@ -178,9 +181,7 @@ impl GkSqliteDb {
         }
 
         // BRANCH: Execute directly on thread-local reader connection
-        self.with_reader(|conn| {
-            records_from_conn(conn, sql, rusqlite::params_from_iter(params_val.iter()))
-        })
+        self.with_reader(|conn| records_from_conn(conn, sql, &params_val))
     }
 
     fn query_on_writer(
@@ -193,11 +194,7 @@ impl GkSqliteDb {
     }
 
     /// Runs `f` over the first row the writer returned.
-    fn map_first_record<T, F>(
-        &self,
-        records: Vec<GkSqliteRowRecord>,
-        f: F,
-    ) -> Result<T, GkSqliteErrorEnum>
+    fn map_first_record<T, F>(records: Vec<GkSqliteRowRecord>, f: F) -> Result<T, GkSqliteErrorEnum>
     where
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
@@ -207,8 +204,8 @@ impl GkSqliteDb {
             .next()
             .filter(|record| !record.column_names.is_empty())
             .ok_or_else(no_rows)?;
-        self.with_reader(|conn| {
-            let mut stmt = conn.prepare(&replay_sql(&record.column_names))?;
+        with_replay_connection(|conn| {
+            let mut stmt = conn.prepare_cached(&replay_sql(&record.column_names))?;
             let mut rows = stmt.query(rusqlite::params_from_iter(record.values.iter()))?;
             let row = rows.next()?.ok_or_else(no_rows)?;
             Ok(f(row)?)
@@ -217,7 +214,6 @@ impl GkSqliteDb {
 
     /// Runs `f` over every row the writer returned.
     fn map_records<T, F>(
-        &self,
         records: Vec<GkSqliteRowRecord>,
         mut f: F,
     ) -> Result<Vec<T>, GkSqliteErrorEnum>
@@ -228,8 +224,8 @@ impl GkSqliteDb {
             return Ok(Vec::new());
         };
         let sql = replay_sql(&first.column_names);
-        self.with_reader(|conn| {
-            let mut stmt = conn.prepare(&sql)?;
+        with_replay_connection(|conn| {
+            let mut stmt = conn.prepare_cached(&sql)?;
             let mut results = Vec::with_capacity(records.len());
             for record in &records {
                 let mut rows = stmt.query(rusqlite::params_from_iter(record.values.iter()))?;
@@ -242,8 +238,38 @@ impl GkSqliteDb {
     }
 }
 
+/// The rowid of an insert. With nothing inserted, the connection still holds an earlier one, perhaps of another
+/// caller.
+fn inserted_rowid(outcome: GkSqliteWriteOutcome) -> Result<i64, GkSqliteErrorEnum> {
+    if outcome.rows == 0 {
+        return Err(GkSqliteErrorEnum::SqliteError(
+            rusqlite::Error::StatementChangedRows(0),
+        ));
+    }
+    Ok(outcome.last_insert_rowid)
+}
+
+/// Runs `f` on an empty connection of this thread's own. It is not one of the database's: those may be locked by the
+/// very transaction whose rows are being handed to the caller.
+fn with_replay_connection<R>(
+    f: impl FnOnce(&Connection) -> Result<R, GkSqliteErrorEnum>,
+) -> Result<R, GkSqliteErrorEnum> {
+    thread_local! {
+        static REPLAY: Cell<Option<Connection>> = const { Cell::new(None) };
+    }
+    // Taken out while in use, so that a row callback may come through here again.
+    let conn = match REPLAY.try_with(Cell::take).ok().flatten() {
+        Some(conn) => conn,
+        None => Connection::open_in_memory()?,
+    };
+    let result = f(&conn);
+    // `Err`: the thread is exiting and has nowhere to keep it.
+    let _ = REPLAY.try_with(|cell| cell.set(Some(conn)));
+    result
+}
+
 /// A `SELECT` that gives bound values back under these column names. The writer returns values, and the caller's
-/// closure wants a `Row`: selecting them on a reader makes one.
+/// closure wants a `Row`: selecting them makes one.
 fn replay_sql(columns: &[Box<str>]) -> String {
     let mut sql = String::from("SELECT ");
     for (i, name) in columns.iter().enumerate() {
@@ -319,8 +345,7 @@ impl GkSqliteDb {
         sql: &str,
         params: impl Into<GkSqliteParams>,
     ) -> Result<i64, GkSqliteErrorEnum> {
-        let outcome = self.session_execute(session_id, sql, params)?;
-        Ok(outcome.last_insert_rowid)
+        inserted_rowid(self.session_execute(session_id, sql, params)?)
     }
 
     pub fn session_execute_batch(
@@ -358,7 +383,7 @@ impl GkSqliteDb {
             cmd,
             reply,
         })?;
-        self.map_records(records, f)
+        Self::map_records(records, f)
     }
 
     pub fn session_query_records(
@@ -398,7 +423,7 @@ impl GkSqliteDb {
             cmd,
             reply,
         })?;
-        self.map_first_record(records, f)
+        Self::map_first_record(records, f)
     }
 
     pub fn session_savepoint(
