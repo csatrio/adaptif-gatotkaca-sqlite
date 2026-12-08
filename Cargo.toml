@@ -19,11 +19,47 @@ adaptif-gatotkaca-utils = "0.18.1"
 compact_str = "0.10.0"
 log = { version = "0.4.35", features = ["release_max_level_info"] }
 # Not pinned on purpose: always the latest rusqlite. (crates.io refuses "*", so this is a floor with no ceiling.)
-rusqlite = { version = ">=0.43", features = ["bundled"] }
+rusqlite = { version = ">=0.43", features = ["bundled", "fallible_uint"] }
 smallvec = "1.16.5"
 simdutf8 = "0.1.5"
 memchr = "2.8.4"
 foldhash = "0.2.0"
+
+# Each forwards rusqlite's feature of the same name; the methods it adds to `GkSqliteDb` (functions, collations,
+# hooks, backup, blob, ...) are behind it too. `modern-full` is rusqlite's set of all of them.
+[features]
+default = []
+array = ["rusqlite/array"]
+backup = ["rusqlite/backup"]
+blob = ["rusqlite/blob"]
+chrono = ["rusqlite/chrono"]
+collation = ["rusqlite/collation"]
+column_decltype = ["rusqlite/column_decltype"]
+column_metadata = ["rusqlite/column_metadata"]
+csvtab = ["rusqlite/csvtab"]
+extra_check = ["rusqlite/extra_check"]
+functions = ["rusqlite/functions"]
+hooks = ["rusqlite/hooks"]
+i128_blob = ["rusqlite/i128_blob"]
+jiff = ["rusqlite/jiff"]
+limits = ["rusqlite/limits"]
+load_extension = ["rusqlite/load_extension"]
+modern_sqlite = ["rusqlite/modern_sqlite"]
+pointer = ["rusqlite/pointer"]
+preupdate_hook = ["rusqlite/preupdate_hook"]
+serde_json = ["rusqlite/serde_json"]
+serialize = ["rusqlite/serialize"]
+series = ["rusqlite/series"]
+session = ["rusqlite/session"]
+time = ["rusqlite/time"]
+trace = ["rusqlite/trace"]
+unlock_notify = ["rusqlite/unlock_notify"]
+url = ["rusqlite/url"]
+uuid = ["rusqlite/uuid"]
+vtab = ["rusqlite/vtab"]
+wal = ["rusqlite/wal"]
+window = ["rusqlite/window"]
+modern-full = ["rusqlite/modern-full"]
 
 [dev-dependencies]
 tempfile = "3.27.0"
@@ -66,6 +102,10 @@ path = "tests/test_reply.rs"
 [[test]]
 name = "sqlite_queue"
 path = "tests/test_queue.rs"
+
+[[test]]
+name = "sqlite_rusqlite_api"
+path = "tests/test_rusqlite_api.rs"
 
 [[test]]
 name = "sqlite_bench_vs_rusqlite"

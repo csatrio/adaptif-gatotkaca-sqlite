@@ -6,7 +6,7 @@
 // ============================================================================
 
 use crate::{
-    GkCallerId, GkPanicError, GkSqlText, GkSqliteDb, GkSqliteParams, GkSqliteRowRecord,
+    GkCallerId, GkPanicError, GkParams, GkSqlText, GkSqliteDb, GkSqliteRowRecord,
     GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
     reader,
@@ -107,10 +107,14 @@ impl GkSqliteDb {
     pub fn execute_async(
         &self,
         sql: impl Into<GkSqlText>,
-        params: impl Into<GkSqliteParams>,
+        params: impl GkParams,
     ) -> GkSqliteFuture<GkSqliteWriteOutcome> {
         let sql: GkSqlText = sql.into();
-        let params: GkSqliteParams = params.into();
+        let params = match params.into_params() {
+            Ok(params) => params,
+            // BRANCH: a parameter could not be converted
+            Err(e) => return GkSqliteFuture::ready(Err(e.into())),
+        };
         let readonly = match self.classify_statement(&sql) {
             Ok(r) => r,
             // BRANCH: classification failed (bad SQL)
@@ -134,7 +138,7 @@ impl GkSqliteDb {
     pub fn query_row_async<T, F>(
         &self,
         sql: impl Into<GkSqlText>,
-        params: impl Into<GkSqliteParams>,
+        params: impl GkParams,
         f: F,
     ) -> GkSqliteFuture<T>
     where
@@ -142,7 +146,11 @@ impl GkSqliteDb {
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
         let sql: GkSqlText = sql.into();
-        let params: GkSqliteParams = params.into();
+        let params = match params.into_params() {
+            Ok(params) => params,
+            // BRANCH: a parameter could not be converted
+            Err(e) => return GkSqliteFuture::ready(Err(e.into())),
+        };
         // BRANCH: only read-only statements run on readers
         if let Err(e) = self.require_readonly(&sql) {
             return GkSqliteFuture::ready(Err(e));
@@ -154,7 +162,7 @@ impl GkSqliteDb {
     pub fn query_map_async<T, F>(
         &self,
         sql: impl Into<GkSqlText>,
-        params: impl Into<GkSqliteParams>,
+        params: impl GkParams,
         f: F,
     ) -> GkSqliteFuture<Vec<T>>
     where
@@ -162,7 +170,11 @@ impl GkSqliteDb {
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
     {
         let sql: GkSqlText = sql.into();
-        let params: GkSqliteParams = params.into();
+        let params = match params.into_params() {
+            Ok(params) => params,
+            // BRANCH: a parameter could not be converted
+            Err(e) => return GkSqliteFuture::ready(Err(e.into())),
+        };
         // BRANCH: only read-only statements run on readers
         if let Err(e) = self.require_readonly(&sql) {
             return GkSqliteFuture::ready(Err(e));
@@ -175,10 +187,14 @@ impl GkSqliteDb {
     pub fn query_records_async(
         &self,
         sql: impl Into<GkSqlText>,
-        params: impl Into<GkSqliteParams>,
+        params: impl GkParams,
     ) -> GkSqliteFuture<Vec<GkSqliteRowRecord>> {
         let sql: GkSqlText = sql.into();
-        let params: GkSqliteParams = params.into();
+        let params = match params.into_params() {
+            Ok(params) => params,
+            // BRANCH: a parameter could not be converted
+            Err(e) => return GkSqliteFuture::ready(Err(e.into())),
+        };
         let readonly = match self.classify_statement(&sql) {
             Ok(r) => r,
             // BRANCH: classification failed (bad SQL)

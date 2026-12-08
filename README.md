@@ -105,15 +105,15 @@ fn main() -> Result<(), GkSqliteErrorEnum> {
 
 ### Parameters
 
-Parameters accept:
+Parameters are anything that implements `GkParams`, as rusqlite's `Params`:
 
 - `()` for none,
 - tuples of up to 16 values, such as `("alice", 3)`,
 - `gk_params![..]` for any number of values of mixed types, as rusqlite's `params!`,
 - `gk_named_params! { ":id": 1, ":name": "ann" }` to bind by name, as rusqlite's `named_params!`,
-- arrays, slices, `Vec<GkSqliteValue>` or anything collected into `GkSqliteParams`.
+- arrays, slices and `Vec`s of values, `gk_params_from_iter(iter)` as rusqlite's `params_from_iter`, or a built `GkSqliteParams`.
 
-Values convert from `bool`, the integer types up to `i64` and `u32` (and `isize`), `f32`, `f64`, text (`&str`, `String`, `Cow<str>`, `Box<str>`), bytes (`Vec<u8>`, `&[u8]`, `&[u8; N]`), `rusqlite::types::Value` and `Option<T>` for a nullable one. `u64` and `usize` convert with `GkSqliteValue::try_from(n)?`, which fails above `i64::MAX` instead of storing a negative number. For anything else rusqlite can bind, such as the types of its `chrono` or `uuid` features, use `GkSqliteValue::from_to_sql(&value)?`.
+A value is anything rusqlite's `ToSql` covers (`GkParam`): numbers, `bool`, text, bytes, `Option<T>`, `rusqlite::types::Value`, and the types rusqlite's features add (`chrono`, `uuid`, `serde_json`, `time`, `url`, `jiff`, `i128` with `i128_blob`; turn the feature on in this crate, see [rusqlite's API](#rusqlites-api)). `u64` and `usize` fail above `i64::MAX` instead of storing a negative number. A value that does not convert is the error of the call (`ToSqlConversionFailure`). The macros return a `rusqlite::Result<GkSqliteParams>`, which every method takes as it is.
 
 ### Sync API
 
@@ -128,10 +128,7 @@ db.execute_batch("CREATE INDEX IF NOT EXISTS idx_users_name ON users(name);")?;
 `execute_many` runs one statement for each set of parameters:
 
 ```rust
-use adaptif_gatotkaca_sqlite::GkSqliteParams;
-
-let rows: Vec<GkSqliteParams> = vec![("dave",).into(), ("erin",).into()];
-db.execute_many("INSERT INTO users (name) VALUES (?1)", rows)?;
+db.execute_many("INSERT INTO users (name) VALUES (?1)", [("dave",), ("erin",)])?;
 ```
 
 Reads run on the calling thread:
@@ -229,8 +226,44 @@ A `rusqlite` program has one connection. Here there is a writer connection and a
 - **Statements about the connection** work as usual: `PRAGMA name = value`, `VACUUM`, `ATTACH`, `DETACH` run on the writer, outside any transaction where SQLite needs that. A batch holding one that cannot run in a transaction runs as SQLite runs a script, not atomically. A PRAGMA set this way does not change the readers: set theirs with `reader_pragmas` or `on_connection_open`.
 - **Attached databases and temporary tables** made with `execute`, `execute_batch` or a session live on the writer connection. Reading them works, but those reads run on the writer, one at a time, and wait for an open transaction. `query_row_async` and `query_map_async` refuse them (use `query_records_async`), and `read` cannot see them. To attach a database for every connection, so that reads stay parallel, do it in `on_connection_open`. Two limits: a temporary table made inside a `transaction` closure is reachable only from closures, and a temporary table with the name of a real one is not what plain reads see.
 - **Leaving WAL** (`PRAGMA journal_mode = DELETE`) needs every other connection closed, so it fails once other threads have read. Set `writer_pragmas.journal_mode` when opening instead.
-- **Everything else on `Connection`** (prepared statements, `query_one`, blobs, backup, interrupt handles, savepoint guards) is reachable through `read(|conn| ..)` for reading and `transaction(|conn| ..)` for writing. Register functions, collations, hooks and extensions in `on_connection_open`, which runs on every connection. For rusqlite's optional features, name it in your own manifest with the features you want: `rusqlite = { version = ">=0.43", features = ["functions"] }`.
-- **Not available:** opening a database read-only or with other open flags, and an empty path or a private in-memory URI (each connection would get its own database).
+- **`Connection`'s own methods** are mirrored on `GkSqliteDb`: see [rusqlite's API](#rusqlites-api). What borrows one connection (`prepare`, `Statement`, `Rows`, a `Blob` kept open, the `session` extension) is reachable through `read(|conn| ..)` for reading, `transaction(|conn| ..)` for writing and `writer_connection(|conn| ..)` for the writer outside a transaction.
+- **Not available:** opening a database read-only or with other open flags, `deserialize` (it would give one connection a private copy), and an empty path or a private in-memory URI (each connection would get its own database).
+
+### rusqlite's API
+
+`GkSqliteDb` mirrors the methods of rusqlite's `Connection`, with the same names and arguments where the design allows. The ones behind a rusqlite feature are behind the same feature of this crate, which turns rusqlite's on:
+
+```toml
+adaptif-gatotkaca-sqlite = { version = "0.3", features = ["functions", "hooks", "backup"] } # or "modern-full" for all
+```
+
+Where each runs, since there are several connections:
+
+| Kind | Methods | Runs on |
+|---|---|---|
+| Queries | `query_one`, `query_row_and_then`, `query_and_then` (collected, up to the first error) | as `query_row` |
+| Pragmas | `pragma_query_value`, `pragma_query`, `pragma`, `pragma_update`, `pragma_update_and_check` | the writer (set readers' with `reader_pragmas` or `apply_to_connections`) |
+| State | `last_insert_rowid`, `changes` | the calling thread's last synchronous write |
+| | `total_changes`, `is_busy`, `is_readonly`, `db_name`, `db_config`, `limit` (`limits`) | the writer, at once |
+| | `is_autocommit` | the calling thread: no `BEGIN` of its own open |
+| | `table_exists`, `column_exists` | this thread's reader, then the writer's temporary and attached databases |
+| | `get_interrupt_handle` | the writer's statement in progress (it may be a batch of several callers' writes) |
+| Every connection | `busy_timeout`, `busy_handler`, `set_prepared_statement_cache_capacity`, `flush_prepared_statement_cache`, `set_db_config`, `set_limit` (`limits`), `create_scalar_function`, `create_aggregate_function`, `remove_function` (`functions`), `create_window_function` (`window`), `create_collation`, `collation_needed`, `remove_collation` (`collation`), `load_extension` (`load_extension`), `trace_v2` (`trace`), `progress_handler`, `authorizer` (`hooks`) | the writer at once, each reader before its next use |
+| Writer hooks | `commit_hook`, `rollback_hook`, `update_hook`, `wal_hook` (`hooks`), `preupdate_hook` (`preupdate_hook`) | the writer; a commit carries a batch of writes, which a commit hook that says no fails together |
+| Backup | `backup` (`backup`) | this thread's reader: what is committed |
+| | `restore` (`backup`) | the writer, outside any transaction |
+| Blob | `blob_read`, `blob_write` (`blob`): `blob_open` with a closure | a reader; a transaction on the writer |
+| Serialize | `serialize` (`serialize`), returning the bytes | this thread's reader |
+| Transactions | `unchecked_transaction`, `transaction_with_behavior`, `savepoint`, `savepoint_with_name`, returning `GkTransaction` and `GkSavepoint` guards | a session (see [Sessions](#sessions)) |
+| Opening | `open_in_memory` | |
+
+What differs:
+
+- **A callback set on every connection is cloned for each**, so it must be `Clone + Send + Sync` (rusqlite's need only `Send`). A closure that captures nothing, or only `Clone` data, is. Hooks set on the writer alone need only `Send`.
+- **`apply_to_connections(|conn, role| ..)`** applies anything else rusqlite sets per connection (a virtual table module of `vtab`, `csvtab`, `array` or `series`, a setting this crate does not wrap) to every connection, as `on_connection_open` does at open. On the writer it runs at once, even inside an open transaction, so it must change settings only. A failure on a reader is that reader's next error.
+- **`writer_connection(|conn| ..)`** runs a closure on the writer outside any transaction but the calling thread's own, for the rest of `&mut Connection`.
+- **Transaction guards** are sessions: they hold the writer until they end, every other write waits for them, and they are rolled back after `idle_transaction_timeout` unused. They start with `BEGIN DEFERRED` as rusqlite's do; the writer is the only connection that writes, so the kinds differ only in when its lock is taken. Their methods are `execute`, `execute_batch`, `execute_insert`, `query_row`, `query_map`, `query_records`, `query_one`, `savepoint`, `commit`, `rollback`, `finish` and the drop behavior. They may be used from any thread.
+- **`last_insert_rowid` and `changes`** are per thread: what the writer connection reported after the calling thread's last synchronous write (the `*_async` methods are not counted).
 
 ### Checklist when adding it to a project
 

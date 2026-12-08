@@ -4,6 +4,7 @@
 
 pub mod async_api;
 pub mod config;
+mod connection_api;
 pub mod counter;
 mod erased;
 pub mod error;
@@ -13,11 +14,13 @@ pub mod reader;
 mod refcount;
 pub mod reply;
 pub mod router;
+pub mod setup;
 mod spin;
 mod sqlscan;
 pub mod sqltext;
 mod sync_api;
 pub mod thread_options;
+mod transaction_api;
 pub mod writer;
 
 pub use adaptif_gatotkaca_utils::{FastU64Map, GkRefCounted, SqliteFastU64Map};
@@ -34,6 +37,7 @@ pub use rusqlite;
 pub use smallvec;
 pub use sqltext::{GkSqlString, GkSqlText};
 pub use thread_options::GkThreadOptions;
+pub use transaction_api::{GkSavepoint, GkTransaction};
 pub use writer::*;
 
 use queue::{GkWriterQueueConfig, GkWriterTx};
@@ -60,6 +64,8 @@ pub struct GkSqliteDb {
     path: Box<str>,
     id: u64,
     committed: GkRefCounted<GkSqliteCommitCounter>,
+    /// Registrations made at run time, which each reader applies before its next use.
+    setup: setup::GkSetupList,
     refs: AtomicU32,
 }
 
@@ -69,6 +75,7 @@ impl Drop for GkSqliteDb {
     fn drop(&mut self) {
         // Other threads' readers close when their threads exit.
         GkSqliteReader::close_thread_reader(self.id);
+        connection_api::forget_writes(self.id);
     }
 }
 
@@ -79,7 +86,13 @@ impl GkSqliteDb {
     where
         F: FnOnce(&rusqlite::Connection) -> Result<R, GkSqliteErrorEnum>,
     {
-        GkSqliteReader::with_connection(self.id, &self.path, &self.reader_options, f)
+        GkSqliteReader::with_setup(
+            self.id,
+            &self.path,
+            &self.reader_options,
+            &self.setup,
+            |conn| f(conn),
+        )
     }
 
     /// Opens or creates a new SQLite database in WAL mode with read/write routing.
@@ -131,6 +144,7 @@ impl GkSqliteDb {
             config,
             writer,
             committed,
+            setup: setup::GkSetupList::new(),
         }
         .into_counted())
     }

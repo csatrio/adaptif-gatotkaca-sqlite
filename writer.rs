@@ -25,8 +25,8 @@ use crate::{
 use adaptif_gatotkaca_utils::GkRefCounted;
 use crossbeam_utils::Backoff;
 use rusqlite::{
-    Batch, CachedStatement, Connection, OpenFlags, Row, Statement,
-    fallible_iterator::FallibleIterator,
+    Batch, CachedStatement, Connection, InterruptHandle, OpenFlags, Row, Statement,
+    TransactionBehavior, fallible_iterator::FallibleIterator,
 };
 use smallvec::SmallVec;
 use std::{
@@ -47,6 +47,18 @@ use std::{
 
 // The statements the writer issues itself. Constant text, so the statement cache finds them by the same key each time.
 const SQL_BEGIN_IMMEDIATE: &str = "BEGIN IMMEDIATE";
+const SQL_BEGIN_DEFERRED: &str = "BEGIN DEFERRED";
+const SQL_BEGIN_EXCLUSIVE: &str = "BEGIN EXCLUSIVE";
+
+/// The statement that starts a transaction of `behavior`.
+fn begin_sql(behavior: TransactionBehavior) -> &'static str {
+    match behavior {
+        TransactionBehavior::Deferred => SQL_BEGIN_DEFERRED,
+        TransactionBehavior::Exclusive => SQL_BEGIN_EXCLUSIVE,
+        // A future kind starts as the writer's own transactions do.
+        _ => SQL_BEGIN_IMMEDIATE,
+    }
+}
 const SQL_COMMIT: &str = "COMMIT";
 const SQL_ROLLBACK: &str = "ROLLBACK";
 const SQL_SAVEPOINT: &str = "SAVEPOINT gk_sp";
@@ -120,8 +132,13 @@ erased_closure!(
 type GkWriteReply = GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>;
 /// Where the writer returns the rows of one statement.
 type GkRowsReply = GkReplySender<Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum>>;
-/// A session waiting for the writer: id, reply channel, time queued.
-type GkPendingSession = (u64, GkReplySender<Result<u64, GkSqliteErrorEnum>>, Instant);
+/// A session waiting for the writer: id, reply channel, time queued, the `BEGIN` it starts with.
+type GkPendingSession = (
+    u64,
+    GkReplySender<Result<u64, GkSqliteErrorEnum>>,
+    Instant,
+    &'static str,
+);
 
 /// Identifies the thread a message comes from. A transaction opened with `BEGIN` or `SAVEPOINT` belongs to it, as it
 /// would to a connection of its own.
@@ -156,6 +173,9 @@ enum GkHolder {
     Caller(GkCallerId),
 }
 
+/// Where the writer answers with the commit counter.
+type GkCounterReply = GkReplySender<Result<u64, GkSqliteErrorEnum>>;
+
 /// Work from one caller that may have to wait for a transaction to end.
 enum GkJob {
     /// A write command.
@@ -166,6 +186,10 @@ enum GkJob {
     Rows(GkSqliteReadCommand, GkRowsReply),
     /// A checkpoint, which cannot run inside a transaction.
     Checkpoint(Option<GkReplySender<Result<u64, GkSqliteErrorEnum>>>),
+    /// A closure on the writer's connection, outside any transaction but the caller's own.
+    Connection(GkTransactionBody, GkCounterReply),
+    /// A closure that only reads or changes settings of the connection: it runs at once, whatever transaction is open.
+    Setting(GkTransactionBody, GkCounterReply),
 }
 
 impl GkJob {
@@ -182,6 +206,10 @@ impl GkJob {
                 if let Some(reply) = reply {
                     reply.send(Err(error));
                 }
+            }
+            Self::Connection(body, reply) | Self::Setting(body, reply) => {
+                discard(body);
+                reply.send(Err(error));
             }
         }
     }
@@ -297,6 +325,8 @@ pub enum GkSqliteMsg {
     /// Session transaction begin (leases writer thread for async transactions)
     BeginSession {
         caller: GkCallerId,
+        /// `IMMEDIATE` for `begin_session`.
+        behavior: TransactionBehavior,
         reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
     },
     /// Session write command execution
@@ -322,6 +352,16 @@ pub enum GkSqliteMsg {
         session_id: u64,
         commit: bool,
         reply: Option<GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>>,
+    },
+    /// A closure on the writer's connection, outside any transaction but the caller's own: settings, registrations,
+    /// a restore. It waits for a transaction another thread holds.
+    Connection {
+        caller: GkCallerId,
+        closure: GkTransactionBody,
+        reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
+        /// It only reads or changes settings of the connection (a registration, a limit, a counter): it runs at once,
+        /// inside whatever transaction is open, and must touch no rows.
+        setting: bool,
     },
     /// Low-overhead control command
     Control {
@@ -461,6 +501,8 @@ impl Drop for GkSeatGuard<'_> {
 
 pub struct GkSqliteWriterHandle {
     thread: Option<JoinHandle<()>>,
+    /// Interrupts what the writer connection is running.
+    interrupt: InterruptHandle,
     sender: GkRefCounted<GkWriterTx<GkSqliteMsg>>,
     committed: GkRefCounted<GkSqliteCommitCounter>,
     flags: GkRefCounted<GkWriterFlags>,
@@ -512,7 +554,7 @@ impl GkSqliteWriterHandle {
                 GkSqliteErrorEnum::InvalidInput("Failed to spawn sqlite writer thread")
             })?;
 
-        match ready_rx.wait() {
+        let interrupt = match ready_rx.wait() {
             Ok(opened) => opened?,
             // BRANCH: the writer thread ended without answering, which only a panic does: record it
             Err(_) => {
@@ -521,9 +563,10 @@ impl GkSqliteWriterHandle {
                 }
                 return Err(GkSqliteErrorEnum::WriterDead);
             }
-        }
+        };
 
         Ok(Self {
+            interrupt,
             sender,
             thread: Some(thread_handle),
             committed,
@@ -564,6 +607,12 @@ impl GkSqliteWriterHandle {
     #[inline(always)]
     pub fn sender(&self) -> &GkRefCounted<GkWriterTx<GkSqliteMsg>> {
         &self.sender
+    }
+
+    /// Interrupts what the writer connection is running, from any thread.
+    #[inline(always)]
+    pub fn interrupt_handle(&self) -> &InterruptHandle {
+        &self.interrupt
     }
 
     #[inline(always)]
@@ -817,6 +866,10 @@ impl GkWriter {
 
     /// Runs the job now, or queues it behind the transaction someone else holds.
     fn dispatch(&mut self, caller: GkCallerId, job: GkJob) {
+        // BRANCH: a setting joins no transaction and waits for none
+        if let GkJob::Setting(body, reply) = job {
+            return self.on_setting(body, reply);
+        }
         let Some((holder, _)) = &self.lease else {
             return self.run_free(caller, job);
         };
@@ -866,7 +919,42 @@ impl GkWriter {
                 self.flush();
                 self.control(CTL_CHECKPOINT, 0, reply);
             }
+            GkJob::Connection(body, reply) => {
+                self.flush();
+                self.on_connection(body, reply);
+            }
+            GkJob::Setting(body, reply) => self.on_setting(body, reply),
         }
+    }
+
+    /// Runs a closure that touches only settings of the connection, and answers with the commit counter.
+    fn on_setting(&mut self, body: GkTransactionBody, reply: GkCounterReply) {
+        let result = run_body(body, &mut self.conn);
+        reply.send(result.map(|()| self.committed.load(Ordering::Acquire)));
+    }
+
+    /// Runs a closure on the connection and answers with the commit counter.
+    fn on_connection(
+        &mut self,
+        body: GkTransactionBody,
+        reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
+    ) {
+        let mut result = run_body(body, &mut self.conn);
+        if self.lease.is_none() {
+            // BRANCH: a transaction the closure left open would carry over into the next batch: undo it
+            if !self.conn.is_autocommit() {
+                self.rollback();
+                result = result.and(Err(GkSqliteErrorEnum::InvalidInput(
+                    "the closure left a transaction open; it was rolled back",
+                )));
+            }
+            // Whatever it wrote is committed: published, so that a read after the reply sees it.
+            self.seq += 1;
+            self.committed.store(self.seq, Ordering::Release);
+        } else {
+            self.end_if_closed(result.is_err());
+        }
+        reply.send(result.map(|()| self.committed.load(Ordering::Acquire)));
     }
 
     /// A caller whose transaction ended without their asking must not carry on as if still inside it: what they send
@@ -875,9 +963,9 @@ impl GkWriter {
         let Some(index) = self.aborted.iter().position(|id| *id == caller) else {
             return Some(job);
         };
-        // BRANCH: a read does no harm
-        if let GkJob::Rows(cmd, _) = &job
-            && !self.writes(cmd)
+        // BRANCH: a read does no harm, nor a closure on the connection, which never joins a transaction by itself
+        if matches!(&job, GkJob::Rows(cmd, _) if !self.writes(cmd))
+            || matches!(job, GkJob::Connection(..) | GkJob::Setting(..))
         {
             return Some(job);
         }
@@ -956,6 +1044,9 @@ impl GkWriter {
             }
             // Not sent by a holder (`checkpoint` refuses to be): SQLite reports what it makes of it.
             GkJob::Checkpoint(reply) => self.control(CTL_CHECKPOINT, 0, reply),
+            // The holder's own: it runs inside the holder's transaction.
+            GkJob::Connection(body, reply) => self.on_connection(body, reply),
+            GkJob::Setting(body, reply) => self.on_setting(body, reply),
         }
     }
 
@@ -1218,8 +1309,9 @@ impl GkWriter {
         &mut self,
         id: u64,
         reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
+        begin: &'static str,
     ) -> bool {
-        match exec_cached(&self.conn, SQL_BEGIN_IMMEDIATE) {
+        match exec_cached(&self.conn, begin) {
             Ok(()) => {
                 self.hold(Some(GkHolder::Session(id)));
                 reply.send(Ok(id));
@@ -1235,8 +1327,10 @@ impl GkWriter {
     fn begin_session(
         &mut self,
         caller: GkCallerId,
+        behavior: TransactionBehavior,
         reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
     ) {
+        let begin = begin_sql(behavior);
         // BRANCH: waiting for a transaction the caller holds would never end
         if matches!(self.lease, Some((GkHolder::Caller(id), _)) if id == caller) {
             reply.send(Err(GkSqliteErrorEnum::InvalidInput(
@@ -1248,9 +1342,10 @@ impl GkWriter {
         self.next_session_id += 1;
         // BRANCH: the writer is free, or the session waits for its turn
         if self.lease.is_none() {
-            self.start_session(id, reply);
+            self.start_session(id, reply, begin);
         } else {
-            self.pending_sessions.push_back((id, reply, Instant::now()));
+            self.pending_sessions
+                .push_back((id, reply, Instant::now(), begin));
         }
     }
 
@@ -1262,9 +1357,11 @@ impl GkWriter {
     /// Answers what has waited behind the held transaction for `busy_timeout` by `now`. Both queues are in arrival
     /// order, so only their fronts are looked at, and nothing reads the clock.
     fn expire_pending(&mut self, now: Instant) {
-        while let Some((_, reply, _)) = self.pending_sessions.pop_front_if(|(_, _, queued_at)| {
-            now.saturating_duration_since(*queued_at) >= self.busy_timeout
-        }) {
+        while let Some((_, reply, _, _)) =
+            self.pending_sessions.pop_front_if(|(_, _, queued_at, _)| {
+                now.saturating_duration_since(*queued_at) >= self.busy_timeout
+            })
+        {
             reply.send(Err(GkSqliteErrorEnum::Timeout));
         }
         // The holder has no jobs here: `drain_pending` has taken them.
@@ -1281,7 +1378,7 @@ impl GkWriter {
         let idle = self
             .idle_limit
             .saturating_sub(now.saturating_duration_since(used));
-        let session = self.pending_sessions.front().map(|(_, _, at)| *at);
+        let session = self.pending_sessions.front().map(|(_, _, at, _)| *at);
         let job = self.pending_jobs.front().map(|(_, _, at)| *at);
         session.into_iter().chain(job).min().map_or(idle, |at| {
             idle.min(
@@ -1296,13 +1393,13 @@ impl GkWriter {
     fn drain_pending(&mut self) {
         loop {
             if self.lease.is_none()
-                && let Some((id, reply, queued_at)) = self.pending_sessions.pop_front()
+                && let Some((id, reply, queued_at, begin)) = self.pending_sessions.pop_front()
             {
                 // BRANCH: expired, or started (a session that fails to start leaves the writer free)
                 if self.expired(queued_at, Instant::now()) {
                     reply.send(Err(GkSqliteErrorEnum::Timeout));
                 } else {
-                    self.start_session(id, reply);
+                    self.start_session(id, reply, begin);
                 }
                 continue;
             }
@@ -1478,7 +1575,7 @@ fn run_writer_loop(
     mut receiver: GkWriterRx<GkSqliteMsg>,
     seat: &GkWriterSeat,
     setup: GkWriterSetup,
-    ready_tx: GkReplySender<Result<(), GkSqliteErrorEnum>>,
+    ready_tx: GkReplySender<Result<InterruptHandle, GkSqliteErrorEnum>>,
 ) {
     let GkWriterSetup {
         options,
@@ -1491,7 +1588,7 @@ fn run_writer_loop(
     let conn = match open_writer_connection(path, &options) {
         // BRANCH: Successfully opened write connection
         Ok(c) => {
-            ready_tx.send(Ok(()));
+            ready_tx.send(Ok(c.get_interrupt_handle()));
             c
         }
         // BRANCH: Failed to open writer connection
@@ -1614,10 +1711,27 @@ fn run_writer_loop(
                 closure,
                 reply,
             } => writer.dispatch(caller, GkJob::Closure(closure, reply)),
+            GkSqliteMsg::Connection {
+                caller,
+                closure,
+                reply,
+                setting,
+            } => {
+                let job = if setting {
+                    GkJob::Setting(closure, reply)
+                } else {
+                    GkJob::Connection(closure, reply)
+                };
+                writer.dispatch(caller, job);
+            }
             GkSqliteMsg::ReadFallback { caller, cmd, reply } => {
                 writer.dispatch(caller, GkJob::Rows(cmd, reply));
             }
-            GkSqliteMsg::BeginSession { caller, reply } => writer.begin_session(caller, reply),
+            GkSqliteMsg::BeginSession {
+                caller,
+                behavior,
+                reply,
+            } => writer.begin_session(caller, behavior, reply),
             GkSqliteMsg::SessionExecute {
                 session_id,
                 cmd,

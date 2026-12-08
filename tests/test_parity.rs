@@ -186,7 +186,7 @@ fn a_temporary_table_works() {
     let db = &scratch.db;
     run(db, "CREATE TEMP TABLE staging(a)");
     run(db, "INSERT INTO staging VALUES (1)");
-    db.execute_many("INSERT INTO staging VALUES (?1)", vec![(2,).into()])
+    db.execute_many("INSERT INTO staging VALUES (?1)", vec![(2,)])
         .unwrap();
     assert_eq!(int(db, "SELECT sum(a) FROM staging"), 3);
     assert_eq!(
@@ -411,7 +411,7 @@ fn parameters_bind_by_name_on_every_path() {
 
     let unknown = db.execute(sql, gk_named_params! { ":nope": 1 });
     assert!(unknown.unwrap_err().to_string().contains("parameter name"));
-    let mut nameless = gk_named_params! { ":a": 1 };
+    let mut nameless = gk_named_params! { ":a": 1 }.unwrap();
     nameless.push(2);
     assert!(db.execute(sql, nameless).is_err());
 }

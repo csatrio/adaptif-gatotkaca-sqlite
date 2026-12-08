@@ -901,10 +901,10 @@ fn transaction_closures_and_execute_many_nest_in_a_transaction() {
     run(&db, "BEGIN").unwrap();
     db.transaction(|conn| Ok(conn.execute("INSERT INTO t VALUES (2)", [])?))
         .unwrap();
-    db.execute_many("INSERT INTO t VALUES (?1)", vec![(3,).into()])
+    db.execute_many("INSERT INTO t VALUES (?1)", vec![(3,)])
         .unwrap();
     // One that fails undoes its own writes only.
-    let failed = db.execute_many("INSERT INTO t VALUES (?1)", vec![(4,).into(), (1,).into()]);
+    let failed = db.execute_many("INSERT INTO t VALUES (?1)", vec![(4,), (1,)]);
     assert!(failed.is_err());
     assert!(db.in_transaction());
     assert_eq!(ids(&db), [1, 2, 3]);
@@ -1078,9 +1078,7 @@ fn a_session_ends_when_its_sql_ends_the_transaction() {
 fn methods_that_cannot_control_transactions_say_so() {
     let (_dir, db) = open_seeded();
     let refused = |result| matches!(result, Err(GkSqliteErrorEnum::UseTransactionApi));
-    assert!(refused(
-        db.execute_many("COMMIT", vec![().into()]).map(drop)
-    ));
+    assert!(refused(db.execute_many("COMMIT", vec![()]).map(drop)));
     assert!(refused(db.query_records("BEGIN", ()).map(drop)));
     assert!(!db.in_transaction());
 }

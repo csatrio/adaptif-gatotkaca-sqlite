@@ -32,9 +32,11 @@ build-rust:
 fmt-rust:
     cargo fmt --all
 
+# Clippy twice: with no features, and with every feature, which builds the code behind rusqlite's features.
 check-rust:
     cargo fmt --all -- --check -l
     cargo clippy -q --all-targets --message-format=short -- -D warnings
+    cargo clippy -q --all-targets --all-features --message-format=short -- -D warnings
 
 # Every test run is watched. A check comes once a minute and prints a NAG line. It kills the run after
 # `stall_checks` checks in a row with no new progress, and at a total ceiling however much progress there is.
@@ -136,16 +138,16 @@ test-rust:
     #!/usr/bin/env bash
     set -euo pipefail
     {{ watch }}
-    cargo test -q --no-run
-    watch test-rust {{ full_deadline }} 0 cargo test -q
+    cargo test -q --all-features --no-run
+    watch test-rust {{ full_deadline }} 0 cargo test -q --all-features
 
 # The tests a filter selects, watched: one big test while it is being written or debugged.
 test-watch *filter:
     #!/usr/bin/env bash
     set -euo pipefail
     {{ watch }}
-    cargo test -q --no-run
-    watch test-watch {{ full_deadline }} 1 cargo test -q {{ filter }}
+    cargo test -q --all-features --no-run
+    watch test-watch {{ full_deadline }} 1 cargo test -q --all-features {{ filter }}
 
 # Small miri tests. The build is outside the deadline.
 miri-fast *filter:

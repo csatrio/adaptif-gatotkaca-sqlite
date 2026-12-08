@@ -2,11 +2,20 @@
 
 ## Unreleased
 
+### Breaking
+- Parameters are `GkParams`, as rusqlite's `Params`, instead of `Into<GkSqliteParams>`: tuples, arrays, slices and `Vec`s of any `ToSql` value (`GkParam`), `gk_params_from_iter`, the macros, or a `GkSqliteParams`. Every method that took parameters changes its bound. `gk_params!` and `gk_named_params!` now return a `rusqlite::Result<GkSqliteParams>`, which the methods take as it is. `execute_many` takes any iterator of `GkParams` (a `Vec<GkSqliteParams>` still works). rusqlite's `fallible_uint` feature is on, for `u64` and `usize` values.
+- `GkSqliteMsg::BeginSession` has a `behavior` field and `GkSqliteMsg::Connection` is new.
+
 ### Added
+- rusqlite's `Connection` API on `GkSqliteDb` (README, "rusqlite's API"): `query_one`, `query_row_and_then`, `query_and_then`; `pragma_query_value`, `pragma_query`, `pragma`, `pragma_update`, `pragma_update_and_check`; `last_insert_rowid` and `changes` (per thread), `total_changes`, `is_autocommit`, `is_busy`, `is_readonly`, `db_name`, `table_exists`, `column_exists`, `get_interrupt_handle`, `cache_flush`, `release_memory`, `busy_timeout`, `busy_handler`, `set_prepared_statement_cache_capacity`, `flush_prepared_statement_cache`, `db_config`, `set_db_config`, `open_in_memory`.
+- Behind cargo features that forward rusqlite's (`functions`, `window`, `collation`, `limits`, `load_extension`, `trace`, `hooks`, `preupdate_hook`, `backup`, `blob`, `serialize`, and the rest of rusqlite's, up to `modern-full`): functions, collations, limits, extensions, tracing, the progress handler and the authorizer on every connection; commit, rollback, update, WAL and pre-update hooks on the writer; `backup` and `restore`; `blob_read` and `blob_write`; `serialize`.
+- `apply_to_connections`: applies a closure to every connection, the writer at once and each reader before its next use, at run time, as `on_connection_open` does at open. `writer_connection`: runs a closure on the writer outside any transaction but the caller's own.
+- Transaction guards, as rusqlite's: `unchecked_transaction`, `transaction_with_behavior`, `savepoint` and `savepoint_with_name` return `GkTransaction` and `GkSavepoint`, with nested savepoints, `commit`, `rollback`, `finish` and the drop behavior. `begin_session_with_behavior` starts a session with `BEGIN DEFERRED`, `IMMEDIATE` or `EXCLUSIVE`.
 - Spinning can be turned off: `GkSqliteConfig::spin` takes a `GkSpinOptions { writer, callers }` (`ON` by default, or `OFF`), and the builder has `spin`, `writer_spin` and `caller_spin`. With it off, the writer thread and blocked callers sleep at once instead of waiting awake a few microseconds. `GkReplyReceiver::wait_asleep` is the reply wait without the window awake.
 - The rusqlite comparison has a last section with spinning on, off, and rusqlite, and the CPU cores each kept busy. `libc` is a dev-dependency on Unix for it (already in the tree through `tempfile`).
 
 ### Changed
+- `just check` runs clippy with no features and with all of them; `just test` runs with all of them.
 - `GkSqliteConfig` has a new public field, `spin`: a struct literal without `..Default::default()` must add it. `GkSqliteWriterHandle::new` takes the spin options as its last argument.
 
 ## 0.3.0 - one writer thread, no locks or async runtime, faster writes

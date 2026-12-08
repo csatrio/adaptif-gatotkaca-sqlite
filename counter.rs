@@ -287,24 +287,190 @@ impl GkSqliteParams {
     }
 }
 
-/// Positional parameters of any number and mix of types, as rusqlite's `params!`.
-#[macro_export]
-macro_rules! gk_params {
-    ($($value:expr),* $(,)?) => {
-        <$crate::GkSqliteParams as ::std::iter::FromIterator<$crate::GkSqliteValue>>::from_iter(
-            [$($crate::GkSqliteValue::from($value)),*],
-        )
+// ============================================================================
+// Parameter Conversion Definition
+// ============================================================================
+
+/// One value a statement can bind: anything rusqlite's `ToSql` covers, the types its `chrono`, `uuid`, `serde_json`,
+/// `time`, `url` and `jiff` features add included. A conversion that fails comes back as the error of the call.
+pub trait GkParam {
+    fn into_value(self) -> rusqlite::Result<GkSqliteValue>;
+}
+
+impl<T: ToSql> GkParam for T {
+    #[inline]
+    fn into_value(self) -> rusqlite::Result<GkSqliteValue> {
+        GkSqliteValue::from_to_sql(&self)
+    }
+}
+
+/// The parameters of a statement, as rusqlite's `Params`: `()`, a tuple of up to 16 values, an array, a slice or a
+/// `Vec` of values, [`gk_params_from_iter`], the [`gk_params!`](crate::gk_params) and
+/// [`gk_named_params!`](crate::gk_named_params) macros, or a built [`GkSqliteParams`]. Each value is a [`GkParam`].
+pub trait GkParams {
+    fn into_params(self) -> rusqlite::Result<GkSqliteParams>;
+}
+
+impl GkParams for GkSqliteParams {
+    #[inline(always)]
+    fn into_params(self) -> rusqlite::Result<GkSqliteParams> {
+        Ok(self)
+    }
+}
+
+impl GkParams for &GkSqliteParams {
+    #[inline]
+    fn into_params(self) -> rusqlite::Result<GkSqliteParams> {
+        Ok(self.clone())
+    }
+}
+
+/// What the macros give: the conversion of every value, or the first that failed.
+impl GkParams for rusqlite::Result<GkSqliteParams> {
+    #[inline(always)]
+    fn into_params(self) -> rusqlite::Result<GkSqliteParams> {
+        self
+    }
+}
+
+impl GkParams for () {
+    #[inline(always)]
+    fn into_params(self) -> rusqlite::Result<GkSqliteParams> {
+        Ok(GkSqliteParams::new())
+    }
+}
+
+/// Tuples of up to 16 values, as far as rusqlite takes them.
+macro_rules! tuple_params {
+    ($($ty:ident $value:ident),+) => {
+        impl<$($ty: GkParam),+> GkParams for ($($ty,)+) {
+            #[inline]
+            fn into_params(self) -> rusqlite::Result<GkSqliteParams> {
+                let ($($value,)+) = self;
+                Ok(GkSqliteParams::from(SmallVec::<[GkSqliteValue; 4]>::from_iter([
+                    $($value.into_value()?),+
+                ])))
+            }
+        }
     };
 }
 
-/// Named parameters, as rusqlite's `named_params!`: `gk_named_params! { ":id": 1, ":name": "ann" }`.
+tuple_params!(A a);
+tuple_params!(A a, B b);
+tuple_params!(A a, B b, C c);
+tuple_params!(A a, B b, C c, D d);
+tuple_params!(A a, B b, C c, D d, E e);
+tuple_params!(A a, B b, C c, D d, E e, F f);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k, L l);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k, L l, M m);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k, L l, M m, N n);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k, L l, M m, N n, O o);
+tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k, L l, M m, N n, O o, P p);
+
+impl<T: GkParam, const N: usize> GkParams for [T; N] {
+    fn into_params(self) -> rusqlite::Result<GkSqliteParams> {
+        GkSqliteParams::try_from_values(self)
+    }
+}
+
+impl<T: ToSql> GkParams for &[T] {
+    fn into_params(self) -> rusqlite::Result<GkSqliteParams> {
+        GkSqliteParams::try_from_values(self)
+    }
+}
+
+impl<T: GkParam> GkParams for Vec<T> {
+    fn into_params(self) -> rusqlite::Result<GkSqliteParams> {
+        GkSqliteParams::try_from_values(self)
+    }
+}
+
+/// Positional parameters from an iterator, as rusqlite's `params_from_iter`.
+pub struct GkParamsFromIter<I>(I);
+
+/// Positional parameters from any iterator of values, as rusqlite's `params_from_iter`.
+#[inline]
+pub fn gk_params_from_iter<I>(iter: I) -> GkParamsFromIter<I>
+where
+    I: IntoIterator,
+    I::Item: GkParam,
+{
+    GkParamsFromIter(iter)
+}
+
+impl<I> GkParams for GkParamsFromIter<I>
+where
+    I: IntoIterator,
+    I::Item: GkParam,
+{
+    fn into_params(self) -> rusqlite::Result<GkSqliteParams> {
+        GkSqliteParams::try_from_values(self.0)
+    }
+}
+
+impl GkSqliteParams {
+    /// Positional parameters from values of any [`GkParam`] type; the first conversion that fails is the error.
+    pub fn try_from_values<T: GkParam>(
+        values: impl IntoIterator<Item = T>,
+    ) -> rusqlite::Result<Self> {
+        values
+            .into_iter()
+            .map(GkParam::into_value)
+            .collect::<rusqlite::Result<SmallVec<[GkSqliteValue; 4]>>>()
+            .map(Self::from)
+    }
+
+    /// Named parameters from converted values: what [`gk_named_params!`](crate::gk_named_params) builds.
+    #[doc(hidden)]
+    pub fn try_named<const N: usize>(
+        pairs: [(&str, rusqlite::Result<GkSqliteValue>); N],
+    ) -> rusqlite::Result<Self> {
+        let mut values = SmallVec::new();
+        let mut names = Vec::with_capacity(N);
+        for (name, value) in pairs {
+            values.push(value?);
+            names.push(GkCompactStr::new(name));
+        }
+        Ok(Self(values, names.into_boxed_slice()))
+    }
+
+    /// Positional parameters from converted values: what [`gk_params!`](crate::gk_params) builds.
+    #[doc(hidden)]
+    pub fn try_positional<const N: usize>(
+        values: [rusqlite::Result<GkSqliteValue>; N],
+    ) -> rusqlite::Result<Self> {
+        values
+            .into_iter()
+            .collect::<rusqlite::Result<SmallVec<[GkSqliteValue; 4]>>>()
+            .map(Self::from)
+    }
+}
+
+/// Positional parameters of any number and mix of types, as rusqlite's `params!`. Each value is a [`GkParam`]; the
+/// result is a `rusqlite::Result<GkSqliteParams>`, which every method takes as it is.
+#[macro_export]
+macro_rules! gk_params {
+    ($($value:expr),* $(,)?) => {
+        $crate::GkSqliteParams::try_positional([$($crate::GkParam::into_value($value)),*])
+    };
+}
+
+/// Named parameters, as rusqlite's `named_params!`: `gk_named_params! { ":id": 1, ":name": "ann" }`. Each value is a
+/// [`GkParam`]; the result is a `rusqlite::Result<GkSqliteParams>`, which every method takes as it is.
 #[macro_export]
 macro_rules! gk_named_params {
     () => {
-        $crate::GkSqliteParams::new()
+        ::std::result::Result::<$crate::GkSqliteParams, $crate::rusqlite::Error>::Ok(
+            $crate::GkSqliteParams::new(),
+        )
     };
     ($($name:literal: $value:expr),+ $(,)?) => {
-        $crate::GkSqliteParams::named([$(($name, $crate::GkSqliteValue::from($value))),+])
+        $crate::GkSqliteParams::try_named([$(($name, $crate::GkParam::into_value($value))),+])
     };
 }
 
@@ -330,54 +496,6 @@ impl<T: Into<GkSqliteValue>> FromIterator<T> for GkSqliteParams {
                 .map(Into::into)
                 .collect::<SmallVec<[GkSqliteValue; 4]>>(),
         )
-    }
-}
-
-impl From<()> for GkSqliteParams {
-    #[inline(always)]
-    fn from(_: ()) -> Self {
-        Self::new()
-    }
-}
-
-/// Tuples of up to 16 values, as far as rusqlite takes them.
-macro_rules! tuple_params {
-    ($($ty:ident $value:ident),+) => {
-        impl<$($ty: Into<GkSqliteValue>),+> From<($($ty,)+)> for GkSqliteParams {
-            #[inline(always)]
-            fn from(($($value,)+): ($($ty,)+)) -> Self {
-                Self::from(SmallVec::<[GkSqliteValue; 4]>::from_iter([$($value.into()),+]))
-            }
-        }
-    };
-}
-
-tuple_params!(A a);
-tuple_params!(A a, B b);
-tuple_params!(A a, B b, C c);
-tuple_params!(A a, B b, C c, D d);
-tuple_params!(A a, B b, C c, D d, E e);
-tuple_params!(A a, B b, C c, D d, E e, F f);
-tuple_params!(A a, B b, C c, D d, E e, F f, G g);
-tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h);
-tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i);
-tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j);
-tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k);
-tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k, L l);
-tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k, L l, M m);
-tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k, L l, M m, N n);
-tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k, L l, M m, N n, O o);
-tuple_params!(A a, B b, C c, D d, E e, F f, G g, H h, I i, J j, K k, L l, M m, N n, O o, P p);
-
-impl<T: Into<GkSqliteValue>, const N: usize> From<[T; N]> for GkSqliteParams {
-    fn from(arr: [T; N]) -> Self {
-        arr.into_iter().collect()
-    }
-}
-
-impl<T: Into<GkSqliteValue> + Clone> From<&[T]> for GkSqliteParams {
-    fn from(slice: &[T]) -> Self {
-        slice.iter().cloned().collect()
     }
 }
 

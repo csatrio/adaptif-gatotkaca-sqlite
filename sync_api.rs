@@ -6,8 +6,9 @@
 // ============================================================================
 
 use crate::{
-    GkCallerId, GkCompactStr, GkSavepointAction, GkSqlText, GkSqliteDb, GkSqliteParams,
+    GkCallerId, GkCompactStr, GkParams, GkSavepointAction, GkSqlText, GkSqliteDb,
     GkSqliteRowRecord, GkSqliteWriteOutcome,
+    connection_api::note_write,
     error::GkSqliteErrorEnum,
     reader,
     reply::{GkNoUnwind, GkStackReply},
@@ -35,9 +36,9 @@ impl GkSqliteDb {
     pub fn execute(
         &self,
         sql: &str,
-        params: impl Into<GkSqliteParams>,
+        params: impl GkParams,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
-        let params_vec: GkSqliteParams = params.into();
+        let params_vec = params.into_params()?;
 
         let is_readonly = self.classify_statement(sql)?;
 
@@ -58,11 +59,14 @@ impl GkSqliteDb {
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
         let caller = GkCallerId::current();
         // BRANCH: the writer thread sleeps with nothing to do: run the statement here, as rusqlite would
-        if let Some(done) = self.writer.try_run_here(caller, &cmd) {
-            return done;
-        }
-        self.writer
-            .call(|reply| GkSqliteMsg::Write { caller, cmd, reply })
+        let outcome = match self.writer.try_run_here(caller, &cmd) {
+            Some(done) => done?,
+            None => self
+                .writer
+                .call(|reply| GkSqliteMsg::Write { caller, cmd, reply })?,
+        };
+        note_write(self.id, &outcome);
+        Ok(outcome)
     }
 
     /// Executes an arbitrary batch of statements.
@@ -102,22 +106,23 @@ impl GkSqliteDb {
     pub fn execute_insert(
         &self,
         sql: &str,
-        params: impl Into<GkSqliteParams>,
+        params: impl GkParams,
     ) -> Result<i64, GkSqliteErrorEnum> {
         inserted_rowid(self.execute(sql, params)?)
     }
 
-    pub fn execute_many(
+    /// Runs `sql` once per set of parameters, all in one transaction: every row is written, or none.
+    pub fn execute_many<P: GkParams>(
         &self,
         sql: &str,
-        params_vec: Vec<GkSqliteParams>,
+        params: impl IntoIterator<Item = P>,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
         // One text for every row: shared, so that a clone is a count, and the writer sees the same text each time.
         let shared = GkSqlText::shared(sql);
-        let statements = params_vec
+        let statements = params
             .into_iter()
-            .map(|p| (shared.clone(), p))
-            .collect();
+            .map(|p| Ok((shared.clone(), p.into_params()?)))
+            .collect::<rusqlite::Result<_>>()?;
         self.send_write(GkSqliteWriteCommand::TransactionStatements { statements })
     }
 
@@ -125,10 +130,10 @@ impl GkSqliteDb {
     /// A write this thread was acknowledged for is already committed, so the read sees it.
     pub fn query_row<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteErrorEnum>
     where
-        P: Into<GkSqliteParams>,
+        P: GkParams,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
-        let params: GkSqliteParams = params.into();
+        let params = params.into_params()?;
 
         // BRANCH: Write statement returning data (e.g. INSERT ... RETURNING) -> route to writer
         if !self.classify_statement(sql)? {
@@ -152,10 +157,10 @@ impl GkSqliteDb {
         f: F,
     ) -> Result<Vec<T>, GkSqliteErrorEnum>
     where
-        P: Into<GkSqliteParams>,
+        P: GkParams,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
     {
-        let params: GkSqliteParams = params.into();
+        let params = params.into_params()?;
 
         if !self.classify_statement(sql)? {
             let cmd = GkSqliteReadCommand::QueryAll {
@@ -173,9 +178,9 @@ impl GkSqliteDb {
     pub fn query_records(
         &self,
         sql: &str,
-        params: impl Into<GkSqliteParams>,
+        params: impl GkParams,
     ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum> {
-        let params_val = params.into();
+        let params_val = params.into_params()?;
 
         // BRANCH: Write statement returning data (e.g. INSERT RETURNING) routes to writer
         if !self.classify_statement(sql)? {
@@ -327,38 +332,52 @@ impl GkSqliteDb {
             reply,
         });
         waiting.done();
-        acknowledged?;
+        note_write(self.id, &acknowledged?);
         result.ok_or(GkSqliteErrorEnum::WriterDead)
     }
 
     pub fn begin_session(&self) -> Result<u64, GkSqliteErrorEnum> {
+        self.begin_session_with_behavior(rusqlite::TransactionBehavior::Immediate)
+    }
+
+    /// [`begin_session`](Self::begin_session) with the `BEGIN` of `behavior`. The writer is the only connection that
+    /// writes, so the three differ only in when its write lock is taken: `Deferred` at the first write.
+    pub fn begin_session_with_behavior(
+        &self,
+        behavior: rusqlite::TransactionBehavior,
+    ) -> Result<u64, GkSqliteErrorEnum> {
         let caller = GkCallerId::current();
-        self.writer
-            .call(|reply| GkSqliteMsg::BeginSession { caller, reply })
+        self.writer.call(|reply| GkSqliteMsg::BeginSession {
+            caller,
+            behavior,
+            reply,
+        })
     }
 
     pub fn session_execute(
         &self,
         session_id: u64,
         sql: &str,
-        params: impl Into<GkSqliteParams>,
+        params: impl GkParams,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
         let cmd = GkSqliteWriteCommand::Execute {
             sql: GkSqlText::from_copy(sql),
-            params: params.into(),
+            params: params.into_params()?,
         };
-        self.writer.call(|reply| GkSqliteMsg::SessionExecute {
+        let outcome = self.writer.call(|reply| GkSqliteMsg::SessionExecute {
             session_id,
             cmd,
             reply,
-        })
+        })?;
+        note_write(self.id, &outcome);
+        Ok(outcome)
     }
 
     pub fn session_execute_insert(
         &self,
         session_id: u64,
         sql: &str,
-        params: impl Into<GkSqliteParams>,
+        params: impl GkParams,
     ) -> Result<i64, GkSqliteErrorEnum> {
         inserted_rowid(self.session_execute(session_id, sql, params)?)
     }
@@ -371,11 +390,13 @@ impl GkSqliteDb {
         let cmd = GkSqliteWriteCommand::ExecuteBatch {
             sql: GkSqlText::from_copy(sql),
         };
-        self.writer.call(|reply| GkSqliteMsg::SessionExecute {
+        let outcome = self.writer.call(|reply| GkSqliteMsg::SessionExecute {
             session_id,
             cmd,
             reply,
-        })
+        })?;
+        note_write(self.id, &outcome);
+        Ok(outcome)
     }
 
     pub fn session_query_map<T, P, F>(
@@ -386,12 +407,12 @@ impl GkSqliteDb {
         f: F,
     ) -> Result<Vec<T>, GkSqliteErrorEnum>
     where
-        P: Into<GkSqliteParams>,
+        P: GkParams,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
     {
         let cmd = GkSqliteReadCommand::QueryAll {
             sql: GkSqlText::from_copy(sql),
-            params: params.into(),
+            params: params.into_params()?,
         };
         let records = self.writer.call(|reply| GkSqliteMsg::SessionQuery {
             session_id,
@@ -405,11 +426,11 @@ impl GkSqliteDb {
         &self,
         session_id: u64,
         sql: &str,
-        params: impl Into<GkSqliteParams>,
+        params: impl GkParams,
     ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum> {
         let cmd = GkSqliteReadCommand::QueryAll {
             sql: GkSqlText::from_copy(sql),
-            params: params.into(),
+            params: params.into_params()?,
         };
         self.writer.call(|reply| GkSqliteMsg::SessionQuery {
             session_id,
@@ -426,12 +447,12 @@ impl GkSqliteDb {
         f: F,
     ) -> Result<T, GkSqliteErrorEnum>
     where
-        P: Into<GkSqliteParams>,
+        P: GkParams,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
         let cmd = GkSqliteReadCommand::QueryRow {
             sql: GkSqlText::from_copy(sql),
-            params: params.into(),
+            params: params.into_params()?,
         };
         let records = self.writer.call(|reply| GkSqliteMsg::SessionQuery {
             session_id,

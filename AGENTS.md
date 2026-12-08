@@ -6,8 +6,9 @@ README; rules for working on the code belong here.
 
 ## Gate and commands
 
-- `just verify` is the done gate: format check, clippy with `-D warnings`, the shell lint, and the tests. Run it
-  before you report work as finished, and report what it printed.
+- `just verify` is the done gate: format check, clippy with `-D warnings` (with no features and with all of them),
+  the shell lint, and the tests (with all features). Run it before you report work as finished, and report what it
+  printed. Code behind a feature is built only with it: gate tests of it with the same `#[cfg(feature = ..)]`.
 - While editing: `just check` (format check, clippy, shell lint), `just test`, `just test-watch <filter>` for one
   test, `just fmt` to format, `just build` to build.
 - Benchmarks are ignored tests: `cargo test --release --test <name> -- --ignored --nocapture` (names in README.md).
@@ -85,6 +86,11 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `thread_options.rs`: `GkThreadOptions`, for the writer thread.
 - `erased.rs`: `erased_closure!`, which stores a closure without a trait object.
 - `sync_api.rs`: the synchronous methods of `GkSqliteDb`.
+- `connection_api.rs`: the methods of rusqlite's `Connection` that `GkSqliteDb` mirrors (queries, pragmas, state,
+  every-connection settings, hooks, backup, blob, serialize), `writer_connection` and `apply_to_connections`. Those
+  behind a rusqlite feature are behind the same cargo feature of this crate, which forwards it.
+- `transaction_api.rs`: `GkTransaction` and `GkSavepoint`, rusqlite-style guards built on sessions.
+- `setup.rs`: the lock-free list of run-time registrations each reader applies before its next use.
 - `async_api.rs`: `GkSqliteFuture`, `read` and the `*_async` methods.
 - `sqltext.rs`: `GkSqlText`.
 - `sqlscan.rs`: byte-level and SIMD string helpers (blanks and comments, words, whole-word search, UTF-8, quoted

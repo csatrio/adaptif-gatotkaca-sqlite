@@ -6,16 +6,40 @@ use crate::SqliteFastU64Map;
 use crate::config::GkConnectionOptions;
 use crate::counter::GkSqliteParams;
 use crate::error::{GkPanicError, GkSqliteErrorEnum};
+use crate::setup::GkSetupList;
 use rusqlite::{Connection, OpenFlags, Params, Row, Rows};
-use std::{cell::RefCell, collections::hash_map::Entry};
+use std::{
+    cell::RefCell,
+    collections::hash_map::Entry,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
 
 // ============================================================================
 // Thread-Local Readers Map
 // ============================================================================
 
-thread_local! {
-    static READERS: RefCell<SqliteFastU64Map<Connection>> = RefCell::new(SqliteFastU64Map::new());
+/// One thread's reader of one database.
+struct GkReaderConn {
+    conn: Connection,
+    /// How many of the database's run-time registrations it has applied.
+    applied: u64,
 }
+
+impl GkReaderConn {
+    fn open(path: &str, options: &GkConnectionOptions) -> Result<Self, GkSqliteErrorEnum> {
+        Ok(Self {
+            conn: open_reader_connection(path, options)?,
+            applied: 0,
+        })
+    }
+}
+
+thread_local! {
+    static READERS: RefCell<SqliteFastU64Map<GkReaderConn>> = RefCell::new(SqliteFastU64Map::new());
+}
+
+/// For a reader of a database that has made no registrations at run time.
+static NO_SETUP: GkSetupList = GkSetupList::new();
 
 pub struct GkSqliteReader;
 
@@ -34,21 +58,43 @@ impl GkSqliteReader {
     where
         F: FnOnce(&Connection) -> Result<R, GkSqliteErrorEnum>,
     {
-        let read = |cell: &RefCell<SqliteFastU64Map<Connection>>| {
+        Self::with_setup(db_id, path, options, &NO_SETUP, |conn| f(conn))
+    }
+
+    /// [`with_connection`](Self::with_connection), after applying the registrations of `setup` the reader has not
+    /// applied yet.
+    pub(crate) fn with_setup<F, R>(
+        db_id: u64,
+        path: &str,
+        options: &GkConnectionOptions,
+        setup: &GkSetupList,
+        f: F,
+    ) -> Result<R, GkSqliteErrorEnum>
+    where
+        F: FnOnce(&mut Connection) -> Result<R, GkSqliteErrorEnum>,
+    {
+        let read = |cell: &RefCell<SqliteFastU64Map<GkReaderConn>>| {
             // BRANCH: an outer read on this thread holds the connections
             let Ok(mut map) = cell.try_borrow_mut() else {
                 return Err(GkSqliteErrorEnum::InvalidInput(
                     "a read callback must not read from the database again",
                 ));
             };
-            let conn = match map.entry(db_id) {
+            let reader = match map.entry(db_id) {
                 Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(open_reader_connection(path, options)?),
+                Entry::Vacant(entry) => entry.insert(GkReaderConn::open(path, options)?),
             };
             // BRANCH: a callback that panicked left a transaction open
-            if !conn.is_autocommit() {
-                *conn = open_reader_connection(path, options)?;
+            if !reader.conn.is_autocommit() {
+                *reader = GkReaderConn::open(path, options)?;
             }
+            // BRANCH: registrations made since this reader's last use
+            if reader.applied < setup.len() {
+                let GkReaderConn { conn, applied } = reader;
+                catch_unwind(AssertUnwindSafe(|| setup.catch_up(conn, applied)))
+                    .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::CONNECTION_HOOK))??;
+            }
+            let conn = &mut reader.conn;
 
             let result = f(conn);
 

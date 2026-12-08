@@ -9,6 +9,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::GkSqliteValue;
 use memchr::{
     memchr,
     memmem::{self, Finder},
@@ -251,6 +252,65 @@ pub(crate) fn push_quoted_identifier(out: &mut String, name: &str) {
     out.push('"');
 }
 
+/// Whether `name` can be written as it is, without quotes: a word of SQL bytes not starting with a digit.
+pub(crate) fn is_plain_identifier(name: &str) -> bool {
+    name.as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && name.bytes().all(is_word_byte)
+}
+
+/// Appends `name` bare when it is a plain identifier, otherwise quoted.
+pub(crate) fn push_identifier(out: &mut String, name: &str) {
+    if is_plain_identifier(name) {
+        out.push_str(name);
+    } else {
+        push_quoted_identifier(out, name);
+    }
+}
+
+/// Appends `value` as an SQL literal: `NULL`, a number, a string in single quotes with each `'` doubled, or a blob as
+/// `X'..'`. `Err` for a real that is not finite, which SQL cannot write.
+pub(crate) fn push_sql_literal(
+    out: &mut String,
+    value: &GkSqliteValue,
+) -> Result<(), &'static str> {
+    use std::fmt::Write;
+    // Writing to a `String` cannot fail.
+    match value {
+        GkSqliteValue::Null => out.push_str("NULL"),
+        GkSqliteValue::Integer(i) => {
+            let _ = write!(out, "{i}");
+        }
+        GkSqliteValue::Real(f) if f.is_finite() => {
+            let _ = write!(out, "{f:?}");
+        }
+        GkSqliteValue::Real(_) => return Err("a real that is not finite has no SQL literal"),
+        GkSqliteValue::Text(text) => {
+            out.reserve(text.len() + 2);
+            out.push('\'');
+            let mut rest = text.as_str();
+            while let Some(at) = memchr(b'\'', rest.as_bytes()) {
+                // `'` is ASCII, so `at + 1` is a character boundary.
+                out.push_str(&rest[..=at]);
+                out.push('\'');
+                rest = &rest[at + 1..];
+            }
+            out.push_str(rest);
+            out.push('\'');
+        }
+        GkSqliteValue::Blob(bytes) => {
+            out.reserve(bytes.len() * 2 + 3);
+            out.push_str("X'");
+            for byte in bytes.iter() {
+                let _ = write!(out, "{byte:02X}");
+            }
+            out.push('\'');
+        }
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -307,6 +367,28 @@ mod tests {
         broken[35] = 0xff;
         assert_eq!(utf8(&broken).unwrap_err().valid_up_to(), 35);
         assert!(utf8(&[0xff]).is_err());
+    }
+
+    #[test]
+    fn literals_and_identifiers_are_written_as_sql_reads_them() {
+        let mut out = String::new();
+        for value in [
+            GkSqliteValue::Null,
+            GkSqliteValue::Integer(-3),
+            GkSqliteValue::Real(1.5),
+            GkSqliteValue::from("it's"),
+            GkSqliteValue::from(vec![0xab_u8, 1]),
+        ] {
+            push_sql_literal(&mut out, &value).unwrap();
+            out.push(' ');
+        }
+        assert_eq!(out, "NULL -3 1.5 'it''s' X'AB01' ");
+        assert!(push_sql_literal(&mut out, &GkSqliteValue::Real(f64::NAN)).is_err());
+        let mut name = String::new();
+        push_identifier(&mut name, "journal_mode");
+        name.push('.');
+        push_identifier(&mut name, "2nd db");
+        assert_eq!(name, r#"journal_mode."2nd db""#);
     }
 
     #[test]
