@@ -403,6 +403,15 @@ impl GkSqlitePragmas {
     pub fn apply(&self, conn: &Connection) -> Result<(), GkSqliteErrorEnum> {
         self.validate()
             .map_err(|err| GkSqliteErrorEnum::InvalidInput(err.message()))?;
+        // SQLite ignores a pragma it does not know, with no error: a misspelt extra would do nothing, unnoticed.
+        for (name, _) in &self.extra {
+            if !is_known_pragma(conn, name) {
+                log::error!("PRAGMA {name}: SQLite does not know it");
+                return Err(GkSqliteErrorEnum::InvalidInput(
+                    "an extra pragma is not one SQLite knows (see the log for its name); check its spelling",
+                ));
+            }
+        }
         self.for_each_step(|name, arg| {
             // BRANCH: integer or keyword argument
             match arg {
@@ -526,4 +535,18 @@ fn valid_text(text: &str) -> bool {
     bytes
         .iter()
         .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-'))
+}
+
+/// Whether SQLite knows the pragma `name`. A build without `pragma_list` (`SQLITE_OMIT_INTROSPECTION_PRAGMAS`) cannot
+/// say, and every name passes.
+fn is_known_pragma(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM pragma_pragma_list WHERE name = lower(?1)",
+        [name],
+        |_| Ok(()),
+    )
+    .map_or_else(
+        |err| !matches!(err, rusqlite::Error::QueryReturnedNoRows),
+        |()| true,
+    )
 }

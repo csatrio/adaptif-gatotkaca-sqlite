@@ -365,11 +365,12 @@ pub enum GkSqliteMsg {
         cmd: GkSqliteWriteCommand,
         reply: GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>,
     },
-    /// Session query execution (runs on writer connection to see uncommitted writes)
+    /// Session query execution (runs on writer connection to see uncommitted writes). The reply says what it wrote,
+    /// if it wrote (`INSERT ... RETURNING`).
     SessionQuery {
         session_id: u64,
         cmd: GkSqliteReadCommand,
-        reply: GkReplySender<Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum>>,
+        reply: GkReplySender<Result<GkSqliteRows, GkSqliteErrorEnum>>,
     },
     /// Session savepoint operations (nested transactions)
     SessionSavepoint {
@@ -592,11 +593,7 @@ impl GkSqliteWriterHandle {
                 };
                 run_writer_loop(&path_string, receiver, &seat_clone, setup, ready_tx);
             })
-            .map_err(|e| {
-                // The error enum cannot carry the cause.
-                log::error!("SQLite writer thread could not be spawned: {e}");
-                GkSqliteErrorEnum::InvalidInput("Failed to spawn sqlite writer thread")
-            })?;
+            .map_err(GkSqliteErrorEnum::WriterSpawn)?;
 
         let interrupt = match ready_rx.wait() {
             Ok(opened) => opened?,
@@ -1408,12 +1405,24 @@ impl GkWriter {
             }
             Err(e) => {
                 log::error!("SQLite COMMIT failed: {:?}; rolling back", e);
-                // The code of the failure itself: a caller may retry on BUSY, and must not on a broken constraint.
-                let code = match &e {
-                    rusqlite::Error::SqliteFailure(failure, _) => failure.extended_code,
-                    _ => rusqlite::ffi::SQLITE_ERROR,
+                // The code of the failure itself: a caller may retry on BUSY, and must not on a broken constraint. Its
+                // message too (a deferred foreign key, a full disk): the path is rare enough to copy it to each write.
+                let (code, message) = match e {
+                    rusqlite::Error::SqliteFailure(failure, message) => {
+                        (failure.extended_code, message)
+                    }
+                    other => (rusqlite::ffi::SQLITE_ERROR, Some(other.to_string())),
                 };
-                self.fail_batch(code);
+                self.rollback();
+                self.batch_len = 0;
+                for ack in self.acks.drain(..) {
+                    ack.reply.send(Err(GkSqliteErrorEnum::SqliteError(
+                        rusqlite::Error::SqliteFailure(
+                            rusqlite::ffi::Error::new(code),
+                            message.clone(),
+                        ),
+                    )));
+                }
             }
         }
     }
@@ -1530,6 +1539,8 @@ impl GkWriter {
         reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
         begin: &'static str,
     ) -> bool {
+        // The batch's writes come first: they were queued before the session began.
+        self.flush();
         match exec_cached(&self.conn, begin) {
             Ok(()) => {
                 self.hold(Some(GkHolder::Session(id)));
@@ -1607,11 +1618,18 @@ impl GkWriter {
         })
     }
 
-    /// Runs what waited and may run now: with the writer free, the next session or else the queued jobs; with a
+    /// Runs what waited and may run now: with the writer free, the older of the next session and the next job; with a
     /// caller holding it, that caller's own queued jobs.
     fn drain_pending(&mut self) {
         loop {
+            // BRANCH: the writer is free and the oldest of what waits is a session (the two queues are served in
+            // arrival order: a session must not overtake a write its thread queued before it)
             if self.lease.is_none()
+                && let Some(&(_, _, session_at, _)) = self.pending_sessions.front()
+                && self
+                    .pending_jobs
+                    .front()
+                    .is_none_or(|(_, _, job_at)| *job_at > session_at)
                 && let Some((id, reply, queued_at, begin)) = self.pending_sessions.pop_front()
             {
                 // BRANCH: expired, or started (a session that fails to start leaves the writer free)
@@ -1787,7 +1805,7 @@ fn invalid_session() -> GkSqliteErrorEnum {
 
 /// The error of a write that was lost with its transaction: SQLite's code, and no message of its own, so that failing
 /// a whole batch allocates nothing. It reads as SQLite's text for the code (`abort due to ROLLBACK`, `database is
-/// locked`); the cause of a failed `COMMIT` goes to the log.
+/// locked`). A failed `COMMIT` gives each write its message too.
 #[inline]
 fn write_failure(code: i32) -> GkSqliteErrorEnum {
     GkSqliteErrorEnum::SqliteError(rusqlite::Error::SqliteFailure(
@@ -2012,7 +2030,10 @@ fn run_writer_loop(
                 cmd,
                 reply,
             } => writer.in_session(session_id, reply, |writer| {
-                execute_read_command(&writer.conn, cmd)
+                let writes = writer.writes(&cmd);
+                let before = writer.conn.total_changes();
+                let records = execute_read_command(&writer.conn, cmd)?;
+                Ok(writer.rows(records, writes, before))
             }),
             GkSqliteMsg::SessionSavepoint {
                 session_id,

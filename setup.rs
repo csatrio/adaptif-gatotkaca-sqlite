@@ -5,8 +5,12 @@
 //! The list is read without a lock: a reader compares the count it has applied with the count of registrations, which
 //! is one atomic load per read when nothing is new. Only the writer thread changes it. A registration with a key
 //! replaces the one before it with the same key (a second `busy_timeout`, a function registered again or removed): the
-//! old node is unlinked, and freed once no reader is walking the list, so the list holds one node per key, not one per
-//! call.
+//! old node is unlinked, and freed once no reader that may stand on it is walking, so the list holds one node per key,
+//! not one per call.
+//!
+//! Readers count themselves in on one of two counters, the one of the current epoch. The writer frees what was retired
+//! in an epoch once it has moved on to the next and that epoch's counter has drained: readers that keep walking, one
+//! overlapping the next, hold back two epochs' worth at most, never an ever longer list.
 
 // ============================================================================
 // Import Definition
@@ -49,15 +53,25 @@ struct GkSetupNode {
 // List Definition
 // ============================================================================
 
+/// Nodes unlinked while a reader may still be walking past them, by when they were unlinked.
+struct GkRetired {
+    /// Unlinked in the current epoch.
+    current: Vec<*mut GkSetupNode>,
+    /// Unlinked before the epoch began: freed once the previous epoch's counter drains.
+    previous: Vec<*mut GkSetupNode>,
+}
+
 /// The registrations every reader of one database applies, newest first.
 pub(crate) struct GkSetupList {
-    /// Nodes unlinked while a reader may still be walking past them. Touched by the writer thread alone.
-    retired: UnsafeCell<Vec<*mut GkSetupNode>>,
+    /// Touched by the writer thread alone.
+    retired: UnsafeCell<GkRetired>,
     newest: AtomicPtr<GkSetupNode>,
     /// Registrations made so far: the count a reader has applied once it is up to date.
     count: AtomicU64,
-    /// Readers walking the list now. A retired node is freed only when there are none.
-    walking: AtomicU32,
+    /// Readers walking the list now, on the counter of the epoch they began in.
+    walking: [AtomicU32; 2],
+    /// The current epoch, 0 or 1: which of `walking` a reader counts itself in on. Changed by the writer thread alone.
+    epoch: AtomicU32,
     refs: AtomicU32,
 }
 
@@ -83,10 +97,14 @@ impl Drop for GkWalking<'_> {
 impl GkSetupList {
     pub(crate) fn new() -> GkRefCounted<Self> {
         Self {
-            retired: UnsafeCell::new(Vec::new()),
+            retired: UnsafeCell::new(GkRetired {
+                current: Vec::new(),
+                previous: Vec::new(),
+            }),
             newest: AtomicPtr::new(ptr::null_mut()),
             count: AtomicU64::new(0),
-            walking: AtomicU32::new(0),
+            walking: [AtomicU32::new(0), AtomicU32::new(0)],
+            epoch: AtomicU32::new(0),
             refs: AtomicU32::new(0),
         }
         .into_counted()
@@ -150,7 +168,7 @@ impl GkSetupList {
         // gone. A reader walking already sees the old node or the new one, never neither.
         link.store(node, Ordering::SeqCst);
         if !replaced.is_null() {
-            retired.push(replaced);
+            retired.current.push(replaced);
         }
         // After the node: a reader that sees the count finds the node.
         self.count.store(seq + 1, Ordering::Release);
@@ -158,20 +176,43 @@ impl GkSetupList {
         unsafe { self.reclaim() };
     }
 
-    /// Frees the retired nodes if no reader is walking the list; otherwise they wait for a later call.
+    /// Frees the retired nodes no reader can stand on any more, and moves to the next epoch when the previous one has
+    /// drained; the rest wait for a later call.
+    ///
+    /// A node unlinked in epoch `e` can be reached only by a reader counted in before the unlink. One counted in on the
+    /// other counter had finished by the time the epoch moved on (it moves only once that counter reads 0, after the
+    /// unlink); one counted in on `e`'s counter has finished once it reads 0 after the move. A reader counted in on
+    /// either after such a load of 0 (`SeqCst`, both sides) loads the links after the unlink, and cannot reach it.
     ///
     /// # Safety
     /// Called on the writer thread only, as [`push`](Self::push).
     pub(crate) unsafe fn reclaim(&self) {
         // SAFETY: the caller's contract.
         let retired = unsafe { &mut *self.retired.get() };
-        // BRANCH: nothing to free, or a reader may stand on a retired node
-        if retired.is_empty() || self.walking.load(Ordering::SeqCst) != 0 {
-            return;
-        }
-        for node in retired.drain(..) {
-            // SAFETY: made by `Box::into_raw` in `push`, unlinked, and no reader walks: none can reach it any more.
-            drop(unsafe { Box::from_raw(node) });
+        // Twice at most: with no reader walking, what was retired is freed at once, not at the next call.
+        for _ in 0..2 {
+            // BRANCH: nothing waits to be freed
+            if retired.current.is_empty() && retired.previous.is_empty() {
+                return;
+            }
+            let epoch = self.epoch.load(Ordering::Relaxed);
+            let previous = 1 - epoch;
+            // BRANCH: a reader of the previous epoch may still stand on what was retired before this one
+            if self.walking[previous as usize].load(Ordering::SeqCst) != 0 {
+                return;
+            }
+            for node in retired.previous.drain(..) {
+                // SAFETY: made by `Box::into_raw` in `push`, unlinked before this epoch began, and the readers that
+                // could reach it have counted out (see above): none can reach it any more.
+                drop(unsafe { Box::from_raw(node) });
+            }
+            // BRANCH: nothing retired in this epoch: no need to move on
+            if retired.current.is_empty() {
+                return;
+            }
+            // Readers count in on the drained counter from now on; this epoch's retired wait for its own to drain.
+            self.epoch.store(previous, Ordering::SeqCst);
+            std::mem::swap(&mut retired.current, &mut retired.previous);
         }
     }
 
@@ -185,9 +226,11 @@ impl GkSetupList {
         applied: &mut u64,
         done: &mut SmallVec<[u64; 4]>,
     ) -> rusqlite::Result<()> {
-        // Counted in before the first load: the writer frees nothing while this walk lasts.
-        self.walking.fetch_add(1, Ordering::SeqCst);
-        let _walking = GkWalking(&self.walking);
+        // Counted in before the first load: the writer frees nothing this walk may reach while it lasts.
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        let walking = &self.walking[epoch as usize];
+        walking.fetch_add(1, Ordering::SeqCst);
+        let _walking = GkWalking(walking);
         // Read before the walk: every registration numbered below it is reachable now, itself or its replacement
         // (`push` links before it counts). One made during the walk may or may not be seen: it is numbered at or
         // above it, and recorded in `done` if applied.
@@ -224,13 +267,15 @@ impl GkSetupList {
             node = current.older.load(Ordering::Acquire);
         }
         // SAFETY: as above.
-        count + unsafe { &*self.retired.get() }.len()
+        let retired = unsafe { &*self.retired.get() };
+        count + retired.current.len() + retired.previous.len()
     }
 }
 
 impl Drop for GkSetupList {
     fn drop(&mut self) {
-        for node in self.retired.get_mut().drain(..) {
+        let retired = self.retired.get_mut();
+        for node in retired.current.drain(..).chain(retired.previous.drain(..)) {
             // SAFETY: unlinked by `push`, and nobody else holds the list any more.
             drop(unsafe { Box::from_raw(node) });
         }
@@ -385,13 +430,50 @@ mod tests {
         let key = || Some(GkCompactStr::new("k"));
         // SAFETY: this test is the one thread that pushes.
         unsafe { list.push(key(), logging(1)) };
-        list.walking.fetch_add(1, Ordering::SeqCst);
+        let walker = count_in(&list);
         // SAFETY: as above.
         unsafe { list.push(key(), logging(2)) };
         assert_eq!(list.nodes(), 2, "kept while a reader walks");
-        list.walking.fetch_sub(1, Ordering::SeqCst);
+        count_out(&list, walker);
         // SAFETY: as above.
         unsafe { list.reclaim() };
         assert_eq!(list.nodes(), 1, "freed once none does");
+    }
+
+    /// Counts a reader in as `catch_up` does, and returns the counter it is on.
+    fn count_in(list: &GkSetupList) -> usize {
+        let epoch = list.epoch.load(Ordering::SeqCst) as usize;
+        list.walking[epoch].fetch_add(1, Ordering::SeqCst);
+        epoch
+    }
+
+    fn count_out(list: &GkSetupList, epoch: usize) {
+        list.walking[epoch].fetch_sub(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn readers_that_overlap_without_end_hold_back_two_epochs_at_most() {
+        let list = GkSetupList::new();
+        let key = || Some(GkCompactStr::new("k"));
+        // SAFETY: this test is the one thread that pushes.
+        unsafe { list.push(key(), logging(0)) };
+        // Some reader is always walking: each counts in before the one before it counts out.
+        let mut walker = count_in(&list);
+        for n in 1..=1000 {
+            // SAFETY: as above.
+            unsafe { list.push(key(), logging(n)) };
+            let next = count_in(&list);
+            count_out(&list, walker);
+            walker = next;
+            assert!(
+                list.nodes() <= 3,
+                "{} nodes after {n} changes",
+                list.nodes()
+            );
+        }
+        count_out(&list, walker);
+        // SAFETY: as above.
+        unsafe { list.reclaim() };
+        assert_eq!(list.nodes(), 1);
     }
 }

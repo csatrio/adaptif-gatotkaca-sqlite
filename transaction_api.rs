@@ -107,7 +107,9 @@ macro_rules! session_statements {
             self.drop_behavior
         }
 
-        /// Sets what happens when the guard is dropped without being ended.
+        /// Sets what happens when the guard is dropped without being ended. A drop cannot return an error: with
+        /// `DropBehavior::Commit`, a commit that fails is only logged, and its writes are lost unseen. Call `commit`
+        /// (or `finish`) to learn whether they were kept.
         pub fn set_drop_behavior(&mut self, drop_behavior: DropBehavior) {
             self.drop_behavior = drop_behavior;
         }

@@ -197,6 +197,16 @@ fn connection_functions_report_on_the_writer() {
     assert_eq!(int(db, "SELECT last_insert_rowid()"), 2);
     assert_eq!(int(db, "SELECT changes()"), 1);
     assert!(int(db, "SELECT total_changes()") >= 2);
+    // A batch of the same text runs on the writer too, and leaves no "read-only" answer for the statement to trust.
+    for sql in [
+        "SELECT last_insert_rowid()",
+        "SELECT changes()",
+        "SELECT total_changes()",
+    ] {
+        db.execute_batch(sql).unwrap();
+    }
+    assert_eq!(int(db, "SELECT last_insert_rowid()"), 2);
+    assert_eq!(int(db, "SELECT changes()"), 1);
     // Still a read: a table named like the function stays on the reader, and works.
     run(db, "CREATE TABLE changes(a)");
     assert_eq!(int(db, "SELECT count(*) FROM changes"), 0);

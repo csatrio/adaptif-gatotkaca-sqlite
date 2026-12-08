@@ -175,10 +175,10 @@ impl GkWriterQueueConfig {
 
 /// State shared by the ends of one queue and its thread-local senders. Never touched per message.
 struct GkQueueShared {
-    refs: AtomicU32,
     id: u64,
     /// Messages sent and not yet [`taken`](GkWriterRx::taken) by the consumer.
     queued: AtomicUsize,
+    refs: AtomicU32,
     /// Set when the receiver drops; the thread-local sweep frees senders of closed queues.
     closed: AtomicBool,
 }
@@ -192,14 +192,14 @@ intrusive_refcount!(GkQueueShared);
 /// The producing end of a writer queue, held as `GkRefCounted<GkWriterTx<T>>`: `Clone + Send + Sync`, usable from any
 /// thread. Dropping the last handle closes the queue.
 pub struct GkWriterTx<T: 'static> {
-    refs: AtomicU32,
-    channel: GkTreiberChannel<Option<T>>,
-    shared: GkRefCounted<GkQueueShared>,
     /// Sends the end marker (`None`). Only `drop` touches it.
     closer: GkSender<Option<T>>,
+    channel: GkTreiberChannel<Option<T>>,
+    shared: GkRefCounted<GkQueueShared>,
     /// [`send_end_marker`], picked where `T: Send` is known. Neither this struct nor its `GkIntrinsicRefCounted` may ask
     /// for `T: Send`: the compiler then overflows on a message type that holds a handle to its own queue.
     close: fn(&mut GkSender<Option<T>>),
+    refs: AtomicU32,
 }
 
 intrusive_refcount!(impl[T: 'static] GkWriterTx<T>);
@@ -226,8 +226,8 @@ fn send_end_marker<T: Send>(closer: &mut GkSender<Option<T>>) {
 /// One thread's sender for one queue. The map holds queues of different message types, so the sender is kept as a
 /// pointer, with the message type's id and the destructor compiled for it.
 struct GkTlsSender {
-    shared: GkRefCounted<GkQueueShared>,
     message: TypeId,
+    shared: GkRefCounted<GkQueueShared>,
     /// The leaked `Box<GkSender<Option<T>>>`.
     sender: NonNull<()>,
     drop_sender: unsafe fn(NonNull<()>),
@@ -334,7 +334,12 @@ fn create_and_send<T: Send + 'static>(
         return false;
     };
     send_slot(&mut sender, slot);
-    map.insert(tx.shared.id, GkTlsSender::new(tx.shared.clone(), sender));
+    // BRANCH: the queue closed before it could be kept (its sweep may have run already, with nothing of this queue to
+    // free): kept, it would stay until another queue closes. The sweep that sees the count also sees the flag, so a
+    // close not seen here is swept at the next send.
+    if slot.is_none() && !tx.shared.closed.load(Ordering::Acquire) {
+        map.insert(tx.shared.id, GkTlsSender::new(tx.shared.clone(), sender));
+    }
     true
 }
 

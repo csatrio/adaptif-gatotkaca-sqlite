@@ -57,7 +57,8 @@ impl GkMemoryBudget {
     }
 
     /// The budget [`GkMemorySizing::Auto`] gives a database whose file is `file_len` bytes long, or that has no file
-    /// (`None`): [`IN_MEMORY`](Self::IN_MEMORY).
+    /// (`None`): [`IN_MEMORY`](Self::IN_MEMORY). So does an empty file (`Some(0)`), which a new database is, and a
+    /// file whose size cannot be read (a warning is logged). `open` counts the `-wal` file in the size.
     ///
     /// For a file, the memory map is the file's size rounded up to a power of two of whole MB (at least 1 MB): a 4 MB
     /// database gets 4 MB, a 5 MB one 8 MB, so the whole file fits and no more is reserved. The page cache is a quarter
@@ -69,7 +70,8 @@ impl GkMemoryBudget {
     pub fn sized_for(file_len: Option<u64>, max_cache_kib: i64) -> Self {
         const MB: u64 = 1 << 20;
         let max_cache_kib = max_cache_kib.max(1);
-        let Some(len) = file_len else {
+        // A new or empty file has nothing to size from yet: it gets what a database with no file gets, not a 1 MB map.
+        let Some(len) = file_len.filter(|&len| len > 0) else {
             return Self::new(
                 Self::IN_MEMORY.mmap_size,
                 Self::IN_MEMORY.cache_size_kib.min(max_cache_kib),
@@ -352,7 +354,6 @@ impl GkSqliteConfig {
     /// ([`GkMemoryBudget::SMALL`]).
     pub fn low_memory() -> Self {
         Self {
-            reader_pragmas: GkSqlitePragmas::reader_low_memory(),
             reader_memory: GkMemorySizing::Fixed(GkMemoryBudget::SMALL),
             writer_memory: GkMemorySizing::Fixed(GkMemoryBudget::SMALL),
             ..Self::default()

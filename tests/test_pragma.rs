@@ -207,6 +207,22 @@ fn extras_apply_in_order() {
 }
 
 #[test]
+fn an_extra_pragma_sqlite_does_not_know_is_refused() {
+    let (_d, _p, conn) = fresh();
+    let misspelt = GkSqlitePragmas::none().with_extra("foriegn_keys", GkPragmaValue::Bool(true));
+    assert!(matches!(
+        misspelt.apply(&conn),
+        Err(GkSqliteErrorEnum::InvalidInput(_))
+    ));
+    // A known one is applied.
+    GkSqlitePragmas::none()
+        .with_extra("user_version", GkPragmaValue::Int(3))
+        .apply(&conn)
+        .unwrap();
+    assert_eq!(int(&conn, "user_version"), 3);
+}
+
+#[test]
 fn none_changes_nothing() {
     let (_d, _p, conn) = fresh();
     let before = (

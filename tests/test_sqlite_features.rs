@@ -1169,6 +1169,18 @@ fn a_panicking_connection_hook_is_an_error() {
 }
 
 #[test]
+fn a_registration_that_panics_on_a_reader_is_named_as_one() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.apply_to_connections(|_, role| {
+        assert!(role == GkConnectionRole::Writer, "expected by the test");
+        Ok(())
+    })
+    .unwrap();
+    let read = db.query_records("SELECT 1", ()).map(drop);
+    assert!(panicked(read, GkPanicError::REGISTRATION));
+}
+
+#[test]
 fn polling_a_completed_future_is_an_error() {
     let (_dir, db) = open_seeded();
     let mut cx = Context::from_waker(Waker::noop());
@@ -1716,4 +1728,64 @@ fn a_write_from_another_thread_stays_out_of_an_open_transaction() {
         })
         .unwrap();
     assert_eq!(kept, ["sql: other", "session: other"]);
+}
+
+#[test]
+fn a_session_does_not_overtake_a_write_its_thread_queued_before_it() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute_batch("CREATE TABLE t (x INTEGER)").unwrap();
+    let db: &GkSqliteDb = &db;
+    thread::scope(|scope| {
+        let (held, is_held) = mpsc::channel();
+        let (go, may_go) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            db.execute_batch("BEGIN IMMEDIATE").unwrap();
+            held.send(()).unwrap();
+            may_go.recv().unwrap();
+            // Long enough for the write and the session below to be queued behind it.
+            thread::sleep(Duration::from_millis(200));
+            db.execute_batch("COMMIT").unwrap();
+        });
+        is_held.recv().unwrap();
+        let earlier = db.execute_async("INSERT INTO t VALUES (1)", ());
+        go.send(()).unwrap();
+        let txn = db.unchecked_transaction().unwrap();
+        let seen: i64 = txn
+            .query_row("SELECT count(*) FROM t", (), |r| r.get(0))
+            .unwrap();
+        txn.execute("INSERT INTO t VALUES (2)", ()).unwrap();
+        txn.commit().unwrap();
+        block_on(earlier).unwrap();
+        assert_eq!(seen, 1, "the session saw the write queued before it");
+        let order: Vec<i64> = db
+            .query_map("SELECT x FROM t ORDER BY rowid", (), |r| r.get(0))
+            .unwrap();
+        assert_eq!(order, [1, 2]);
+    });
+}
+
+#[test]
+fn a_batch_whose_commit_fails_reports_sqlites_message() {
+    let config = GkSqliteConfig {
+        writer_pragmas: GkSqlitePragmas::writer_default().with_foreign_keys(true),
+        ..GkSqliteConfig::default()
+    };
+    let (_dir, db) = open_with(config);
+    db.execute_batch(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY);
+         CREATE TABLE c (p INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED);",
+    )
+    .unwrap();
+    // Checked at COMMIT, which the writer runs for the batch.
+    let failed = block_on(db.execute_async("INSERT INTO c VALUES (7)", ()));
+    let message = match failed {
+        Err(GkSqliteErrorEnum::SqliteError(rusqlite::Error::SqliteFailure(_, message))) => message,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        message
+            .as_deref()
+            .is_some_and(|m| m.contains("FOREIGN KEY")),
+        "{message:?}"
+    );
 }

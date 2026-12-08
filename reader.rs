@@ -176,12 +176,6 @@ pub(crate) struct GkSlotRegistry {
 
 intrusive_refcount!(GkSlotRegistry);
 
-// SAFETY: the list holds one count of each linked slot, which is `Send + Sync`. Threads only push at the head; only the
-// writer thread unlinks (`prune`, `find`), and `close_all` runs once nobody else can touch the list.
-unsafe impl Send for GkSlotRegistry {}
-// SAFETY: as above.
-unsafe impl Sync for GkSlotRegistry {}
-
 impl GkSlotRegistry {
     pub(crate) fn new() -> GkRefCounted<Self> {
         Self {
@@ -496,7 +490,7 @@ impl GkSqliteReader {
                 catch_unwind(AssertUnwindSafe(|| {
                     target.setup.catch_up(conn, applied, done)
                 }))
-                .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::CONNECTION_HOOK))??;
+                .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::REGISTRATION))??;
             }
             // BRANCH: this thread's own memory budget, over the database's
             if fresh && let Some(budget) = memory {

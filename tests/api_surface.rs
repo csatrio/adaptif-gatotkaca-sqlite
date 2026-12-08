@@ -75,6 +75,8 @@ fn batching_rows_and_journal_mode_paths_resolve() {
         requested: GkJournalMode::Wal,
     };
     assert!(refused.to_string().contains("in-memory database"));
+    let spawn = GkSqliteErrorEnum::WriterSpawn(std::io::Error::other("no threads"));
+    assert!(std::error::Error::source(&spawn).is_some());
     let set: fn(&GkSqliteDb, bool) -> Result<(), GkSqliteErrorEnum> = GkSqliteDb::set_autobatch;
     let _ = set;
     let budget = adaptif_gatotkaca_sqlite::GkMemoryBudget::SMALL;

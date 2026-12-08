@@ -316,9 +316,10 @@ fn calls_a_connection_function(sql: &str) -> bool {
             .any(|name| calls_function(sql, name))
 }
 
-/// [`belongs_to_writer`] for a batch, judged by the words in it.
+/// [`belongs_to_writer`] for a batch, judged by the words in it and the connection functions it calls. The second
+/// matters beyond the batch: its answer is cached, and a single statement of the same text trusts the cache.
 pub(crate) fn batch_belongs_to_writer(sql: &str) -> bool {
-    CONNECTION_WORDS.in_text(sql)
+    CONNECTION_WORDS.in_text(sql) || calls_a_connection_function(sql)
 }
 
 /// Whether a batch may hold transaction control, or a statement about the connection: only then does the text of each
@@ -447,7 +448,8 @@ fn remember_readonly(sql: &str, readonly: bool) {
 
 /// Classifies an entire batch of statements.
 /// If any statement in the batch is non-readonly, returns false (route entire batch to writer). So does a batch that
-/// mentions `PRAGMA`, `ATTACH`, `DETACH` or `VACUUM`, without a look at it: preparing some PRAGMAs applies them.
+/// mentions `PRAGMA`, `ATTACH`, `DETACH` or `VACUUM`, without a look at it: preparing some PRAGMAs applies them. So
+/// does one that calls `last_insert_rowid()`, `changes()` or `total_changes()`, which report on the writer.
 ///
 /// SQLite splits the batch, so semicolons in strings, comments and trigger bodies do not.
 pub fn is_readonly_batch(conn: &Connection, sql: &str) -> Result<bool, GkSqliteErrorEnum> {

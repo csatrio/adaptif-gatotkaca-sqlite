@@ -52,16 +52,77 @@ static DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 fn database_file_len(path: &str) -> Option<u64> {
     let file = match path.strip_prefix("file:") {
         Some(uri) => {
-            let (name, query) = uri.split_once('?').unwrap_or((uri, ""));
-            if name == ":memory:" || query.contains("mode=memory") || query.contains("vfs=memdb") {
+            let (name, query) = split_uri(uri);
+            if name == ":memory:"
+                || has_uri_param(query, "mode", "memory")
+                || has_uri_param(query, "vfs", "memdb")
+            {
                 return None;
             }
-            name.strip_prefix("//").unwrap_or(name)
+            // `file://localhost/x` and `file:///x` name `/x`; SQLite refuses any other authority, and so does `open`.
+            let name = match name.strip_prefix("//") {
+                Some(rest) => {
+                    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+                    if !authority.is_empty() && authority != "localhost" {
+                        return None;
+                    }
+                    path
+                }
+                None => name,
+            };
+            percent_decode(name)?
         }
         None if path == ":memory:" || path.is_empty() => return None,
-        None => path,
+        None => path.to_owned(),
     };
-    Some(std::fs::metadata(file).map_or(0, |meta| meta.len()))
+    // The WAL holds pages not yet checkpointed into the file: a database is as large as both.
+    let len_of = |file: &str| match std::fs::metadata(file) {
+        Ok(meta) => Some(meta.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(0),
+        Err(e) => {
+            log::warn!(
+                "cannot read the size of {file} ({e}): its memory is sized as for a database with no file"
+            );
+            None
+        }
+    };
+    let wal = format!("{file}-wal");
+    Some(len_of(&file)?.saturating_add(len_of(&wal)?))
+}
+
+/// A URI's name and its query, without the fragment.
+fn split_uri(uri: &str) -> (&str, &str) {
+    let uri = uri.split_once('#').map_or(uri, |(before, _)| before);
+    uri.split_once('?').unwrap_or((uri, ""))
+}
+
+/// Whether a URI's query sets `key` to `value`.
+fn has_uri_param(query: &str, key: &str, value: &str) -> bool {
+    query
+        .split('&')
+        .any(|param| param.split_once('=') == Some((key, value)))
+}
+
+/// A URI's name with its `%XX` escapes decoded, as SQLite decodes them. `None` when it is not UTF-8 once decoded.
+fn percent_decode(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        let hex = |at: usize| bytes.get(at).and_then(|b| char::from(*b).to_digit(16));
+        match (byte, hex(i + 1), hex(i + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                // Two hex digits make one byte: below 256.
+                out.push(u8::try_from(high * 16 + low).ok()?);
+                i += 3;
+            }
+            _ => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Whether SQLite opens `path` as a database private to each connection: the empty path, an in-memory URI without a
@@ -70,12 +131,13 @@ fn gives_each_connection_its_own(path: &str) -> bool {
     let Some(uri) = path.strip_prefix("file:") else {
         return path.is_empty();
     };
-    let (name, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let (name, query) = split_uri(uri);
     // BRANCH: the memdb VFS shares a database only under a name that starts with `/`
-    if query.contains("vfs=memdb") {
+    if has_uri_param(query, "vfs", "memdb") {
         return !name.starts_with('/');
     }
-    (name == ":memory:" || query.contains("mode=memory")) && !query.contains("cache=shared")
+    (name == ":memory:" || has_uri_param(query, "mode", "memory"))
+        && !has_uri_param(query, "cache", "shared")
 }
 
 // ============================================================================
@@ -181,16 +243,18 @@ impl GkSqliteDb {
             config.writer_pragmas.journal_mode = Some(GkJournalMode::Memory);
         }
         // Memory map and page cache, from the database's size unless set: before any connection opens, so that a new
-        // file counts as empty.
+        // file counts as empty. Resolved on the connections' options, not on the config kept: `config()` hands back
+        // what the caller asked for, and a database opened with it again is sized for its own file.
         let file_len = database_file_len(path);
-        let GkSqliteConfig {
-            reader_memory,
-            writer_memory,
-            max_auto_cache_kib,
-            ..
-        } = config;
-        reader_memory.resolve_on(&mut config.reader_pragmas, file_len, max_auto_cache_kib);
-        writer_memory.resolve_on(&mut config.writer_pragmas, file_len, max_auto_cache_kib);
+        let mut reader_options = config.reader_options();
+        let mut writer_options = config.writer_options();
+        let max_cache_kib = config.max_auto_cache_kib;
+        config
+            .reader_memory
+            .resolve_on(&mut reader_options.pragmas, file_len, max_cache_kib);
+        config
+            .writer_memory
+            .resolve_on(&mut writer_options.pragmas, file_len, max_cache_kib);
         let normalized_path: Box<str> = if path == ":memory:" {
             // The `memdb` VFS shares one database between connections, with ordinary locks that wait out
             // `busy_timeout`. A shared cache fails at once while the writer is busy.
@@ -206,7 +270,7 @@ impl GkSqliteDb {
             &GkWriterQueueConfig {
                 capacity: config.writer_queue_size,
             },
-            config.writer_options(),
+            writer_options,
             &config.writer_thread,
             config.idle_transaction_timeout,
             config.spin,
@@ -228,7 +292,7 @@ impl GkSqliteDb {
             refs: AtomicU32::new(0),
             id,
             path: normalized_path,
-            reader_options: config.reader_options(),
+            reader_options,
             config,
             writer,
             committed,

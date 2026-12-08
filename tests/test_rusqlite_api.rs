@@ -1003,9 +1003,9 @@ fn a_small_system_sets_every_connections_memory_when_opening() {
 #[test]
 fn memory_is_changed_at_run_time_for_every_connection_and_for_one_thread() {
     let (_dir, db) = open();
-    // Sized when it opened, from a new, empty file: 1 MB of mmap, a quarter of it of cache.
-    assert_eq!(reader_memory(&db), (1 << 20, -256), "the default");
-    assert_eq!(writer_memory(&db), (1 << 20, -256));
+    // Sized when it opened, from a new, empty file: as a database with no file, 8 MB of mmap and 2 MB of cache.
+    assert_eq!(reader_memory(&db), (8 << 20, -2048), "the default");
+    assert_eq!(writer_memory(&db), (8 << 20, -2048));
     // Every connection: this thread's reader, open already, and a new thread's.
     db.set_memory(GkMemoryBudget::new(4 << 20, 1024)).unwrap();
     assert_eq!(writer_memory(&db), (4 << 20, -1024));
@@ -1050,7 +1050,6 @@ fn memory_is_sized_from_the_database_by_default() {
     // The rule: the file rounded up to a power of two of MB, a quarter of it of cache, at most 64 MB of cache.
     let mb = 1i64 << 20;
     for (len, mmap_mb, cache_kib) in [
-        (0, 1, 256),
         (1, 1, 256),
         (4 << 20, 4, 1024),
         ((4 << 20) + 1, 8, 2048),
@@ -1068,6 +1067,11 @@ fn memory_is_sized_from_the_database_by_default() {
     );
     assert_eq!(
         GkMemoryBudget::sized_for(None, GkMemoryBudget::MAX_SIZED_CACHE_KIB),
+        GkMemoryBudget::IN_MEMORY
+    );
+    // An empty file, which a new database is, has nothing to size from: it is sized as having none.
+    assert_eq!(
+        GkMemoryBudget::sized_for(Some(0), GkMemoryBudget::MAX_SIZED_CACHE_KIB),
         GkMemoryBudget::IN_MEMORY
     );
 
@@ -1155,4 +1159,110 @@ fn memory_is_sized_from_the_database_by_default() {
     shared.writer_pragmas.journal_mode = Some(GkJournalMode::Memory);
     let shared = GkSqliteDb::open("file:/gk_sized?vfs=memdb", shared).unwrap();
     assert_eq!(cache(&shared), -2048);
+}
+
+#[test]
+fn a_new_database_file_gets_the_budget_of_a_database_with_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("new.db");
+    let db = GkSqliteDb::open(path.to_str().unwrap(), GkSqliteConfig::default()).unwrap();
+    assert_eq!(writer_memory(&db), (8 << 20, -2048));
+    assert_eq!(reader_memory(&db), (8 << 20, -2048));
+}
+
+#[test]
+fn a_config_handed_back_is_sized_again_for_the_next_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("big.db");
+    {
+        let db = GkSqliteDb::open(big.to_str().unwrap(), GkSqliteConfig::default()).unwrap();
+        db.execute_batch("CREATE TABLE b (x BLOB)").unwrap();
+        db.execute_many(
+            "INSERT INTO b VALUES (zeroblob(?1))",
+            (0..3).map(|_| (1_000_000,)),
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+    }
+    let new = dir.path().join("new.db");
+    let first = GkSqliteDb::open(new.to_str().unwrap(), GkSqliteConfig::default()).unwrap();
+    // What was asked for, not what the new file was sized to.
+    assert_eq!(first.config().reader_pragmas.cache_size_kib, None);
+    assert_eq!(first.config().writer_pragmas.mmap_size, None);
+    let second = GkSqliteDb::open(big.to_str().unwrap(), first.config().clone()).unwrap();
+    assert_eq!(writer_memory(&second), (4 << 20, -1024));
+    assert_eq!(reader_memory(&second), (4 << 20, -1024));
+}
+
+#[test]
+fn a_uri_is_sized_from_the_file_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("my db.db");
+    {
+        let db = GkSqliteDb::open(path.to_str().unwrap(), GkSqliteConfig::default()).unwrap();
+        db.execute_batch("CREATE TABLE b (x BLOB)").unwrap();
+        db.execute_many(
+            "INSERT INTO b VALUES (zeroblob(?1))",
+            (0..3).map(|_| (1_000_000,)),
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+    }
+    let escaped = path.to_str().unwrap().replace(' ', "%20");
+    for uri in [
+        format!("file:{escaped}"),
+        format!("file://localhost{escaped}?mode=rwc#part"),
+    ] {
+        let db = GkSqliteDb::open(&uri, GkSqliteConfig::default()).unwrap();
+        assert_eq!(writer_memory(&db), (4 << 20, -1024), "{uri}");
+    }
+}
+
+#[test]
+fn the_low_memory_preset_can_hand_one_side_back_to_auto_sizing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("low.db");
+    let config =
+        adaptif_gatotkaca_sqlite::GkSqliteConfigBuilder::from_config(GkSqliteConfig::low_memory())
+            .reader_memory(adaptif_gatotkaca_sqlite::GkMemorySizing::Auto)
+            .build()
+            .unwrap();
+    let db = GkSqliteDb::open(path.to_str().unwrap(), config).unwrap();
+    assert_eq!(writer_memory(&db), (0, -2048));
+    assert_eq!(reader_memory(&db), (8 << 20, -2048));
+}
+
+#[test]
+fn a_journal_mode_sqlite_refuses_at_run_time_is_an_error() {
+    let db = GkSqliteDb::open(":memory:", GkSqliteConfig::default()).unwrap();
+    let refused = db.pragma_update(None, "journal_mode", "wal");
+    assert!(
+        matches!(&refused, Err(GkSqliteErrorEnum::JournalModeRefused { kept, .. }) if kept.eq_ignore_ascii_case("memory")),
+        "{refused:?}"
+    );
+    // One it can take is set, as before.
+    let (_dir, db) = open();
+    db.pragma_update(None, "JOURNAL_MODE", "delete").unwrap();
+    let mode: String = db
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+}
+
+#[test]
+fn a_session_query_that_writes_counts_for_last_insert_rowid() {
+    let (_dir, db) = open();
+    db.execute_batch("CREATE TABLE r (id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    let txn = db.unchecked_transaction().unwrap();
+    let id: i64 = txn
+        .query_row(
+            "INSERT INTO r (id, v) VALUES (41, 'a') RETURNING id",
+            (),
+            |r| r.get(0),
+        )
+        .unwrap();
+    txn.commit().unwrap();
+    assert_eq!(id, 41);
+    assert_eq!((db.last_insert_rowid(), db.changes()), (41, 1));
 }

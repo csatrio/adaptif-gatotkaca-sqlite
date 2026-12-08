@@ -292,6 +292,21 @@ fn pragma_sql(
 
 type GkSqliteValueArg = crate::GkSqliteValue;
 
+/// The journal mode SQLite names `name`, any case.
+fn journal_mode_named(name: &str) -> Option<crate::GkJournalMode> {
+    use crate::GkJournalMode as Mode;
+    [
+        Mode::Wal,
+        Mode::Delete,
+        Mode::Truncate,
+        Mode::Persist,
+        Mode::Memory,
+        Mode::Off,
+    ]
+    .into_iter()
+    .find(|mode| mode.as_str().eq_ignore_ascii_case(name))
+}
+
 impl GkSqliteDb {
     /// The value of a pragma, as rusqlite's `pragma_query_value`: `PRAGMA schema.name`, its one row to `f`. Pragmas
     /// are about the writer's connection: readers' settings come from `reader_pragmas`.
@@ -338,14 +353,36 @@ impl GkSqliteDb {
 
     /// Sets a pragma, as rusqlite's `pragma_update`: `PRAGMA schema.name = value`, any rows it returns ignored. It runs
     /// on the writer; set readers' pragmas with `reader_pragmas` or [`apply_to_connections`](Self::apply_to_connections).
+    ///
+    /// One difference: SQLite answers a `journal_mode` it cannot set (WAL on an in-memory database) with the mode it
+    /// kept, not with an error; here that is [`JournalModeRefused`](GkSqliteErrorEnum::JournalModeRefused), as when
+    /// the database opens.
     pub fn pragma_update(
         &self,
         schema: Option<&str>,
         name: &str,
         value: impl GkParam,
     ) -> Result<(), GkSqliteErrorEnum> {
-        let sql = pragma_sql(schema, name, Some((value.into_value()?, true)))?;
-        self.execute_batch(&sql).map(drop)
+        let value = value.into_value()?;
+        let requested = match &value {
+            GkSqliteValueArg::Text(mode) if name.eq_ignore_ascii_case("journal_mode") => {
+                journal_mode_named(mode)
+            }
+            _ => None,
+        };
+        let sql = pragma_sql(schema, name, Some((value, true)))?;
+        let Some(requested) = requested else {
+            return self.execute_batch(&sql).map(drop);
+        };
+        let kept: String = self.query_row(&sql, (), |row| row.get(0))?;
+        // BRANCH: SQLite kept another mode
+        if !kept.eq_ignore_ascii_case(requested.as_str()) {
+            return Err(GkSqliteErrorEnum::JournalModeRefused {
+                kept: kept.into(),
+                requested,
+            });
+        }
+        Ok(())
     }
 
     /// Sets a pragma and reads the one row it returns, as rusqlite's `pragma_update_and_check`.
@@ -381,8 +418,15 @@ fn refresh_schema(conn: &Connection, schema: Option<&str>) -> rusqlite::Result<(
     sql.push_str("sqlite_schema LIMIT 0");
     match conn.prepare_cached(&sql) {
         Ok(mut stmt) => stmt.raw_query().next().map(drop),
-        // BRANCH: a schema this connection lacks (one the writer attached): the writer is asked next
-        Err(_) if schema.is_some() => Ok(()),
+        // BRANCH: a schema this connection may lack (one the writer attached): the writer is asked next. Every
+        // connection has `main` and `temp`, so a failure there is a failure.
+        Err(_)
+            if schema.is_some_and(|name| {
+                !name.eq_ignore_ascii_case("main") && !name.eq_ignore_ascii_case("temp")
+            }) =>
+        {
+            Ok(())
+        }
         Err(e) => Err(e),
     }
 }

@@ -32,6 +32,8 @@ pub enum GkSqliteErrorEnum {
         /// The mode asked for.
         requested: GkJournalMode,
     },
+    /// The operating system would not start the writer thread (too many threads, no memory for its stack): the cause.
+    WriterSpawn(std::io::Error),
 }
 
 pub type GkSqliteError = GkSqliteErrorEnum;
@@ -68,6 +70,9 @@ impl GkPanicError {
     pub const THREAD_EXITING: Self = Self(4);
     /// The writer thread panicked before it opened the database: in its `on_start` hook, for one.
     pub const WRITER_START: Self = Self(5);
+    /// A registration made with `apply_to_connections` (or a function, collation or hook registered at run time)
+    /// panicked while a reader applied it.
+    pub const REGISTRATION: Self = Self(6);
 
     /// The numeric code.
     #[inline(always)]
@@ -84,6 +89,7 @@ impl GkPanicError {
             3 => "a future was polled after it completed",
             4 => "the calling thread is exiting",
             5 => "the writer thread panicked while starting",
+            6 => "a registration for every connection panicked on a reader",
             _ => "unknown panic",
         }
     }
@@ -114,6 +120,9 @@ impl fmt::Display for GkSqliteErrorEnum {
             ),
             Self::JournalModeRefused { kept, requested } => {
                 journal_mode_refused(f, kept, *requested)
+            }
+            Self::WriterSpawn(err) => {
+                write!(f, "The SQLite writer thread could not be started: {err}")
             }
         }
     }
@@ -167,6 +176,7 @@ impl std::error::Error for GkSqliteErrorEnum {
         // BRANCH: Return underlying source if Sqlite variant
         match self {
             Self::SqliteError(err) => Some(err),
+            Self::WriterSpawn(err) => Some(err),
             _ => None,
         }
     }

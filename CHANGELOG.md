@@ -21,6 +21,10 @@
 - `GkSqliteReader::with_connection` is gone (readers live in per-thread slots of a database now; use `read`). `GkSqliteWriterHandle::new` is crate-private.
 - `GkSqliteMsg` has a new variant, `Internal(GkInternalMsg)`, for commands only the crate can build: a match on the message type must handle it. A `Control` with one of the crate's own command numbers is refused.
 - `GkSqliteConfig` has a new public field, `autobatch`, and its fields are in a new order: a struct literal without `..Default::default()` must add it.
+- `GkSqliteErrorEnum` has a new variant, `WriterSpawn(std::io::Error)`: the operating system would not start the writer thread. It was `InvalidInput`, with the cause only in the log.
+- `GkSqliteMsg::SessionQuery` answers with a `GkSqliteRows`, as `ReadFallback` does.
+- `pragma_update(.., "journal_mode", mode)` fails with `JournalModeRefused` when SQLite keeps another mode, as `open` does; rusqlite's returns `Ok`.
+- `GkSqlitePragmas::apply` (and so `open`) refuses an extra pragma (`with_extra`) SQLite does not know, which SQLite ignores without an error: a misspelt name did nothing, unnoticed.
 
 ### Added
 - `GkSqliteConfig::autobatch` (builder `autobatch`, run time `set_autobatch` and `is_autobatch`): off, every write and `transaction` closure has a transaction of its own, so no caller's failure, or `COMMIT` inside a closure, decides another's outcome, at the cost of a commit per write. README, "Batching".
@@ -61,10 +65,19 @@
   - Closed slots of dropped databases leave a thread's map at its next use of any database, not only when it makes a new slot.
 - `GkSqliteConfig::validate` refuses writer pragmas the router cannot work with: `locking_mode = EXCLUSIVE` (it locks out every reader) and `query_only = true`.
 - A panic while the writer thread starts (in its `on_start` hook, for one) fails `open` with `Panic(GkPanicError::WRITER_START)`, not `WriterDead`.
+- A run-time registration (`apply_to_connections`, a function) that panics on a reader is `Panic(GkPanicError::REGISTRATION)`, not `CONNECTION_HOOK`.
+- A read-only `execute_batch` of `SELECT last_insert_rowid()` (or `changes()`, `total_changes()`) ran on a reader and left its answer cached, so that the same `query_row` afterwards ran there too and returned 0.
+- A session (`unchecked_transaction`, `begin_session`) waiting for the writer started before writes its thread had queued earlier (`execute_async`), and did not see them; what waits for the writer now runs in arrival order.
+- A query in a session that writes (`INSERT ... RETURNING`) counts for `last_insert_rowid` and `changes`.
+- A failed batch `COMMIT` (a deferred foreign key, a full disk) gives every write SQLite's message, not only its code.
+- `table_exists` and `column_exists` with `Some("main")` or `Some("temp")` report a failure to refresh the reader's schema instead of answering from a stale one.
+- Registrations replaced while readers kept walking the list, one overlapping the next, were never freed (the reclaim waited for a moment with no reader at all): it now waits only for the readers that may stand on them (two epochs).
+- A thread's first send to a queue that was closing could keep its sender, and its slab, until another queue closed.
 
 ### Changed
 - The memory map and page cache are sized from the database by default (`GkMemorySizing::Auto`), on the writer and every reader, instead of 256 MB of mmap and 64 MB of cache per reader (and SQLite's 2 MB, no mmap, on the writer). With a file: the mmap is the file's size rounded up to a power of two of whole MB (at least 1 MB), the cache a quarter of it, at most `max_auto_cache_kib` (builder `max_auto_cache_kib`, 64 MB by default). With no file: 8 MB of mmap, 2 MB of cache. It is read when the database opens. `GkSqlitePragmas::reader_default()` no longer sets either; set them there, or use `GkMemoryBudget::LARGE`, to keep the old values.
-- `GkSqliteConfig::low_memory()` gives the writer no mmap and a 2 MB page cache too, not only the readers.
+- `GkSqliteConfig::low_memory()` gives the writer no mmap and a 2 MB page cache too, not only the readers. It sets them through `reader_memory` and `writer_memory` alone, no longer through `reader_pragmas` too, so `.reader_memory(GkMemorySizing::Auto)` on it works.
+- Auto sizing: a new or empty file gets what a database with no file gets (8 MB of mmap, 2 MB of cache), not 1 MB and 256 KB; the `-wal` file counts in the size; a `file:` URI is read as SQLite reads it (`%XX` escapes, `//localhost`, a `#fragment`, `mode=memory` as a parameter); a file whose size cannot be read gets the no-file budget, with a warning. The sizes are set on the connections, not written into the config: `config()` returns what was asked for, and a database opened with it again is sized for its own file.
 - `just check` runs clippy with no features, with all of them, and with each feature that gates code on its own; `just test` runs with all of them.
 - `GkSqliteConfig` has a new public field, `spin`: a struct literal without `..Default::default()` must add it. `GkSqliteWriterHandle::new` takes the spin options as its last argument.
 

@@ -425,11 +425,7 @@ impl GkSqliteDb {
             sql: GkSqlText::from_copy(sql),
             params: params.into_params()?,
         };
-        let records = self.writer.call(|reply| GkSqliteMsg::SessionQuery {
-            session_id,
-            cmd,
-            reply,
-        })?;
+        let records = self.session_query(session_id, cmd)?;
         Self::map_records(records, f)
     }
 
@@ -443,11 +439,26 @@ impl GkSqliteDb {
             sql: GkSqlText::from_copy(sql),
             params: params.into_params()?,
         };
-        self.writer.call(|reply| GkSqliteMsg::SessionQuery {
-            session_id,
-            cmd,
-            reply,
-        })
+        self.session_query(session_id, cmd)
+    }
+
+    /// Runs a query in a session. When it wrote (`INSERT ... RETURNING`), the write counts for `last_insert_rowid`
+    /// and `changes`, as a session's `execute` does.
+    fn session_query(
+        &self,
+        session_id: u64,
+        cmd: GkSqliteReadCommand,
+    ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum> {
+        let GkSqliteRows { write, records } =
+            self.writer.call(|reply| GkSqliteMsg::SessionQuery {
+                session_id,
+                cmd,
+                reply,
+            })?;
+        if let Some(write) = write {
+            self.note_write(&write);
+        }
+        Ok(records)
     }
 
     pub fn session_query_row<T, P, F>(
@@ -465,11 +476,7 @@ impl GkSqliteDb {
             sql: GkSqlText::from_copy(sql),
             params: params.into_params()?,
         };
-        let records = self.writer.call(|reply| GkSqliteMsg::SessionQuery {
-            session_id,
-            cmd,
-            reply,
-        })?;
+        let records = self.session_query(session_id, cmd)?;
         Self::map_first_record(records, f)
     }
 

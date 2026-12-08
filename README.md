@@ -251,7 +251,7 @@ Where each runs, since there are several connections:
 | Kind | Methods | Runs on |
 |---|---|---|
 | Queries | `query_one`, `query_row_and_then`, `query_and_then` (collected, up to the first error) | as `query_row` |
-| Pragmas | `pragma_query_value`, `pragma_query`, `pragma`, `pragma_update`, `pragma_update_and_check` | the writer (set readers' with `reader_pragmas` or `apply_to_connections`) |
+| Pragmas | `pragma_query_value`, `pragma_query`, `pragma`, `pragma_update`, `pragma_update_and_check` | the writer (set readers' with `reader_pragmas` or `apply_to_connections`). A `journal_mode` SQLite will not set is `JournalModeRefused`, not a quiet `Ok` |
 | State | `last_insert_rowid`, `changes` | the calling thread's last synchronous write |
 | | `total_changes`, `is_busy`, `is_readonly`, `db_name`, `db_config`, `limit` (`limits`) | the writer, at once |
 | | `is_autocommit` | the calling thread: no `BEGIN` of its own open |
@@ -340,8 +340,8 @@ let config = GkSqliteConfig::builder()
 
 **The default, `GkMemorySizing::Auto`, sizes them from the database when it opens**, so that a small database does not reserve memory it cannot use:
 
-- A database with a file: the memory map is the file's size rounded up to a power of two of whole MB (at least 1 MB), and the page cache a quarter of that, at most 64 MB (the cap is `max_auto_cache_kib` in the builder: lower it for a small system with a large database, or set `i32::MAX` to take it away). A 4 MB database gets 4 MB of mmap and 1 MB of cache; a 5 MB one, 8 MB and 2 MB; a new, empty one, 1 MB and 256 KB. The size is read once, at open: a database that grows a lot keeps its budget until it is opened again or `set_memory` changes it.
-- A database with no file (`:memory:`, an in-memory URI): 8 MB of mmap and 2 MB of cache. (An in-memory database has nothing to map, so in effect only the cache applies.)
+- A database with a file: the memory map is the file's size rounded up to a power of two of whole MB (at least 1 MB), and the page cache a quarter of that, at most 64 MB (the cap is `max_auto_cache_kib` in the builder: lower it for a small system with a large database, or set `i32::MAX` to take it away). A 4 MB database gets 4 MB of mmap and 1 MB of cache; a 5 MB one, 8 MB and 2 MB. The size counts the `-wal` file, and is read once, at open: a database that grows a lot keeps its budget until it is opened again or `set_memory` changes it.
+- A database with no file (`:memory:`, an in-memory URI), a new or empty one, or one whose size cannot be read (a warning is logged): 8 MB of mmap and 2 MB of cache. (An in-memory database has nothing to map, so in effect only the cache applies.)
 - An `mmap_size` or `cache_size_kib` set in `reader_pragmas` or `writer_pragmas` stays; `Auto` sizes only what is left unset. A fixed budget goes over the pragmas.
 
 `GkMemoryBudget::sized_for(file_len, max_cache_kib)` gives the rule's result for a size, to check it. Presets: `GkMemoryBudget::SMALL` (no mmap, 2 MB of cache: SQLite's own defaults, which plain rusqlite has), `IN_MEMORY` (8 MB, 2 MB), `LARGE` (256 MB, 64 MB: for a server with a large database). `GkSqliteConfig::low_memory()` gives every connection `SMALL`.
@@ -372,7 +372,7 @@ The writer commits the writes waiting in its queue together: one transaction, on
 
 ### Pragmas
 
-`GkSqlitePragmas` has typed fields for `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint` and others. Unknown pragmas go through `with_extra(name, value)`, which validates the value:
+`GkSqlitePragmas` has typed fields for `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint` and others. Unknown pragmas go through `with_extra(name, value)`, which validates the value; applying one SQLite does not know (a misspelt name, which SQLite would ignore) fails:
 
 ```rust
 use adaptif_gatotkaca_sqlite::GkSqlitePragmas;
