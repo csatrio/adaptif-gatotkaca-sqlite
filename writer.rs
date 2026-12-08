@@ -560,6 +560,7 @@ impl GkSqliteWriterHandle {
             Err(_) => {
                 if thread_handle.join().is_err() {
                     log::error!("SQLite writer thread panicked while opening the database");
+                    return Err(GkSqliteErrorEnum::Panic(GkPanicError::WRITER_START));
                 }
                 return Err(GkSqliteErrorEnum::WriterDead);
             }
@@ -929,7 +930,20 @@ impl GkWriter {
 
     /// Runs a closure that touches only settings of the connection, and answers with the commit counter.
     fn on_setting(&mut self, body: GkTransactionBody, reply: GkCounterReply) {
-        let result = run_body(body, &mut self.conn);
+        let was_open = !self.conn.is_autocommit();
+        let mut result = run_body(body, &mut self.conn);
+        // BRANCH: the closure ended the transaction it ran in, which a setting must not: a held one is lost to its
+        // holder, and a batch's writes are failed, since whether they were kept cannot be told
+        if was_open && self.conn.is_autocommit() {
+            if self.lease.is_some() {
+                self.release(true);
+            } else {
+                self.fail_batch(rusqlite::ffi::SQLITE_ABORT_ROLLBACK);
+            }
+            result = result.and(Err(GkSqliteErrorEnum::InvalidInput(
+                "a connection setting ended the open transaction",
+            )));
+        }
         reply.send(result.map(|()| self.committed.load(Ordering::Acquire)));
     }
 
@@ -952,6 +966,11 @@ impl GkWriter {
             self.seq += 1;
             self.committed.store(self.seq, Ordering::Release);
         } else {
+            // BRANCH: the closure committed the holder's transaction itself: published, as a body's commit is
+            if result.is_ok() && self.conn.is_autocommit() {
+                self.seq += 1;
+                self.committed.store(self.seq, Ordering::Release);
+            }
             self.end_if_closed(result.is_err());
         }
         reply.send(result.map(|()| self.committed.load(Ordering::Acquire)));
@@ -977,13 +996,24 @@ impl GkWriter {
         ) {
             self.aborted.swap_remove(index);
         }
+        let lone_rollback = match &job {
+            GkJob::Command(GkSqliteWriteCommand::ExecuteBatch { sql }, _) => {
+                self.conn.prepare(sql).is_ok()
+            }
+            _ => true,
+        };
         match (verb, job) {
             (Some(GkTxnVerb::Begin), job) => return Some(job),
-            // BRANCH: what a lone ROLLBACK asks for has already happened
+            // BRANCH: what a lone ROLLBACK asks for has already happened. A batch is one when SQLite reads one
+            // statement in it: preparing it runs nothing.
             (
                 Some(GkTxnVerb::Rollback),
                 GkJob::Command(GkSqliteWriteCommand::Execute { .. }, reply),
-            ) => reply.send(Ok(GkSqliteWriteOutcome {
+            )
+            | (
+                Some(GkTxnVerb::Rollback),
+                GkJob::Command(GkSqliteWriteCommand::ExecuteBatch { .. }, reply),
+            ) if lone_rollback => reply.send(Ok(GkSqliteWriteOutcome {
                 rows: 0,
                 seq: self.seq,
                 last_insert_rowid: 0,

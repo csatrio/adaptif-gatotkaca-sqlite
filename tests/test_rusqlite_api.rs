@@ -265,6 +265,13 @@ fn connection_state_is_answered() {
     // A temporary table lives on the writer.
     db.execute_batch("CREATE TEMP TABLE scratch (x)").unwrap();
     assert!(db.table_exists(Some("temp"), "scratch").unwrap());
+    // A table this thread's open transaction created, and a column it added, are seen, as on one connection.
+    db.execute_batch("BEGIN; CREATE TABLE fresh (a); ALTER TABLE t ADD COLUMN extra")
+        .unwrap();
+    assert!(db.table_exists(None, "fresh").unwrap());
+    assert!(db.column_exists(None, "t", "extra").unwrap());
+    db.execute_batch("ROLLBACK").unwrap();
+    assert!(!db.table_exists(None, "fresh").unwrap());
     db.cache_flush().unwrap();
     db.release_memory().unwrap();
     db.busy_timeout(std::time::Duration::from_secs(2)).unwrap();
@@ -301,6 +308,34 @@ fn the_writer_connection_runs_a_closure_outside_any_transaction() {
     db.execute("INSERT INTO t (id, name) VALUES (3, 'y')", ())
         .unwrap();
     assert_eq!(names(&db), ["w", "y"]);
+    // Inside this thread's transaction, a closure that commits it publishes the commit, and ends the transaction.
+    db.execute_batch("BEGIN; INSERT INTO t (id, name) VALUES (4, 'z')")
+        .unwrap();
+    let before = db.last_committed();
+    db.writer_connection(|conn| Ok(conn.execute_batch("COMMIT")?))
+        .unwrap();
+    assert!(db.last_committed() > before, "the commit is published");
+    assert!(!db.in_transaction());
+    assert_eq!(names(&db), ["w", "y", "z"]);
+}
+
+#[test]
+fn a_setting_that_ends_the_open_transaction_is_refused() {
+    let (_dir, db) = open();
+    db.execute_batch("BEGIN; INSERT INTO t (id, name) VALUES (1, 'a')")
+        .unwrap();
+    let ended = db.apply_to_connections(|conn, _| conn.execute_batch("ROLLBACK"));
+    assert!(matches!(ended, Err(GkSqliteErrorEnum::InvalidInput(_))));
+    // The transaction is gone, and the thread is told so rather than writing on its own.
+    assert!(!db.in_transaction());
+    assert!(matches!(
+        db.execute("INSERT INTO t (id, name) VALUES (2, 'b')", ()),
+        Err(GkSqliteErrorEnum::TransactionAborted)
+    ));
+    db.execute_batch("ROLLBACK").unwrap();
+    db.execute("INSERT INTO t (id, name) VALUES (3, 'c')", ())
+        .unwrap();
+    assert_eq!(names(&db), ["c"]);
 }
 
 // ============================================================================
@@ -630,11 +665,72 @@ fn serialize_gives_the_committed_database() {
         .unwrap();
     let bytes = db.serialize("main").unwrap();
     assert!(bytes.starts_with(b"SQLite format 3\0"));
+    // An in-memory database, with writes going on while it is copied: each copy is a whole database.
+    let memory = GkSqliteDb::open_in_memory().unwrap();
+    memory.execute("CREATE TABLE big (b BLOB)", ()).unwrap();
+    thread::scope(|scope| {
+        let writer = &memory;
+        scope.spawn(move || {
+            for _ in 0..200 {
+                writer
+                    .execute("INSERT INTO big VALUES (zeroblob(8192))", ())
+                    .unwrap();
+            }
+        });
+        for _ in 0..50 {
+            let copy = memory.serialize("main").unwrap();
+            let mut check = rusqlite::Connection::open_in_memory().unwrap();
+            check
+                .deserialize_read_exact(rusqlite::MAIN_DB, &copy[..], copy.len(), true)
+                .unwrap();
+            let ok: String = check
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ok, "ok");
+        }
+    });
 }
 
 // ============================================================================
 // Transaction Guards
 // ============================================================================
+
+#[test]
+fn a_guard_that_panics_on_drop_rolls_back_first() {
+    let (_dir, db) = open();
+    // A busy timeout short enough that a session left open fails the write below rather than waiting it out.
+    let quick = GkSqliteConfig::builder()
+        .busy_timeout(std::time::Duration::from_millis(300))
+        .build()
+        .unwrap();
+    let path = db.path().to_owned();
+    drop(db);
+    let db = GkSqliteDb::open(&path, quick).unwrap();
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut tx = db.unchecked_transaction().unwrap();
+        tx.set_drop_behavior(DropBehavior::Panic);
+        tx.execute("INSERT INTO t (id, name) VALUES (1, 'kept?')", ())
+            .unwrap();
+    }));
+    assert!(dropped.is_err(), "DropBehavior::Panic panics");
+    let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut sp = db.savepoint().unwrap();
+        sp.set_drop_behavior(DropBehavior::Panic);
+        sp.execute("INSERT INTO t (id, name) VALUES (2, 'kept?')", ())
+            .unwrap();
+        let _ = sp.finish();
+    }));
+    assert!(finished.is_err(), "finish with DropBehavior::Panic panics");
+    // Both were rolled back and their sessions ended: another thread writes at once.
+    thread::scope(|scope| {
+        scope
+            .spawn(|| db.execute("INSERT INTO t (id, name) VALUES (3, 'c')", ()))
+            .join()
+            .unwrap()
+            .unwrap();
+    });
+    assert_eq!(names(&db), ["c"]);
+}
 
 #[test]
 fn a_transaction_guard_commits_rolls_back_and_ends_when_dropped() {

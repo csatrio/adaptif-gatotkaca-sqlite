@@ -54,6 +54,17 @@ fn on_writer(db: &GkSqliteDb, pragma: &'static str) -> i64 {
         .unwrap()
 }
 
+/// The value of a setting on this thread's reader. `read` is ready at once: one poll answers it.
+fn on_reader(db: &GkSqliteDb, pragma: &'static str) -> i64 {
+    let mut future =
+        std::pin::pin!(db.read(move |conn| Ok(conn.query_row(pragma, [], |r| r.get(0))?)));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(value) => value.unwrap(),
+        std::task::Poll::Pending => panic!("a read was not ready at once"),
+    }
+}
+
 fn orphan(db: &GkSqliteDb) -> Result<usize, GkSqliteErrorEnum> {
     db.execute("INSERT INTO child VALUES (99)", ())
         .map(|o| o.rows)
@@ -152,7 +163,54 @@ fn classifying_a_batch_leaves_the_reader_alone() {
     let scratch = GkScratch::new();
     let db = &scratch.db;
     db.execute_batch("PRAGMA query_only=0; SELECT 1;").unwrap();
-    assert_eq!(int(db, "PRAGMA query_only"), 1);
+    assert_eq!(on_reader(db, "PRAGMA query_only"), 1);
+    // Read back through the router, a setting is the writer's, where it was set.
+    assert_eq!(int(db, "PRAGMA query_only"), 0);
+}
+
+#[test]
+fn a_setting_reads_back_as_it_was_set() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    for (set, read, value) in [
+        ("PRAGMA cache_size=-123", "PRAGMA cache_size", -123),
+        ("PRAGMA busy_timeout=777", "PRAGMA busy_timeout", 777),
+        ("PRAGMA temp_store=2", "PRAGMA temp_store", 2),
+        (
+            "PRAGMA wal_autocheckpoint=55",
+            "PRAGMA wal_autocheckpoint",
+            55,
+        ),
+    ] {
+        db.execute_batch(set).unwrap();
+        assert_eq!(int(db, read), value, "{read}");
+    }
+}
+
+#[test]
+fn connection_functions_report_on_the_writer() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "CREATE TABLE t(a)");
+    run(db, "INSERT INTO t VALUES (1)");
+    run(db, "INSERT INTO t VALUES (2)");
+    assert_eq!(int(db, "SELECT last_insert_rowid()"), 2);
+    assert_eq!(int(db, "SELECT changes()"), 1);
+    assert!(int(db, "SELECT total_changes()") >= 2);
+    // Still a read: a table named like the function stays on the reader, and works.
+    run(db, "CREATE TABLE changes(a)");
+    assert_eq!(int(db, "SELECT count(*) FROM changes"), 0);
+}
+
+#[test]
+fn explaining_a_pragma_leaves_the_reader_alone() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "CREATE TABLE w(a)");
+    run(db, "INSERT INTO w VALUES ('ABC')");
+    db.query_map("EXPLAIN PRAGMA case_sensitive_like=1", (), |_| Ok(()))
+        .unwrap();
+    assert_eq!(int(db, "SELECT count(*) FROM w WHERE a LIKE 'abc'"), 1);
 }
 
 #[test]

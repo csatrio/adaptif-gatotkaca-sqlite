@@ -205,6 +205,21 @@ impl GkSqlWords {
     }
 }
 
+/// Whether `sql` calls function `name` (lowercase): the whole word, in any case, then `(` after any blanks. Strings and
+/// comments are not told apart, so a mention there counts too.
+pub(crate) fn calls_function(sql: &str, name: &str) -> bool {
+    let (text, name) = (sql.as_bytes(), name.as_bytes());
+    (0..text.len().saturating_sub(name.len() - 1)).any(|start| {
+        let end = start + name.len();
+        text[start..end].eq_ignore_ascii_case(name)
+            && is_whole_word(text, start, end)
+            && text[end..]
+                .iter()
+                .find(|b| !b.is_ascii_whitespace())
+                .is_some_and(|&b| b == b'(')
+    })
+}
+
 /// Whether `text[start..end]` is a word of its own: no word byte touches it on either side.
 #[inline]
 fn is_whole_word(text: &[u8], start: usize, end: usize) -> bool {

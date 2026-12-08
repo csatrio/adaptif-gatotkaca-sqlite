@@ -14,8 +14,22 @@
 - Spinning can be turned off: `GkSqliteConfig::spin` takes a `GkSpinOptions { writer, callers }` (`ON` by default, or `OFF`), and the builder has `spin`, `writer_spin` and `caller_spin`. With it off, the writer thread and blocked callers sleep at once instead of waiting awake a few microseconds. `GkReplyReceiver::wait_asleep` is the reply wait without the window awake.
 - The rusqlite comparison has a last section with spinning on, off, and rusqlite, and the CPU cores each kept busy. `libc` is a dev-dependency on Unix for it (already in the tree through `tempfile`).
 
+### Fixed
+- A crate feature turns on the crate features its rusqlite feature turns on: `window` brings `functions`, `preupdate_hook` and `session` bring `hooks`, and so on, so `--features window` alone builds and has `create_window_function`. `modern-full` turns on every crate feature it covers, not only rusqlite's.
+- The `log` dependency no longer sets `release_max_level_info`, which compiled `debug!` and `trace!` out of the release builds of every application using the crate.
+- Reading a connection setting through the router (`PRAGMA cache_size`, `busy_timeout`, `query_only`, `temp_store`, ...) asks the writer, where `PRAGMA x = v` set it, instead of returning the reader's value. A PRAGMA that reads the database stays on a reader. `is_state_modifying_pragma` is true for such a read.
+- `SELECT last_insert_rowid()`, `changes()` and `total_changes()` run on the writer; on a reader they returned 0.
+- `EXPLAIN PRAGMA ...` goes to the writer: preparing it on a reader applied the PRAGMA to that reader.
+- `table_exists` and `column_exists` see what the calling thread's open transaction created.
+- `serialize` of a `:memory:` database holds a read lock while it copies: the pages are one buffer every connection shares, which the writer could change or move mid-copy.
+- A transaction guard or savepoint with `DropBehavior::Panic` rolls back before it panics, on drop and in `finish`; its session no longer holds up every writer until `idle_transaction_timeout`. A savepoint of its own rolled back on drop ends its transaction with a rollback, and one inside a transaction stops at a failed `ROLLBACK TO` instead of releasing what it was to undo.
+- A `writer_connection` closure that commits the calling thread's transaction publishes the commit (`last_committed`). A connection setting (`apply_to_connections`, a function registration) that ends the transaction it runs in fails, and ends the lease or the batch it ended, instead of leaving a session to write in autocommit.
+- After a transaction is aborted, a lone `ROLLBACK` through `execute_batch` acknowledges it with `Ok`, as through `execute`, instead of returning `TransactionAborted`.
+- `GkSqliteConfig::validate` refuses writer pragmas the router cannot work with: `locking_mode = EXCLUSIVE` (it locks out every reader) and `query_only = true`.
+- A panic while the writer thread starts (in its `on_start` hook, for one) fails `open` with `Panic(GkPanicError::WRITER_START)`, not `WriterDead`.
+
 ### Changed
-- `just check` runs clippy with no features and with all of them; `just test` runs with all of them.
+- `just check` runs clippy with no features, with all of them, and with each feature that gates code on its own; `just test` runs with all of them.
 - `GkSqliteConfig` has a new public field, `spin`: a struct literal without `..Default::default()` must add it. `GkSqliteWriterHandle::new` takes the spin options as its last argument.
 
 ## 0.3.0 - one writer thread, no locks or async runtime, faster writes

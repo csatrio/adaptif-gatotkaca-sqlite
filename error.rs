@@ -55,6 +55,8 @@ impl GkPanicError {
     pub const FUTURE_POLLED_AGAIN: Self = Self(3);
     /// The calling thread is exiting and its thread-local readers are gone.
     pub const THREAD_EXITING: Self = Self(4);
+    /// The writer thread panicked before it opened the database: in its `on_start` hook, for one.
+    pub const WRITER_START: Self = Self(5);
 
     /// The numeric code.
     #[inline(always)]
@@ -70,6 +72,7 @@ impl GkPanicError {
             2 => "the connection hook panicked",
             3 => "a future was polled after it completed",
             4 => "the calling thread is exiting",
+            5 => "the writer thread panicked while starting",
             _ => "unknown panic",
         }
     }

@@ -6,9 +6,10 @@ README; rules for working on the code belong here.
 
 ## Gate and commands
 
-- `just verify` is the done gate: format check, clippy with `-D warnings` (with no features and with all of them),
-  the shell lint, and the tests (with all features). Run it before you report work as finished, and report what it
-  printed. Code behind a feature is built only with it: gate tests of it with the same `#[cfg(feature = ..)]`.
+- `just verify` is the done gate: format check, clippy with `-D warnings` (with no features, with all of them, and
+  with each feature that gates code on its own), the shell lint, and the tests (with all features). Run it before you
+  report work as finished, and report what it printed. Code behind a feature is built only with it: gate tests of it
+  with the same `#[cfg(feature = ..)]`. A feature turns on the crate features its rusqlite feature turns on.
 - While editing: `just check` (format check, clippy, shell lint), `just test`, `just test-watch <filter>` for one
   test, `just fmt` to format, `just build` to build.
 - Benchmarks are ignored tests: `cargo test --release --test <name> -- --ignored --nocapture` (names in README.md).

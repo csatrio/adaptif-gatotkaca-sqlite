@@ -308,6 +308,9 @@ impl GkSqliteDb {
     /// STRICT CONSTRAINT: Closures must NOT perform external I/O or acquire synchronization locks.
     /// They must also NOT call back into this database (`execute`, `query_*`, `transaction`, ...): that waits for the
     /// writer thread, which is the thread running the closure, and deadlocks. Use the connection passed in.
+    ///
+    /// The closure must not end the transaction it runs in (`COMMIT`, `END`, `ROLLBACK`): it may share it with other
+    /// callers' writes, and the writer cannot tell afterwards whether they were kept. It fails them, and this call.
     pub fn transaction<F, R>(&self, f: F) -> Result<R, GkSqliteErrorEnum>
     where
         F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteErrorEnum> + Send + 'static,

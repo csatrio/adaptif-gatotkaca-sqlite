@@ -5,7 +5,7 @@
 use crate::{
     counter::GkCompactStr,
     error::GkSqliteErrorEnum,
-    sqlscan::{skip_blank, split_name, split_word, sql_words},
+    sqlscan::{calls_function, skip_blank, split_name, split_word, sql_words},
 };
 use foldhash::fast::RandomState;
 use rusqlite::{Batch, Connection, fallible_iterator::FallibleIterator};
@@ -44,6 +44,9 @@ const ATTACH: &str = "ATTACH";
 const DETACH: &str = "DETACH";
 const VACUUM: &str = "VACUUM";
 const CREATE: &str = "CREATE";
+const EXPLAIN: &str = "EXPLAIN";
+const QUERY: &str = "QUERY";
+const PLAN: &str = "PLAN";
 const JOURNAL_MODE: &str = "journal_mode";
 const WAL_CHECKPOINT: &str = "wal_checkpoint";
 
@@ -53,6 +56,10 @@ sql_words!(CONNECTION_WORDS = ["pragma", "attach", "detach", "vacuum"]);
 sql_words!(PRIVATE_SCHEMA_WORDS = ["attach", "temp", "temporary"]);
 sql_words!(TEMPORARY_WORDS = ["temp", "temporary"]);
 sql_words!(JOURNAL_MODE_WORDS = ["journal_mode"]);
+sql_words!(CONNECTION_FUNCTION_WORDS = ["changes", "last_insert_rowid", "total_changes"]);
+
+/// SQL functions that report on the connection running them: a reader has never written, so they go to the writer.
+const CONNECTION_FUNCTIONS: [&str; 3] = ["changes", "last_insert_rowid", "total_changes"];
 
 /// The first keyword of a statement, as far as the router cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,17 +177,24 @@ const ACTION_PRAGMAS: [&str; 4] = [
     "shrink_memory",
 ];
 
-/// PRAGMAs whose value is a setting of the writer connection, so that reading them asks the writer too. A value kept in
-/// the database, such as `user_version`, is not one: a reader has the committed value.
-const WRITER_PRAGMAS: [&str; 8] = [
-    "journal_mode",
-    "synchronous",
-    "foreign_keys",
-    "recursive_triggers",
-    "defer_foreign_keys",
-    "ignore_check_constraints",
-    "locking_mode",
-    "database_list",
+/// PRAGMAs read without a value whose answer is kept in the database or fixed by the library, so that a reader has it
+/// as committed. Reading any other PRAGMA reads a setting of a connection (`cache_size`, `busy_timeout`,
+/// `query_only`), and asks the writer, which is the connection the settings are made on.
+const DATABASE_PRAGMAS: [&str; 14] = [
+    "application_id",
+    "auto_vacuum",
+    "collation_list",
+    "compile_options",
+    "data_version",
+    "encoding",
+    "freelist_count",
+    "function_list",
+    "module_list",
+    "page_count",
+    "page_size",
+    "pragma_list",
+    "schema_version",
+    "user_version",
 ];
 
 /// PRAGMAs that SQLite refuses or silently ignores inside a transaction.
@@ -238,7 +252,15 @@ fn parse_pragma(sql: &str) -> Option<GkPragma<'_>> {
 impl GkPragma<'_> {
     /// Whether it belongs to the writer: it sets or does something, or reads a setting of the writer.
     fn belongs_to_writer(&self) -> bool {
-        self.changes_something() || self.is_one_of(&WRITER_PRAGMAS)
+        self.changes_something() || self.reads_writer_setting()
+    }
+
+    /// Whether it only reads a setting of the writer connection.
+    fn reads_writer_setting(&self) -> bool {
+        !self.has_value
+            && !self.is_one_of(&SCHEMA_PRAGMAS)
+            && !self.is_one_of(&DATABASE_PRAGMAS)
+            && !self.is_one_of(&ACTION_PRAGMAS)
     }
 
     /// Whether it must run outside a transaction to work as on a plain connection.
@@ -255,14 +277,43 @@ pub fn is_state_modifying_pragma(sql: &str) -> bool {
 }
 
 /// Whether the statement goes to the writer whatever SQLite says about it being read-only. (SQLite calls `ATTACH`
-/// read-only, and applies some PRAGMAs while it prepares them: neither may reach a reader.)
+/// read-only, and applies some PRAGMAs while it prepares them, under `EXPLAIN` too: neither may reach a reader. A
+/// call of `last_insert_rowid()` or `changes()` reports on the connection that runs it, so it goes to the writer.)
 pub(crate) fn belongs_to_writer(sql: &str) -> bool {
     match head(sql) {
         (GkKeyword::Pragma, rest) => pragma_of(rest).belongs_to_writer(),
-        (GkKeyword::Create | GkKeyword::Other, _) => false,
+        (GkKeyword::Create | GkKeyword::Other, _) => {
+            explains_a_pragma(sql) || calls_a_connection_function(sql)
+        }
         // Transaction control, ATTACH, DETACH and VACUUM.
         _ => true,
     }
+}
+
+/// `EXPLAIN [QUERY PLAN] PRAGMA ...`: preparing it prepares the PRAGMA, which may apply it.
+fn explains_a_pragma(sql: &str) -> bool {
+    let (word, rest) = split_word(skip_blank(sql, true));
+    if !word.eq_ignore_ascii_case(EXPLAIN) {
+        return false;
+    }
+    let (mut word, rest) = split_word(skip_blank(rest, false));
+    if word.eq_ignore_ascii_case(QUERY) {
+        let (plan, after) = split_word(skip_blank(rest, false));
+        if !plan.eq_ignore_ascii_case(PLAN) {
+            return false;
+        }
+        word = split_word(skip_blank(after, false)).0;
+    }
+    word.eq_ignore_ascii_case(PRAGMA)
+}
+
+/// Whether the statement calls a function that reports on the connection running it. The word search rules most
+/// statements out in one pass; the call is then looked for.
+fn calls_a_connection_function(sql: &str) -> bool {
+    CONNECTION_FUNCTION_WORDS.in_text(sql)
+        && CONNECTION_FUNCTIONS
+            .iter()
+            .any(|name| calls_function(sql, name))
 }
 
 /// [`belongs_to_writer`] for a batch, judged by the words in it.
@@ -322,7 +373,7 @@ pub(crate) fn changes_by_text(sql: &str) -> Option<bool> {
 /// Whether the statement only reads a setting of the writer connection: it shows nothing of a transaction that is open
 /// on it.
 pub(crate) fn reads_writer_setting(sql: &str) -> bool {
-    parse_pragma(sql).is_some_and(|p| !p.has_value && p.is_one_of(&WRITER_PRAGMAS))
+    parse_pragma(sql).is_some_and(|p| p.reads_writer_setting())
 }
 
 /// Whether the statement gives the writer connection something the readers will not have: an attached database or a
@@ -441,7 +492,10 @@ mod tests {
             );
         }
         assert!(!is_state_modifying_pragma("PRAGMA table_info(t)"));
-        assert!(!is_state_modifying_pragma("PRAGMA cache_size"));
+        // A setting of the connection is read where it was set; what the database keeps, on a reader.
+        assert!(is_state_modifying_pragma("PRAGMA cache_size"));
+        assert!(reads_writer_setting("PRAGMA query_only"));
+        assert!(!is_state_modifying_pragma("PRAGMA page_count"));
         assert!(is_state_modifying_pragma("PRAGMA cache_size=1"));
         assert!(!needs_autocommit("PRAGMA user_version=1"));
         assert!(reads_writer_setting("PRAGMA main.synchronous"));
@@ -449,6 +503,27 @@ mod tests {
         // Kept in the database, where a transaction may have changed it.
         assert!(!reads_writer_setting("PRAGMA user_version"));
         assert!(!reads_writer_setting("SELECT 'PRAGMA foreign_keys'"));
+    }
+
+    #[test]
+    fn connection_functions_and_explained_pragmas_go_to_the_writer() {
+        for sql in [
+            "SELECT last_insert_rowid()",
+            "select CHANGES ( )",
+            "SELECT x, total_changes() FROM t",
+            "EXPLAIN PRAGMA case_sensitive_like=1",
+            "explain query plan pragma cache_size",
+        ] {
+            assert!(belongs_to_writer(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM changes",
+            "SELECT changes_made() FROM t",
+            "EXPLAIN SELECT 1",
+            "EXPLAIN QUERY PLAN SELECT * FROM t",
+        ] {
+            assert!(!belongs_to_writer(sql), "{sql}");
+        }
     }
 
     #[test]

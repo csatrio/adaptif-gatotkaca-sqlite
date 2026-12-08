@@ -362,12 +362,13 @@ fn refresh_schema(conn: &Connection, schema: Option<&str>) -> rusqlite::Result<(
 impl GkSqliteDb {
     /// The rowid the writer connection reported after this thread's last synchronous write, as rusqlite's
     /// `last_insert_rowid` would on that connection: the last insert by anyone, as of that write. 0 before the first.
-    /// Writes through the `*_async` methods are not counted.
+    /// Writes through the `*_async` methods are not counted, nor one through `query_*` (`RETURNING` gives it there).
     pub fn last_insert_rowid(&self) -> i64 {
         last_write(self.id).0
     }
 
-    /// The rows this thread's last synchronous write changed, as rusqlite's `changes`. 0 before the first.
+    /// The rows this thread's last synchronous write changed, as rusqlite's `changes`. 0 before the first, and after a
+    /// `transaction` closure, whose rows are not counted.
     pub fn changes(&self) -> u64 {
         last_write(self.id).1
     }
@@ -401,19 +402,22 @@ impl GkSqliteDb {
     }
 
     /// Whether table `table` exists, as rusqlite's `table_exists`. Asked of this thread's reader, then of the writer
-    /// when it has attached databases or temporary tables of its own.
+    /// when it has attached databases or temporary tables of its own; asked of the writer alone while this thread
+    /// holds a transaction, which may have created it.
     pub fn table_exists(
         &self,
         schema: Option<&str>,
         table: &str,
     ) -> Result<bool, GkSqliteErrorEnum> {
-        if self.with_reader(|conn| {
-            refresh_schema(conn, schema)?;
-            Ok(conn.table_exists(schema, table)?)
-        })? {
+        if !self.in_transaction()
+            && self.with_reader(|conn| {
+                refresh_schema(conn, schema)?;
+                Ok(conn.table_exists(schema, table)?)
+            })?
+        {
             return Ok(true);
         }
-        if !self.writer.has_private_schema() {
+        if !self.in_transaction() && !self.writer.has_private_schema() {
             return Ok(false);
         }
         let (schema, table) = (schema.map(str::to_owned), table.to_owned());
@@ -428,13 +432,15 @@ impl GkSqliteDb {
         table: &str,
         column: &str,
     ) -> Result<bool, GkSqliteErrorEnum> {
-        if self.with_reader(|conn| {
-            refresh_schema(conn, schema)?;
-            Ok(conn.column_exists(schema, table, column)?)
-        })? {
+        if !self.in_transaction()
+            && self.with_reader(|conn| {
+                refresh_schema(conn, schema)?;
+                Ok(conn.column_exists(schema, table, column)?)
+            })?
+        {
             return Ok(true);
         }
-        if !self.writer.has_private_schema() {
+        if !self.in_transaction() && !self.writer.has_private_schema() {
             return Ok(false);
         }
         let (schema, table, column) = (
@@ -814,7 +820,8 @@ impl GkSqliteDb {
 #[cfg(feature = "blob")]
 impl GkSqliteDb {
     /// Opens a blob for reading on this thread's reader, as rusqlite's `blob_open(.., read_only = true)`, and runs
-    /// `f` on it.
+    /// `f` on it. It reads what is committed: not a row this thread's open transaction wrote (use
+    /// [`blob_write`](Self::blob_write), or a query, for that).
     pub fn blob_read<R>(
         &self,
         schema: &str,
@@ -862,13 +869,31 @@ impl GkSqliteDb {
     /// The bytes of database `schema` as it is committed, as rusqlite's `serialize`, copied out of this thread's
     /// reader. (`deserialize` has no counterpart: it would give one connection a private copy, not the database.)
     pub fn serialize(&self, schema: &str) -> Result<Vec<u8>, GkSqliteErrorEnum> {
+        // An in-memory database's pages are one buffer every connection shares, which `serialize` hands out as it
+        // is, with no lock: the writer could change it, or move it, mid-copy. A read transaction holds the lock that
+        // keeps the writer from committing until the copy is made.
+        let mut lock = String::with_capacity(48);
+        lock.push_str("SELECT 1 FROM ");
+        push_identifier(&mut lock, schema);
+        lock.push_str(".sqlite_schema LIMIT 1");
         // `serialize` takes the connection mutably.
         crate::GkSqliteReader::with_setup(
             self.id,
             &self.path,
             &self.reader_options,
             &self.setup,
-            |conn| Ok(conn.serialize(schema)?.to_vec()),
+            |conn| {
+                conn.execute_batch("BEGIN")?;
+                let copied = (|| -> rusqlite::Result<Vec<u8>> {
+                    conn.prepare(&lock)?.raw_query().next()?;
+                    Ok(conn.serialize(schema)?.to_vec())
+                })();
+                // The transaction only read: ending it cannot lose anything, and a reader must not stay in one.
+                let ended = conn.execute_batch("COMMIT");
+                let bytes = copied?;
+                ended?;
+                Ok(bytes)
+            },
         )
     }
 }

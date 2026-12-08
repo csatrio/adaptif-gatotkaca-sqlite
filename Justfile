@@ -32,11 +32,13 @@ build-rust:
 fmt-rust:
     cargo fmt --all
 
-# Clippy twice: with no features, and with every feature, which builds the code behind rusqlite's features.
+# Clippy with no features, with every feature, and with each feature that gates code here on its own, which catches
+# a feature that needs another it does not turn on.
 check-rust:
     cargo fmt --all -- --check -l
     cargo clippy -q --all-targets --message-format=short -- -D warnings
     cargo clippy -q --all-targets --all-features --message-format=short -- -D warnings
+    for feature in backup blob collation functions hooks limits load_extension preupdate_hook serialize trace window; do cargo clippy -q --all-targets --features "$feature" --message-format=short -- -D warnings; done
 
 # Every test run is watched. A check comes once a minute and prints a NAG line. It kills the run after
 # `stall_checks` checks in a row with no new progress, and at a total ceiling however much progress there is.

@@ -5,7 +5,7 @@
 use crate::{
     erased::erased_closure,
     error::{GkPanicError, GkSqliteErrorEnum},
-    pragma::GkSqlitePragmas,
+    pragma::{GkLockingMode, GkSqlitePragmas},
     thread_options::GkThreadOptions,
 };
 use adaptif_gatotkaca_utils::GkRefCounted;
@@ -212,6 +212,18 @@ impl GkSqliteConfig {
         self.writer_pragmas
             .validate()
             .map_err(|e| GkSqliteErrorEnum::InvalidInput(e.message()))?;
+        // BRANCH: an exclusive lock on the writer keeps every reader out, past `busy_timeout`, on every read
+        if self.writer_pragmas.locking_mode == Some(GkLockingMode::Exclusive) {
+            return Err(GkSqliteErrorEnum::InvalidInput(
+                "writer locking_mode EXCLUSIVE locks out the readers",
+            ));
+        }
+        // BRANCH: a read-only writer refuses every write
+        if self.writer_pragmas.query_only == Some(true) {
+            return Err(GkSqliteErrorEnum::InvalidInput(
+                "writer query_only refuses every write",
+            ));
+        }
         self.reader_pragmas
             .validate()
             .map_err(|e| GkSqliteErrorEnum::InvalidInput(e.message()))?;

@@ -139,11 +139,13 @@ fn on_drop(
         DropBehavior::Commit => end(true),
         DropBehavior::Ignore => Ok(()),
         DropBehavior::Panic => {
+            // Rolled back first: a session left open would hold up every writer of the database.
+            let ended = end(false);
             // A second panic while unwinding would abort the process.
             if !std::thread::panicking() {
                 panic!("{what} dropped unexpectedly");
             }
-            end(false)
+            ended
         }
         // `Rollback`, and any later kind, the safe way.
         _ => end(false),
@@ -190,7 +192,11 @@ impl<'db> GkTransaction<'db> {
         match self.drop_behavior {
             DropBehavior::Commit => self.db.end_session(self.session, true).map(drop),
             DropBehavior::Ignore => Ok(()),
-            DropBehavior::Panic => panic!("the transaction was finished with DropBehavior::Panic"),
+            DropBehavior::Panic => {
+                // Rolled back first: a session left open would hold up every writer of the database.
+                let _ = self.db.end_session(self.session, false);
+                panic!("the transaction was finished with DropBehavior::Panic")
+            }
             _ => self.db.end_session(self.session, false).map(drop),
         }
     }
@@ -286,12 +292,24 @@ impl<'a> GkSavepoint<'a> {
         match behavior {
             DropBehavior::Commit => self.release(),
             DropBehavior::Ignore => Ok(()),
-            DropBehavior::Panic => panic!("the savepoint was finished with DropBehavior::Panic"),
-            _ => {
-                let rolled_back = self.rollback();
-                self.release().and(rolled_back)
+            DropBehavior::Panic => {
+                // Rolled back first: a session left open would hold up every writer of the database.
+                let _ = self.undo();
+                panic!("the savepoint was finished with DropBehavior::Panic")
             }
+            _ => self.undo(),
         }
+    }
+
+    /// Undoes what was done since the savepoint and ends it. On its own, that rolls its transaction back, the one
+    /// statement that cannot keep anything. Inside a transaction it stops at the first error, as rusqlite does: a
+    /// release after a failed `ROLLBACK TO` would keep what it was asked to undo.
+    fn undo(&mut self) -> Result<(), GkSqliteErrorEnum> {
+        if self.owns_session {
+            return self.db.end_session(self.session, false).map(drop);
+        }
+        self.rollback()?;
+        self.release()
     }
 
     /// Releases the savepoint, and ends its session when it holds one.

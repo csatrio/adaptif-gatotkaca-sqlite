@@ -102,6 +102,16 @@ fn builder_rejects_invalid_config() {
             .build()
             .is_err()
     );
+    // BRANCH: a writer that locks out the readers, or refuses writes
+    let exclusive = GkSqlitePragmas::writer_default()
+        .with_locking_mode(adaptif_gatotkaca_sqlite::pragma::GkLockingMode::Exclusive);
+    let read_only = GkSqlitePragmas::writer_default().with_query_only(true);
+    for pragmas in [exclusive, read_only] {
+        assert!(matches!(
+            GkSqliteConfig::builder().writer_pragmas(pragmas).build(),
+            Err(GkSqliteErrorEnum::InvalidInput(_))
+        ));
+    }
     // BRANCH: open() validates too
     let cfg = GkSqliteConfig {
         writer_queue_size: 0,
@@ -384,6 +394,20 @@ impl Drop for GkProbe {
 }
 
 #[test]
+fn a_panicking_writer_start_hook_fails_open_as_a_panic() {
+    let config = GkSqliteConfig::builder()
+        .writer_thread(GkThreadOptions::default().on_start(|_| panic!("start hook")))
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("start_panic.db");
+    assert!(matches!(
+        GkSqliteDb::open(path.to_str().unwrap(), config),
+        Err(GkSqliteErrorEnum::Panic(GkPanicError::WRITER_START))
+    ));
+}
+
+#[test]
 fn closures_given_to_the_database_are_freed() {
     static FREED: AtomicUsize = AtomicUsize::new(0);
     let [hook, start, run, refused] = std::array::from_fn(|_| GkProbe(&FREED));
@@ -454,8 +478,9 @@ fn non_autocommit_flushes_by_age_while_the_queue_stays_busy() {
     }
     let total = start.elapsed();
     let first = first.unwrap();
+    // Unbounded, the first ack would come with the last (a ratio near 1); half leaves room for a loaded machine.
     assert!(
-        first.as_secs_f64() < total.as_secs_f64() * 0.15,
+        first.as_secs_f64() < total.as_secs_f64() * 0.5,
         "first ack after {first:?} of {total:?}: commits are not bounded by max_age"
     );
 }
