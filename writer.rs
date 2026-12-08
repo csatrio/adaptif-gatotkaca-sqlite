@@ -76,10 +76,17 @@ pub const CTL_SHUTDOWN: u32 = 5;
 /// Turns batching on (`arg` 1) or off (0): see `GkSqliteConfig::autobatch`.
 pub const CTL_SET_AUTOBATCH: u32 = 6;
 /// Unlinks the slots of threads that exited (see `GkSlotRegistry`), and forgets those threads. Sent by a thread that
-/// finds some while the writer sleeps.
-pub const CTL_PRUNE: u32 = 7;
-/// Closes every thread's slot of the database, and with them their readers: the database is dropping.
-pub const CTL_CLOSE_SLOTS: u32 = 8;
+/// finds some while the writer sleeps. Crate-only: it travels as a [`GkInternalMsg`].
+const CTL_PRUNE: u32 = 7;
+/// Closes every thread's slot of the database, and with them their readers: the database is dropping. Crate-only, as
+/// [`CTL_PRUNE`]: closing the slots of a database in use would take readers away from threads using them.
+const CTL_CLOSE_SLOTS: u32 = 8;
+
+/// A command only the crate sends: its fields are private, so it cannot be built outside the crate.
+pub struct GkInternalMsg {
+    reply: Option<GkReplySender<Result<u64, GkSqliteErrorEnum>>>,
+    cmd: u32,
+}
 
 // ============================================================================
 // Message & Command Definitions
@@ -386,6 +393,8 @@ pub enum GkSqliteMsg {
         /// inside whatever transaction is open, and must touch no rows.
         setting: bool,
     },
+    /// A command of the crate's own, which only it can build.
+    Internal(GkInternalMsg),
     /// Low-overhead control command
     Control {
         cmd: u32,
@@ -717,13 +726,26 @@ impl GkSqliteWriterHandle {
     /// Closes every thread's slot of the database, and their readers, before the writer stops: the writer's connection
     /// is then the last to close, and SQLite removes the WAL. The writer does it, being the one that unlinks slots;
     /// from the writer thread itself, or once the writer is gone, it is done here.
-    pub(crate) fn close_slots(&self, slots: &GkSlotRegistry) {
+    pub(crate) fn close_slots(&mut self, slots: &GkSlotRegistry) {
         let here = self
             .thread
             .as_ref()
             .is_none_or(|thread| thread.thread().id() == std::thread::current().id());
-        if here || self.control(CTL_CLOSE_SLOTS, 0).is_err() {
+        if here {
             // SAFETY: this is the writer thread, or the writer has stopped: nothing else unlinks.
+            unsafe { slots.close_all() };
+            return;
+        }
+        let asked = self.call(|reply| {
+            GkSqliteMsg::Internal(GkInternalMsg {
+                reply: Some(reply),
+                cmd: CTL_CLOSE_SLOTS,
+            })
+        });
+        // BRANCH: the writer could not be asked; it is stopped and joined first, so that it unlinks nothing meanwhile
+        if asked.is_err() {
+            let _ = self.shutdown();
+            // SAFETY: the writer has stopped: nothing else unlinks.
             unsafe { slots.close_all() };
         }
     }
@@ -731,11 +753,10 @@ impl GkSqliteWriterHandle {
     /// Asks the writer to forget the threads that exited, without waiting.
     pub(crate) fn prune_threads(&self) {
         // `Err`: the writer is gone, and with it what there was to prune.
-        let _ = self.sender.send(GkSqliteMsg::Control {
-            cmd: CTL_PRUNE,
-            arg: 0,
+        let _ = self.sender.send(GkSqliteMsg::Internal(GkInternalMsg {
             reply: None,
-        });
+            cmd: CTL_PRUNE,
+        }));
     }
 
     /// Whether a statement a reader cannot prepare may still work on the writer.
@@ -903,6 +924,9 @@ struct GkWriter {
     busy_timeout: Duration,
     /// A transaction or session unused this long is rolled back.
     idle_limit: Duration,
+    /// Threads that exited while their transaction was held or lost: what they sent before exiting and is still
+    /// queued must not run on its own. Forgotten once the queue has been found empty, when nothing of theirs is left.
+    departed: Vec<GkCallerId>,
     /// The slot of the thread holding the writer, to roll its transaction back as soon as the thread exits.
     lease_slot: Option<GkRefCounted<GkThreadSlot>>,
     slots: GkRefCounted<GkSlotRegistry>,
@@ -992,13 +1016,14 @@ impl GkWriter {
                 // It runs outside a batch, after the writes queued before it are committed.
                 self.flush();
                 let writes = self.writes(&cmd);
+                let before = self.conn.total_changes();
                 let result = execute_read_command(&self.conn, cmd);
                 // BRANCH: a write on its own (`INSERT ... RETURNING`) committed when it finished
                 if writes && result.is_ok() && self.conn.is_autocommit() {
                     self.seq += 1;
                     self.committed.store(self.seq, Ordering::Release);
                 }
-                reply.send(result.map(|records| self.rows(records, writes)));
+                reply.send(result.map(|records| self.rows(records, writes, before)));
             }
             GkJob::Checkpoint(reply) => {
                 self.flush();
@@ -1016,6 +1041,13 @@ impl GkWriter {
     fn on_setting(&mut self, body: GkTransactionBody, reply: GkCounterReply) {
         let was_open = !self.conn.is_autocommit();
         let mut result = run_body(body, &mut self.conn);
+        // BRANCH: the closure opened a transaction and left it, which a setting must not: undone, and the call fails
+        if !was_open && !self.conn.is_autocommit() {
+            self.rollback();
+            result = result.and(Err(GkSqliteErrorEnum::InvalidInput(
+                "a connection setting left a transaction open; it was rolled back",
+            )));
+        }
         // BRANCH: the closure ended the transaction it ran in, which a setting must not: a held one is lost to its
         // holder, and a batch's writes are failed, since whether they were kept cannot be told
         if was_open && self.conn.is_autocommit() {
@@ -1063,6 +1095,11 @@ impl GkWriter {
     /// A caller whose transaction ended without their asking must not carry on as if still inside it: what they send
     /// would commit on its own. Returns the job if it may run; otherwise it has been answered.
     fn admit(&mut self, caller: GkCallerId, job: GkJob) -> Option<GkJob> {
+        // BRANCH: sent by a thread that exited with its transaction lost: none of it may run on its own
+        if self.departed.contains(&caller) {
+            job.fail(GkSqliteErrorEnum::TransactionAborted);
+            return None;
+        }
         let Some(index) = self.aborted.iter().position(|(id, _)| *id == caller) else {
             return Some(job);
         };
@@ -1121,6 +1158,7 @@ impl GkWriter {
                 reply.send(result);
             }
             GkJob::Closure(body, reply) => {
+                let before = self.conn.total_changes();
                 let result = match sp_begin(&self.conn) {
                     Ok(()) => match run_body(body, &mut self.conn) {
                         Ok(()) => {
@@ -1144,7 +1182,7 @@ impl GkWriter {
                     self.committed.store(self.seq, Ordering::Release);
                 }
                 let outcome = result.map(|()| GkSqliteWriteOutcome {
-                    rows: changes(&self.conn),
+                    rows: changes_since(&self.conn, before),
                     seq: self.seq,
                     last_insert_rowid: self.conn.last_insert_rowid(),
                 });
@@ -1153,9 +1191,10 @@ impl GkWriter {
             }
             GkJob::Rows(cmd, reply) => {
                 let writes = self.writes(&cmd);
+                let before = self.conn.total_changes();
                 let result = execute_read_command(&self.conn, cmd);
                 self.end_if_closed(result.is_err());
-                reply.send(result.map(|records| self.rows(records, writes)));
+                reply.send(result.map(|records| self.rows(records, writes, before)));
             }
             // Not sent by a holder (`checkpoint` refuses to be): SQLite reports what it makes of it.
             GkJob::Checkpoint(reply) => self.control(CTL_CHECKPOINT, 0, reply),
@@ -1291,6 +1330,7 @@ impl GkWriter {
             reply.send(Err(GkSqliteErrorEnum::SqliteError(e)));
             return;
         }
+        let before = self.conn.total_changes();
         let result = match run_body(body, &mut self.conn) {
             // BRANCH: the body ended the transaction itself (`COMMIT`, `END`, `ROLLBACK`), and it held no other
             // caller's write: what the body did stands, as on a connection of its own, and is published
@@ -1299,14 +1339,14 @@ impl GkWriter {
                 self.seq += 1;
                 self.committed.store(self.seq, Ordering::Release);
                 reply.send(Ok(GkSqliteWriteOutcome {
-                    rows: changes(&self.conn),
+                    rows: changes_since(&self.conn, before),
                     seq: self.seq,
                     last_insert_rowid: self.conn.last_insert_rowid(),
                 }));
                 return;
             }
             Ok(()) => {
-                let rows = changes(&self.conn);
+                let rows = changes_since(&self.conn, before);
                 // A savepoint left open is committed with the batch.
                 let _ = sp_release(&self.conn);
                 Ok((rows, self.conn.last_insert_rowid()))
@@ -1444,20 +1484,31 @@ impl GkWriter {
     fn prune_threads(&mut self) {
         // SAFETY: the writer thread: the one that unlinks slots.
         unsafe { self.slots.prune() };
-        self.aborted.retain(|(_, slot)| slot.is_open());
+        let departed = &mut self.departed;
+        self.aborted.retain(|(caller, slot)| {
+            let open = slot.is_open();
+            if !open {
+                departed.push(*caller);
+            }
+            open
+        });
         // BRANCH: the thread holding the writer exited
-        if self.lease_slot.as_ref().is_some_and(|slot| !slot.is_open()) {
+        if self.lease_slot.as_ref().is_some_and(|slot| !slot.is_open())
+            && let Some((GkHolder::Caller(caller), _)) = self.lease
+        {
             log::warn!("SQLite transaction of a thread that exited; rolling back");
+            self.departed.push(caller);
             self.release(false);
+            // What it queued behind its own transaction fails now, as `departed`.
             self.drain_pending();
         }
     }
 
     /// The reply to a statement run through `query_*`: its rows, and what it wrote if it did.
-    fn rows(&self, records: Vec<GkSqliteRowRecord>, writes: bool) -> GkSqliteRows {
+    fn rows(&self, records: Vec<GkSqliteRowRecord>, writes: bool, before: u64) -> GkSqliteRows {
         GkSqliteRows {
             write: writes.then(|| GkSqliteWriteOutcome {
-                rows: changes(&self.conn),
+                rows: changes_since(&self.conn, before),
                 seq: self.seq,
                 last_insert_rowid: self.conn.last_insert_rowid(),
             }),
@@ -1745,9 +1796,14 @@ fn write_failure(code: i32) -> GkSqliteErrorEnum {
     ))
 }
 
-/// The rows the connection's last `INSERT`, `UPDATE` or `DELETE` changed, as rusqlite's `changes`.
+/// The rows the connection's last `INSERT`, `UPDATE` or `DELETE` changed, as rusqlite's `changes`, if it ran since the
+/// connection's total was `before`; 0 otherwise. The last one may be another caller's, from a batch or an earlier
+/// write: a closure or statement that changed nothing reports 0, not that.
 #[inline]
-fn changes(conn: &Connection) -> usize {
+fn changes_since(conn: &Connection, before: u64) -> usize {
+    if conn.total_changes() == before {
+        return 0;
+    }
     usize::try_from(conn.changes()).unwrap_or(usize::MAX)
 }
 
@@ -1812,6 +1868,7 @@ fn run_writer_loop(
         batch_start: Instant::now(),
         lease: None,
         lease_slot: None,
+        departed: Vec::new(),
         slots,
         setup,
         aborted: Vec::new(),
@@ -1850,6 +1907,10 @@ fn run_writer_loop(
                 // The queue is drained: commit and acknowledge. Then stay awake for the next message, in a window that
                 // starts again after every one, and sleep only when it passes without one.
                 writer.flush();
+                // Nothing a departed thread sent is left: it sent nothing after it exited.
+                if writer.pending_jobs.is_empty() {
+                    writer.departed.clear();
+                }
                 // BRANCH: spinning off: the queue was just found empty, so sleep at once
                 let awake = if spin {
                     wait_awake(WRITER_WINDOW, || receiver.try_recv())
@@ -1974,6 +2035,19 @@ fn run_writer_loop(
                 commit,
                 reply,
             } => writer.end_session(session_id, commit, reply),
+            GkSqliteMsg::Internal(GkInternalMsg { reply, cmd }) => writer.control(cmd, 0, reply),
+            // BRANCH: a crate-only command sent by hand
+            GkSqliteMsg::Control {
+                cmd: CTL_PRUNE | CTL_CLOSE_SLOTS,
+                reply,
+                ..
+            } => {
+                if let Some(reply) = reply {
+                    reply.send(Err(GkSqliteErrorEnum::InvalidInput(
+                        "Unknown control command",
+                    )));
+                }
+            }
             GkSqliteMsg::Control { cmd, arg, reply } => match cmd {
                 // BRANCH: shutdown rolls an open transaction back and exits. What waits behind the transaction fails
                 // with it, so there is nothing left to run.

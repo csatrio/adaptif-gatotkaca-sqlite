@@ -370,6 +370,12 @@ pub(crate) fn changes_by_text(sql: &str) -> Option<bool> {
     }
 }
 
+/// Whether the statement is a PRAGMA about the schema (`table_info`, `index_list`, ...). The writer answers it when it
+/// has attached databases or temporary tables of its own: a reader would answer for its own, empty, ones.
+pub(crate) fn is_schema_pragma(sql: &str) -> bool {
+    parse_pragma(sql).is_some_and(|p| p.is_one_of(&SCHEMA_PRAGMAS))
+}
+
 /// Whether the statement only reads a setting of the writer connection: it shows nothing of a transaction that is open
 /// on it.
 pub(crate) fn reads_writer_setting(sql: &str) -> bool {
@@ -517,6 +523,16 @@ mod tests {
             assert!(belongs_to_writer(sql), "{sql}");
         }
         for sql in [
+            "SELECT \"changes\"()",
+            "SELECT `changes`()",
+            "SELECT changes/* a */()",
+            "SELECT [last_insert_rowid]()",
+        ] {
+            assert!(belongs_to_writer(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT \"changes\" FROM t",
+            "SELECT [changes FROM t",
             "SELECT * FROM changes",
             "SELECT changes_made() FROM t",
             "EXPLAIN SELECT 1",

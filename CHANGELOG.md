@@ -17,8 +17,9 @@
 ### Breaking
 - `GkSqliteMsg::ReadFallback` answers with a `GkSqliteRows` (its rows, and the write when the statement wrote) instead of a `Vec<GkSqliteRowRecord>`.
 - `GkSqliteErrorEnum` has a new variant, `JournalModeRefused { kept, requested }`: a match on it must handle it.
-- A journal mode SQLite refuses fails the open with that error instead of a warning in the log. An in-memory path other than `:memory:` (`file:..?mode=memory&cache=shared`, `vfs=memdb`) with the default `writer_pragmas` (WAL) now fails: set `journal_mode` to `GkJournalMode::Memory` or `None`. `:memory:` asks for `Memory` by itself.
+- A journal mode SQLite refuses fails the open with that error instead of a warning in the log. An in-memory path other than `:memory:` (`file:..?mode=memory&cache=shared`, `file:/name?vfs=memdb`) with the default `writer_pragmas` (WAL) now fails: set `journal_mode` to `GkJournalMode::Memory` or `None`. `:memory:` asks for `Memory` by itself.
 - `GkSqliteReader::with_connection` is gone (readers live in per-thread slots of a database now; use `read`). `GkSqliteWriterHandle::new` is crate-private.
+- `GkSqliteMsg` has a new variant, `Internal(GkInternalMsg)`, for commands only the crate can build: a match on the message type must handle it. A `Control` with one of the crate's own command numbers is refused.
 - `GkSqliteConfig` has a new public field, `autobatch`, and its fields are in a new order: a struct literal without `..Default::default()` must add it.
 
 ### Added
@@ -45,6 +46,18 @@
   - A run-time registration (`busy_timeout`, `set_limit`, a function or collation registered again or removed, `flush_prepared_statement_cache`, ...) replaces the earlier one of its kind instead of adding to a list every new reader replayed; the replaced one is freed once no reader is reading the list. Registrations reach the readers in the order the writer applied them.
   - A thread frees its writer-queue slab (about 261 KiB) of a database that dropped at its next send or read, instead of when it next made a sender or exited.
 - A journal mode SQLite refuses (WAL on an in-memory database, on a network filesystem, ...) fails the open with `JournalModeRefused`, whose message says why and what to set, instead of a warning only a logger showed.
+- Found by the review of the above, fixed before release:
+  - A registration that replaced an earlier one of its key moved to the end of the list, so a new reader applied it after the registrations that used it (a query of a re-registered function failed on every read of that thread). A replacement now takes the place of the one it replaces, and a reader that failed part-way resumes without applying any registration twice.
+  - Freeing a replaced registration derived its pointer from a shared reference: undefined behaviour under Miri's aliasing models. The raw pointer is kept instead.
+  - A thread's slot could be closed while the thread used its reader: through a `Control` message any caller can build, and in a race between `clear_thread_readers` and a database dropping. A slot is now held busy while in use, and a close that comes meanwhile is finished by the thread; the crate's own commands travel in a message only it can build.
+  - If the writer could not be asked to close the slots, they were closed while it might still unlink them: it is now stopped first.
+  - Writes a thread queued before it exited with its transaction lost could commit on their own after the rollback; they are refused.
+  - `changes` after a `transaction` closure, or a `query_*` statement judged a write, reported the connection's last change, possibly another caller's; it is 0 when the caller changed nothing.
+  - A connection setting that left a transaction open left the writer stuck in it; it is rolled back and the call fails.
+  - A `vfs=memdb` path whose name does not start with `/` gives each connection a database of its own, and is refused like a private in-memory URI.
+  - `PRAGMA table_info` and the other schema pragmas about a temporary table or attached database ran on a reader and returned nothing: they go to the writer once it has such a schema.
+  - `SELECT "changes"()`, `` `changes`() ``, `[last_insert_rowid]()` and a call with a comment before `(` ran on a reader and returned 0.
+  - Closed slots of dropped databases leave a thread's map at its next use of any database, not only when it makes a new slot.
 - `GkSqliteConfig::validate` refuses writer pragmas the router cannot work with: `locking_mode = EXCLUSIVE` (it locks out every reader) and `query_only = true`.
 - A panic while the writer thread starts (in its `on_start` hook, for one) fails `open` with `Panic(GkPanicError::WRITER_START)`, not `WriterDead`.
 

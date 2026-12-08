@@ -70,6 +70,9 @@ README; rules for working on the code belong here.
   Add a case to `tests/test_parity.rs` when you change that.
 - The statement cache holds 256 statements per connection (`STATEMENT_CACHE_CAPACITY`). rusqlite's default of 16
   thrashes; don't lower it.
+- A command only the crate may send (closing the slots, pruning) travels as `GkSqliteMsg::Internal`, whose payload
+  cannot be built outside the crate, never as a public `Control` number: a public message reaches the writer from any
+  caller.
 - The public API is a compatibility surface. Crate-defined public types carry the `Gk` prefix. `tests/api_surface.rs`
   must keep compiling. When a public path changes on purpose, update that test and add the change to CHANGELOG.md.
 - `dyn` is not allowed. Don't write `dyn Trait` or `dyn Fn` in new code, in the crate, its tests or its benches. Where

@@ -205,18 +205,29 @@ impl GkSqlWords {
     }
 }
 
-/// Whether `sql` calls function `name` (lowercase): the whole word, in any case, then `(` after any blanks. Strings and
-/// comments are not told apart, so a mention there counts too.
+/// Whether `sql` calls function `name` (lowercase): the whole word, in any case, bare or quoted (`"name"`, `` `name` ``,
+/// `[name]`), then `(` after any blanks and comments. Strings are not told apart, so a mention there counts too.
 pub(crate) fn calls_function(sql: &str, name: &str) -> bool {
-    let (text, name) = (sql.as_bytes(), name.as_bytes());
-    (0..text.len().saturating_sub(name.len() - 1)).any(|start| {
-        let end = start + name.len();
-        text[start..end].eq_ignore_ascii_case(name)
-            && is_whole_word(text, start, end)
-            && text[end..]
-                .iter()
-                .find(|b| !b.is_ascii_whitespace())
-                .is_some_and(|&b| b == b'(')
+    let (text, wanted) = (sql.as_bytes(), name.as_bytes());
+    (0..text.len().saturating_sub(wanted.len().saturating_sub(1))).any(|start| {
+        let end = start + wanted.len();
+        if !text[start..end].eq_ignore_ascii_case(wanted) || !is_whole_word(text, start, end) {
+            return false;
+        }
+        // BRANCH: a quoted name must be closed by its own quote
+        let close = match start.checked_sub(1).map(|at| text[at]) {
+            Some(b'"') => Some(b'"'),
+            Some(b'`') => Some(b'`'),
+            Some(b'[') => Some(b']'),
+            _ => None,
+        };
+        let after = match close {
+            Some(quote) if text.get(end) == Some(&quote) => end + 1,
+            Some(_) => return false,
+            None => end,
+        };
+        // The name is ASCII, and so is a quote: `after` is on a character boundary.
+        skip_blank(&sql[after..], false).starts_with('(')
     })
 }
 

@@ -10,12 +10,13 @@ use crate::refcount::intrusive_refcount;
 use crate::setup::GkSetupList;
 use adaptif_gatotkaca_utils::GkRefCounted;
 use rusqlite::{Connection, OpenFlags, Params, Row, Rows};
+use smallvec::SmallVec;
 use std::{
-    cell::{RefCell, UnsafeCell},
+    cell::{Cell, RefCell, UnsafeCell},
     collections::hash_map::Entry,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
-    sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 
 // ============================================================================
@@ -25,7 +26,9 @@ use std::{
 /// One thread's reader of one database.
 struct GkReaderConn {
     conn: Connection,
-    /// How many of the database's run-time registrations it has applied.
+    /// The run-time registrations numbered at or above `applied` that it applied before one failed.
+    done: SmallVec<[u64; 4]>,
+    /// Every run-time registration numbered below it is applied (or replaced by one that is).
     applied: u64,
 }
 
@@ -33,6 +36,7 @@ impl GkReaderConn {
     fn open(path: &str, options: &GkConnectionOptions) -> Result<Self, GkSqliteErrorEnum> {
         Ok(Self {
             conn: open_reader_connection(path, options)?,
+            done: SmallVec::new(),
             applied: 0,
         })
     }
@@ -48,10 +52,17 @@ pub(crate) struct GkSlotOwned {
     pub(crate) changes: u64,
 }
 
-/// The slot is in use by its thread.
+/// The slot is its thread's, idle.
 const SLOT_OPEN: u8 = 0;
-/// Its thread exited or its database dropped; whoever closed it dropped its reader.
-const SLOT_CLOSED: u8 = 1;
+/// Its thread is using what the slot owns (`GkSlotUse`).
+const SLOT_BUSY: u8 = 1;
+/// It was closed while busy: the thread closes it when it is done (`GkSlotUse::drop`).
+const SLOT_CLOSING: u8 = 2;
+/// Its thread exited or its database dropped; its reader is dropped.
+const SLOT_CLOSED: u8 = 3;
+
+/// Databases closed, ever: a thread that sees it change sweeps the closed slots out of its map.
+static CLOSED_DATABASES: AtomicU64 = AtomicU64::new(0);
 
 /// What one thread keeps for one database: its reader and its last write. The thread holds it in a thread-local map,
 /// and the database links it in its [`GkSlotRegistry`], so that a database that drops closes every thread's reader at
@@ -70,34 +81,84 @@ pub(crate) struct GkThreadSlot {
 
 intrusive_refcount!(GkThreadSlot);
 
-// SAFETY: `owned` is touched by the owning thread while `state` is open, and by the one thread that wins the exchange to
-// closed, after the owner is done with it: the owner closes its own slot, and a database closes the slots only when it
-// drops, when no thread can be using its reader. The `Connection` in it is `Send`. The other fields are atomics, the
-// registry handle and a constant.
+// SAFETY: `owned` is touched only by a thread that won `state` for it: the owner, from open to busy (back to open, or to
+// closed if a close came meanwhile, when it is done); or a closer, from open to closed. Each exchange is `AcqRel`, so
+// every touch happens after the last one. The `Connection` in it is `Send`. The other fields are atomics, the registry
+// handle and a constant.
 unsafe impl Send for GkThreadSlot {}
 // SAFETY: as above.
 unsafe impl Sync for GkThreadSlot {}
 
 impl GkThreadSlot {
-    /// Whether its thread still uses it.
+    /// Whether its thread still has it: not closed, nor being closed.
     #[inline]
     pub(crate) fn is_open(&self) -> bool {
-        self.state.load(Ordering::Acquire) == SLOT_OPEN
+        matches!(self.state.load(Ordering::Acquire), SLOT_OPEN | SLOT_BUSY)
     }
 
-    /// Closes the slot and its reader. Once: the owning thread exiting and the database dropping may race, and one
-    /// of them wins.
+    /// Closes the slot and drops its reader, at once if its thread is not using it, or when the thread is done. Once:
+    /// the thread exiting and the database dropping may race, and one of them closes it.
     fn close(&self) {
+        let mut state = self.state.load(Ordering::Acquire);
+        loop {
+            let next = match state {
+                SLOT_OPEN => SLOT_CLOSED,
+                SLOT_BUSY => SLOT_CLOSING,
+                // Closed already, or the thread will.
+                _ => return,
+            };
+            match self
+                .state
+                .compare_exchange(state, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) if next == SLOT_CLOSED => return self.drop_owned(),
+                Ok(_) => return,
+                Err(now) => state = now,
+            }
+        }
+    }
+
+    /// Drops what the slot owns, once it is closed, and counts it for the writer to unlink.
+    fn drop_owned(&self) {
+        // SAFETY: the caller won the exchange to closed: nothing else touches `owned` any more.
+        let reader = unsafe { (*self.owned.get()).reader.take() };
+        drop(reader);
+        self.registry.closed.fetch_add(1, Ordering::Release);
+    }
+
+    /// The thread takes its slot for a while. `None`: it is closed, or closing.
+    fn enter(&self) -> Option<GkSlotUse<'_>> {
+        self.state
+            .compare_exchange(SLOT_OPEN, SLOT_BUSY, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| GkSlotUse { slot: self })
+    }
+}
+
+/// The thread's use of its slot: what the slot owns is its alone until this drops.
+pub(crate) struct GkSlotUse<'a> {
+    slot: &'a GkThreadSlot,
+}
+
+impl GkSlotUse<'_> {
+    /// What the slot owns.
+    pub(crate) fn owned(&mut self) -> &mut GkSlotOwned {
+        // SAFETY: the slot is busy, held by this use, so nothing else touches `owned` until it drops.
+        unsafe { &mut *self.slot.owned.get() }
+    }
+}
+
+impl Drop for GkSlotUse<'_> {
+    fn drop(&mut self) {
+        // BRANCH: a close came while the thread used the slot: it is the thread's to finish
         if self
+            .slot
             .state
-            .compare_exchange(SLOT_OPEN, SLOT_CLOSED, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+            .compare_exchange(SLOT_BUSY, SLOT_OPEN, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
-            // SAFETY: the exchange was won, so the owner is done with `owned` (see the `Sync` impl), and nothing
-            // else touches it.
-            let reader = unsafe { (*self.owned.get()).reader.take() };
-            drop(reader);
-            self.registry.closed.fetch_add(1, Ordering::Release);
+            self.slot.state.store(SLOT_CLOSED, Ordering::Release);
+            self.slot.drop_owned();
         }
     }
 }
@@ -157,7 +218,8 @@ impl GkSlotRegistry {
     /// # Safety
     /// Called on the writer thread only, which alone unlinks, and never while `close_all` runs.
     pub(crate) unsafe fn prune(&self) {
-        if self.closed() == 0 {
+        // Taken whole: a slot closed from now on counts for the next prune, even if this one unlinks it already.
+        if self.closed.swap(0, Ordering::AcqRel) == 0 {
             return;
         }
         let mut prev: Option<&GkThreadSlot> = None;
@@ -165,7 +227,7 @@ impl GkSlotRegistry {
         // SAFETY: a linked slot is alive: the registry holds a count of it, which only this thread gives up.
         while let Some(current) = unsafe { node.as_ref() } {
             let next = current.next.load(Ordering::Acquire);
-            if current.is_open() {
+            if current.state.load(Ordering::Acquire) != SLOT_CLOSED {
                 prev = Some(current);
                 node = next;
                 continue;
@@ -182,7 +244,6 @@ impl GkSlotRegistry {
                 }
             };
             if unlinked {
-                self.closed.fetch_sub(1, Ordering::AcqRel);
                 // SAFETY: the count `link` gave the list; the slot is unreachable from the list now.
                 drop(unsafe { GkRefCounted::from_raw(node) });
                 node = next;
@@ -229,6 +290,8 @@ impl GkSlotRegistry {
             node = next;
         }
         self.closed.store(0, Ordering::Release);
+        // Threads sweep their slots of this database out of their maps at their next use of any.
+        CLOSED_DATABASES.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -255,6 +318,8 @@ impl Drop for GkSlotHandle {
 thread_local! {
     /// This thread's slot of each database it used.
     static SLOTS: RefCell<SqliteFastU64Map<GkSlotHandle>> = RefCell::new(SqliteFastU64Map::new());
+    /// `CLOSED_DATABASES` when this thread last swept its map.
+    static SWEPT: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The database a reader or slot is for.
@@ -266,9 +331,8 @@ pub(crate) struct GkReaderTarget<'a> {
     pub(crate) id: u64,
 }
 
-/// Runs `f` on this thread's slot of database `id`, made and linked first if there is none; `created` says so. A slot
-/// a database closed is a leftover of one that dropped: such leftovers are swept when a slot is made. `None`: the
-/// thread is exiting, or a read callback holds the slots.
+/// Runs `f` on this thread's slot of database `id`, made and linked first if there is none; `created` says so. `None`:
+/// the thread is exiting, or a read callback holds the slots.
 pub(crate) fn with_slot<R>(
     id: u64,
     registry: &GkRefCounted<GkSlotRegistry>,
@@ -277,8 +341,8 @@ pub(crate) fn with_slot<R>(
     SLOTS
         .try_with(|cell| {
             let mut map = cell.try_borrow_mut().ok()?;
-            let (owned, created) = slot_in(&mut map, id, registry);
-            Some(f(owned, created))
+            let (mut slot, created) = slot_in(&mut map, id, registry);
+            Some(f(slot.owned(), created))
         })
         .ok()
         .flatten()
@@ -289,46 +353,68 @@ pub(crate) fn peek_slot<R>(id: u64, f: impl FnOnce(&GkSlotOwned) -> R) -> Option
     SLOTS
         .try_with(|cell| {
             let map = cell.try_borrow().ok()?;
-            let handle = map.get(&id).filter(|handle| handle.0.is_open())?;
-            // SAFETY: this thread owns the slot, which is open.
-            Some(f(unsafe { &*handle.0.owned.get() }))
+            let mut slot = map.get(&id)?.0.enter()?;
+            Some(f(slot.owned()))
         })
         .ok()
         .flatten()
 }
 
-/// The slot of `id` in this thread's map, made if missing (or closed), with whether it was made.
+/// Drops the slots of databases that closed since this thread last looked, from its map.
+fn sweep_closed(map: &mut SqliteFastU64Map<GkSlotHandle>) {
+    let closed = CLOSED_DATABASES.load(Ordering::Acquire);
+    // BRANCH: no database closed since the last look (the usual case: one load, one compare)
+    if SWEPT.try_with(Cell::get).is_ok_and(|swept| swept == closed) {
+        return;
+    }
+    let _ = SWEPT.try_with(|swept| swept.set(closed));
+    map.retain(|_, handle| handle.0.is_open());
+}
+
+/// The slot of `id` in this thread's map, taken for use, made if missing (or closed), with whether it was made.
 fn slot_in<'m>(
     map: &'m mut SqliteFastU64Map<GkSlotHandle>,
     id: u64,
     registry: &GkRefCounted<GkSlotRegistry>,
-) -> (&'m mut GkSlotOwned, bool) {
-    let missing = map.get(&id).is_none_or(|handle| !handle.0.is_open());
-    if missing {
-        // The leftovers of databases that dropped go now, while the map changes anyway.
-        map.retain(|_, handle| handle.0.is_open());
-        let slot = GkThreadSlot {
-            owned: UnsafeCell::new(GkSlotOwned {
-                reader: None,
-                last_insert_rowid: 0,
-                changes: 0,
-            }),
-            registry: registry.clone(),
-            next: AtomicPtr::new(ptr::null_mut()),
-            caller: crate::GkCallerId::current().raw(),
-            refs: AtomicU32::new(0),
-            state: AtomicU8::new(SLOT_OPEN),
-        }
-        .into_counted();
-        registry.link(&slot);
-        map.insert(id, GkSlotHandle(slot));
+) -> (GkSlotUse<'m>, bool) {
+    sweep_closed(map);
+    let usable = map.get(&id).is_some_and(|handle| handle.0.is_open());
+    if !usable {
+        map.insert(id, new_slot(registry));
     }
     let handle = match map.entry(id) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(_) => unreachable!("inserted above"),
     };
-    // SAFETY: this thread owns the slot, which is open (just checked or made), and the map's borrow is exclusive.
-    (unsafe { &mut *handle.0.owned.get() }, missing)
+    // Open, unless it closed since the look above (nothing closes an open slot of a database in use but its own
+    // thread): then a new one is made.
+    if handle.0.enter().is_none() {
+        *handle = new_slot(registry);
+    }
+    let slot = handle
+        .0
+        .enter()
+        .unwrap_or_else(|| unreachable!("a new slot is open"));
+    (slot, !usable)
+}
+
+/// A new open slot of the database `registry` belongs to, linked into it.
+fn new_slot(registry: &GkRefCounted<GkSlotRegistry>) -> GkSlotHandle {
+    let slot = GkThreadSlot {
+        owned: UnsafeCell::new(GkSlotOwned {
+            reader: None,
+            last_insert_rowid: 0,
+            changes: 0,
+        }),
+        registry: registry.clone(),
+        next: AtomicPtr::new(ptr::null_mut()),
+        caller: crate::GkCallerId::current().raw(),
+        refs: AtomicU32::new(0),
+        state: AtomicU8::new(SLOT_OPEN),
+    }
+    .into_counted();
+    registry.link(&slot);
+    GkSlotHandle(slot)
 }
 
 // ============================================================================
@@ -358,8 +444,9 @@ impl GkSqliteReader {
                     "a read callback must not read from the database again",
                 ));
             };
-            let (owned, made) = slot_in(&mut map, target.id, target.registry);
+            let (mut slot, made) = slot_in(&mut map, target.id, target.registry);
             *created = made;
+            let owned = slot.owned();
             let reader = match &mut owned.reader {
                 Some(reader) => reader,
                 slot @ None => slot.insert(GkReaderConn::open(target.path, target.options)?),
@@ -370,9 +457,15 @@ impl GkSqliteReader {
             }
             // BRANCH: registrations made since this reader's last use
             if reader.applied < target.setup.len() {
-                let GkReaderConn { conn, applied } = reader;
-                catch_unwind(AssertUnwindSafe(|| target.setup.catch_up(conn, applied)))
-                    .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::CONNECTION_HOOK))??;
+                let GkReaderConn {
+                    conn,
+                    done,
+                    applied,
+                } = reader;
+                catch_unwind(AssertUnwindSafe(|| {
+                    target.setup.catch_up(conn, applied, done)
+                }))
+                .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::CONNECTION_HOOK))??;
             }
             let conn = &mut reader.conn;
 
@@ -400,11 +493,9 @@ impl GkSqliteReader {
         // This runs from `Drop`, so neither case may panic.
         let _ = SLOTS.try_with(|cell| {
             if let Ok(map) = cell.try_borrow_mut()
-                && let Some(handle) = map.get(&db_id)
-                && handle.0.is_open()
+                && let Some(mut slot) = map.get(&db_id).and_then(|handle| handle.0.enter())
             {
-                // SAFETY: this thread owns the slot, which is open, and holds the map exclusively.
-                drop(unsafe { (*handle.0.owned.get()).reader.take() });
+                drop(slot.owned().reader.take());
             }
         });
     }
@@ -414,9 +505,8 @@ impl GkSqliteReader {
     pub fn clear_thread_readers() {
         let _ = SLOTS.try_with(|cell| {
             if let Ok(map) = cell.try_borrow_mut() {
-                for handle in map.values().filter(|handle| handle.0.is_open()) {
-                    // SAFETY: as in `close_thread_reader`.
-                    drop(unsafe { (*handle.0.owned.get()).reader.take() });
+                for mut slot in map.values().filter_map(|handle| handle.0.enter()) {
+                    drop(slot.owned().reader.take());
                 }
             }
         });
@@ -518,4 +608,65 @@ fn all_rows<T>(
         results.push(f(row)?);
     }
     Ok(results)
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+// These open no connection, so Miri can run them: `cargo +nightly miri test --lib reader`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The slots linked in `registry`.
+    fn linked(registry: &GkSlotRegistry) -> usize {
+        let mut count = 0;
+        let mut node = registry.head.load(Ordering::Acquire);
+        // SAFETY: the test is the one thread that unlinks.
+        while let Some(slot) = unsafe { node.as_ref() } {
+            count += 1;
+            node = slot.next.load(Ordering::Acquire);
+        }
+        count
+    }
+
+    #[test]
+    fn prune_unlinks_closed_slots_anywhere_in_the_list() {
+        let registry = GkSlotRegistry::new();
+        // Pushed at the head: the last is first in the list.
+        let slots: Vec<GkSlotHandle> = (0..4).map(|_| new_slot(&registry)).collect();
+        slots[1].0.close();
+        slots[2].0.close();
+        assert_eq!(registry.closed(), 2);
+        // SAFETY: the test is the one thread that unlinks.
+        unsafe { registry.prune() };
+        assert_eq!((linked(&registry), registry.closed()), (2, 0));
+        slots[3].0.close();
+        // SAFETY: as above.
+        unsafe { registry.prune() };
+        assert_eq!(linked(&registry), 1, "the head is unlinked too");
+        drop(slots);
+        // SAFETY: as above.
+        unsafe { registry.prune() };
+        assert_eq!(linked(&registry), 0);
+    }
+
+    #[test]
+    fn a_slot_closed_while_its_thread_uses_it_closes_when_the_thread_is_done() {
+        let registry = GkSlotRegistry::new();
+        let handle = new_slot(&registry);
+        let mut using = handle.0.enter().unwrap();
+        using.owned().changes = 7;
+        handle.0.close();
+        assert!(!handle.0.is_open());
+        assert_eq!(registry.closed(), 0, "not closed while in use");
+        assert!(handle.0.enter().is_none());
+        drop(using);
+        assert_eq!(registry.closed(), 1);
+        handle.0.close();
+        assert_eq!(registry.closed(), 1, "closed once");
+        // SAFETY: the test is the one thread that unlinks.
+        unsafe { registry.close_all() };
+    }
 }

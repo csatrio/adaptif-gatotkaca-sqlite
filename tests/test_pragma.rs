@@ -262,6 +262,18 @@ fn apply_on_shared_memory_uri() {
         .apply(&w)
         .unwrap();
     assert_eq!(text(&w, "journal_mode"), "memory");
+    // A rollback journal on disk is refused too, with the text for that case.
+    let on_disk = GkSqlitePragmas::none()
+        .with_journal_mode(GkJournalMode::Delete)
+        .apply(&w);
+    let Err(error) = on_disk else {
+        panic!("DELETE on an in-memory database was not refused");
+    };
+    assert!(matches!(
+        error,
+        GkSqliteErrorEnum::JournalModeRefused { ref kept, requested: GkJournalMode::Delete } if kept == "memory"
+    ));
+    assert!(error.to_string().contains("keeps its journal in memory"));
     w.execute_batch("CREATE TABLE t(x);").unwrap();
     let r = Connection::open_with_flags(
         uri,

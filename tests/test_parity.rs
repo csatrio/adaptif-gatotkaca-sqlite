@@ -356,6 +356,53 @@ fn a_path_that_gives_every_connection_its_own_database_is_refused() {
 }
 
 #[test]
+fn a_memdb_name_without_a_slash_is_refused() {
+    let mut config = GkSqliteConfig::default();
+    config.writer_pragmas.journal_mode = Some(GkJournalMode::Memory);
+    // Private to each connection: the readers would see a database of their own.
+    assert!(matches!(
+        GkSqliteDb::open("file:gk_private?vfs=memdb", config.clone()),
+        Err(GkSqliteErrorEnum::InvalidInput(_))
+    ));
+    let shared = GkSqliteDb::open("file:/gk_parity_shared?vfs=memdb", config).unwrap();
+    run(&shared, "CREATE TABLE t(a)");
+    run(&shared, "INSERT INTO t VALUES (1)");
+    assert_eq!(int(&shared, "SELECT count(*) FROM t"), 1);
+}
+
+#[test]
+fn a_schema_pragma_about_a_temporary_table_is_answered() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    // Read once first, so that a stale answer could be cached.
+    assert_eq!(
+        db.query_map("PRAGMA table_info(tt)", (), |_| Ok(()))
+            .unwrap()
+            .len(),
+        0
+    );
+    run(db, "CREATE TEMP TABLE tt(a, b)");
+    for sql in ["PRAGMA table_info(tt)", "PRAGMA temp.table_info(tt)"] {
+        assert_eq!(db.query_map(sql, (), |_| Ok(())).unwrap().len(), 2, "{sql}");
+    }
+}
+
+#[test]
+fn a_quoted_connection_function_reports_on_the_writer() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "CREATE TABLE t(a)");
+    run(db, "INSERT INTO t VALUES (1), (2)");
+    for sql in [
+        "SELECT \"changes\"()",
+        "SELECT `changes`()",
+        "SELECT changes/* c */()",
+    ] {
+        assert_eq!(int(db, sql), 2, "{sql}");
+    }
+}
+
+#[test]
 fn a_write_behind_a_busy_session_times_out_on_time() {
     let scratch = GkScratch::with(impatient());
     let db = &scratch.db;

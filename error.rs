@@ -23,9 +23,9 @@ pub enum GkSqliteErrorEnum {
     /// The transaction this thread opened was rolled back without its asking: it went unused for longer than
     /// `idle_transaction_timeout`, or SQLite rolled it back. Send `ROLLBACK` (or `BEGIN`) to go on.
     TransactionAborted,
-    /// SQLite would not set the journal mode the writer pragmas ask for, and kept another: `WAL` on an in-memory
-    /// database, which has no file to keep a log beside, or on a filesystem without shared memory. Its message says
-    /// why, and what to do.
+    /// SQLite would not set the journal mode the pragmas ask for (the writer's, or the readers' if they set one), and
+    /// kept another: `WAL` on an in-memory database, which has no file to keep a log beside, or on a filesystem
+    /// without shared memory. Its message says why, and what to do.
     JournalModeRefused {
         /// The mode SQLite kept, as it names it (`memory`, `delete`, ...).
         kept: GkCompactStr,
@@ -134,8 +134,8 @@ fn journal_mode_refused(
              database file with a `-wal` log and a `-shm` shared-memory file beside it, and an in-memory database has \
              neither: it can only keep its rollback journal in memory. `GkSqliteDb::open(\":memory:\")` and \
              `open_in_memory` ask for MEMORY by themselves; for another in-memory path (a `file:...?mode=memory` URI \
-             with `cache=shared`, or one with `vfs=memdb`), set `writer_pragmas.journal_mode` to \
-             `Some(GkJournalMode::Memory)` or `None`. Know what that gives up: without WAL, a read waits for the write \
+             with `cache=shared`, or a `vfs=memdb` one whose name starts with `/`), set the `journal_mode` of \
+             `writer_pragmas` (or of `reader_pragmas`, if set there) to `Some(GkJournalMode::Memory)` or `None`. Know what that gives up: without WAL, a read waits for the write \
              in progress (an open session or transaction included) up to `busy_timeout` instead of reading beside it, \
              so readers and the writer take turns. For reads that run beside writes, use a database file."
         ),
@@ -147,16 +147,17 @@ fn journal_mode_refused(
              the process cannot create files, on a read-only medium, with a VFS that has no shared memory, or while \
              another connection holds the database in exclusive locking mode. Without WAL, readers and the writer \
              block each other, which this crate is built to avoid. Put the database on a local filesystem the process \
-             can write to; if a rollback journal is what you want, set `writer_pragmas.journal_mode` to DELETE, \
-             TRUNCATE or PERSIST knowingly."
+             can write to; if a rollback journal is what you want, set the `journal_mode` of `writer_pragmas` to \
+             DELETE, TRUNCATE or PERSIST knowingly."
         ),
-        // BRANCH: another mode refused: leaving WAL with other connections open, or any mode on an in-memory database
+        // BRANCH: another mode refused: what an in-memory database cannot have, or what this VFS or file keeps
         _ => write!(
             f,
-            "journal_mode {asked} refused: SQLite kept `{kept}`. Leaving WAL needs every other connection to the \
-             database closed, those of other processes included, and an in-memory database keeps `memory` whatever is \
-             asked. Set `writer_pragmas.journal_mode` when the database is first opened, or leave it unset to keep \
-             the mode the database has."
+            "journal_mode {asked} refused: SQLite kept `{kept}`. An in-memory database keeps its journal in memory \
+             and cannot have a journal on disk or WAL; a VFS may support only some modes. (Leaving WAL while another \
+             connection is open is not this: SQLite answers `database is locked`.) Set the `journal_mode` of the \
+             pragmas (`writer_pragmas`, or `reader_pragmas` if set there) to a mode this database can have, or leave \
+             it unset to keep the mode it has."
         ),
     }
 }

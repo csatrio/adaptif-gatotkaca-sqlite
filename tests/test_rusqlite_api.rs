@@ -470,6 +470,113 @@ impl rusqlite::functions::WindowAggregate<i64, i64> for GkSum {
 
 #[cfg(feature = "functions")]
 #[test]
+fn a_registration_that_uses_a_replaced_one_still_reaches_a_new_reader() {
+    use rusqlite::functions::FunctionFlags;
+    let (_dir, db) = open();
+    let flags = FunctionFlags::SQLITE_UTF8;
+    db.create_scalar_function("gk_one", 0, flags, |_| Ok(1i64))
+        .unwrap();
+    // Needs the function: it must come after it on every connection.
+    db.apply_to_connections(|conn, _| conn.query_row("SELECT gk_one()", [], |_| Ok(())))
+        .unwrap();
+    db.create_scalar_function("GK_ONE", 0, flags, |_| Ok(2i64))
+        .unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let value: i64 = db.query_row("SELECT gk_one()", (), |r| r.get(0)).unwrap();
+            assert_eq!(value, 2);
+        });
+    });
+}
+
+#[test]
+fn a_keyed_setting_changed_often_is_applied_once_by_a_new_reader() {
+    use adaptif_gatotkaca_sqlite::GkConnectionRole;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static APPLIED: AtomicU32 = AtomicU32::new(0);
+    let (_dir, db) = open();
+    for _ in 0..100 {
+        db.apply_to_connections_keyed("counted", |_, role| {
+            if role == GkConnectionRole::Reader {
+                APPLIED.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(1)).unwrap();
+    }
+    thread::scope(|scope| {
+        scope.spawn(|| assert_eq!(names(&db), Vec::<String>::new()));
+    });
+    assert_eq!(APPLIED.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_setting_that_leaves_a_transaction_open_is_refused() {
+    let (_dir, db) = open();
+    let opened = db.apply_to_connections(|conn, _| conn.execute_batch("BEGIN"));
+    assert!(matches!(opened, Err(GkSqliteErrorEnum::InvalidInput(_))));
+    // Rolled back: writes commit, and the readers never got it.
+    db.execute("INSERT INTO t (id, name) VALUES (1, 'a')", ())
+        .unwrap();
+    assert_eq!(names(&db), ["a"]);
+}
+
+#[test]
+fn a_closure_that_changes_nothing_reports_no_changes() {
+    let (_dir, db) = open();
+    db.execute_many("INSERT INTO t (id) VALUES (?1)", [(1,), (2,), (3,)])
+        .unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| db.execute("UPDATE t SET name = 'x'", ()).unwrap());
+    });
+    db.transaction(
+        |conn| Ok(conn.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?),
+    )
+    .unwrap();
+    assert_eq!(
+        db.changes(),
+        0,
+        "another thread's update is not this closure's"
+    );
+    // Inside a transaction this thread holds, a write through `query_*` counts too.
+    db.execute_batch("BEGIN").unwrap();
+    let id: i64 = db
+        .query_row("INSERT INTO t (id) VALUES (9) RETURNING id", (), |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!((id, db.last_insert_rowid(), db.changes()), (9, 9, 1));
+    db.execute_batch("COMMIT").unwrap();
+}
+
+#[test]
+fn a_crate_only_command_sent_by_hand_is_refused() {
+    use adaptif_gatotkaca_sqlite::GkSqliteMsg;
+    let (_dir, db) = open();
+    db.execute("INSERT INTO t (id, name) VALUES (1, 'a')", ())
+        .unwrap();
+    // From inside a read, which would lose its reader if the writer obeyed. 7 and 8 are the crate's own commands.
+    let names: Vec<String> = db
+        .query_map("SELECT name FROM t", (), |r| {
+            for cmd in [7, 8] {
+                db.writer_sender()
+                    .send(GkSqliteMsg::Control {
+                        cmd,
+                        arg: 0,
+                        reply: None,
+                    })
+                    .ok();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(names, ["a"]);
+}
+
+#[cfg(feature = "functions")]
+#[test]
 fn functions_are_added_and_removed_everywhere() {
     use rusqlite::functions::FunctionFlags;
     let (_dir, db) = open();

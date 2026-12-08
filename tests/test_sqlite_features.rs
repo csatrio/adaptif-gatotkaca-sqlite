@@ -1481,6 +1481,49 @@ fn a_thread_that_exits_holding_a_transaction_is_rolled_back_at_once() {
 }
 
 #[test]
+fn what_an_exited_thread_left_queued_does_not_commit_on_its_own() {
+    use adaptif_gatotkaca_sqlite::GkConnectionRole;
+    static BUSY: AtomicUsize = AtomicUsize::new(0);
+    let config = GkSqliteConfig::builder()
+        .idle_transaction_timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let (_dir, db) = open_with(config);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    thread::scope(|scope| {
+        let db = &db;
+        // Keeps the writer busy while the thread below queues a write and exits.
+        let busy = scope.spawn(move || {
+            db.apply_to_connections(|_, role| {
+                if role == GkConnectionRole::Writer {
+                    BUSY.store(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(300));
+                }
+                Ok(())
+            })
+            .unwrap();
+        });
+        scope
+            .spawn(move || {
+                db.execute_batch("BEGIN; INSERT INTO t VALUES (1)").unwrap();
+                while BUSY.load(Ordering::SeqCst) == 0 {
+                    thread::yield_now();
+                }
+                // Queued behind the busy writer; the future is dropped, the write still sent.
+                drop(db.execute_async("INSERT INTO t VALUES (2)", ()));
+            })
+            .join()
+            .unwrap();
+        busy.join().unwrap();
+    });
+    // The exited thread's transaction was rolled back, and its queued write with it: neither row is there.
+    assert_eq!(ids(&db), Vec::<i64>::new());
+    db.execute("INSERT INTO t VALUES (3)", ()).unwrap();
+    assert_eq!(ids(&db), [3]);
+}
+
+#[test]
 fn dropping_the_database_closes_every_threads_reader() {
     let (dir, db) = open_seeded();
     let (opened_tx, opened_rx) = std::sync::mpsc::channel();

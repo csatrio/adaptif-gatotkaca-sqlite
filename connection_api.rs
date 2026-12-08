@@ -163,10 +163,11 @@ impl GkSqliteDb {
         self.writer_setting(move |conn| {
             let was_open = !conn.is_autocommit();
             setup.call(conn, GkConnectionRole::Writer)?;
-            // BRANCH: it ended the transaction it ran in; the writer fails the call, and the readers must not get it
-            if was_open && conn.is_autocommit() {
+            // BRANCH: it ended the transaction it ran in, or left one open; the writer fails the call, and the readers
+            // must not get it
+            if was_open == conn.is_autocommit() {
                 return Err(GkSqliteErrorEnum::InvalidInput(
-                    "a connection setting ended the open transaction",
+                    "a connection setting must neither end nor leave open a transaction",
                 ));
             }
             // SAFETY: a setting runs on the writer thread, the one thread that changes the list.
@@ -378,13 +379,14 @@ fn refresh_schema(conn: &Connection, schema: Option<&str>) -> rusqlite::Result<(
 impl GkSqliteDb {
     /// The rowid the writer connection reported after this thread's last synchronous write, as rusqlite's
     /// `last_insert_rowid` would on that connection: the last insert by anyone, as of that write. 0 before the first.
-    /// Writes through the `*_async` methods are not counted, nor one through `query_*` (`RETURNING` gives it there).
+    /// A write through `query_*` (`INSERT ... RETURNING`) and a `transaction` closure count; the `*_async` methods do
+    /// not.
     pub fn last_insert_rowid(&self) -> i64 {
         self.last_write().0
     }
 
-    /// The rows this thread's last synchronous write changed, as rusqlite's `changes`. 0 before the first, and after a
-    /// `transaction` closure, whose rows are not counted.
+    /// The rows this thread's last synchronous write changed, as rusqlite's `changes`: for a `transaction` closure, its
+    /// last `INSERT`, `UPDATE` or `DELETE`, or 0 if it changed nothing. 0 before the first write.
     pub fn changes(&self) -> u64 {
         self.last_write().1
     }

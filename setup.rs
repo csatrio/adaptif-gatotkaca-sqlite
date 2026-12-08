@@ -110,29 +110,48 @@ impl GkSetupList {
     ) {
         // SAFETY: the caller's contract: this thread alone touches `retired`.
         let retired = unsafe { &mut *self.retired.get() };
-        // BRANCH: a registration that replaces an earlier one of the same key; there is at most one
+        // Where the node goes: at the head, or, replacing an earlier one of the same key (there is at most one), in its
+        // place. A registration made after the earlier one may depend on what it set (a query of a function, a
+        // collation in an index), so a reader that applies both must apply the key's latest before it, as the writer
+        // did with the earlier one.
+        let mut link = &self.newest;
+        let mut replaced: *mut GkSetupNode = ptr::null_mut();
         if let Some(key) = &key {
-            let mut link = &self.newest;
-            // SAFETY: a linked node is alive: only this thread unlinks and frees.
-            while let Some(node) = unsafe { link.load(Ordering::Acquire).as_ref() } {
+            loop {
+                // The raw pointer is what is kept: it has the provenance of the `Box` that `reclaim` frees.
+                let raw = link.load(Ordering::Acquire);
+                // SAFETY: a linked node is alive: only this thread unlinks and frees.
+                let Some(node) = (unsafe { raw.as_ref() }) else {
+                    break;
+                };
                 if node.key.as_ref() == Some(key) {
-                    // `SeqCst`, against the `walking` load in `reclaim`: a reader counted in after it sees the node
-                    // gone.
-                    link.store(node.older.load(Ordering::Acquire), Ordering::SeqCst);
-                    retired.push(ptr::from_ref(node).cast_mut());
+                    replaced = raw;
                     break;
                 }
                 link = &node.older;
             }
+            if replaced.is_null() {
+                link = &self.newest;
+            }
         }
         let seq = self.count.load(Ordering::Relaxed);
+        // SAFETY: `replaced` is linked, so alive; nothing else changes its `older`.
+        let older = match unsafe { replaced.as_ref() } {
+            Some(old) => old.older.load(Ordering::Acquire),
+            None => self.newest.load(Ordering::Acquire),
+        };
         let node = Box::into_raw(Box::new(GkSetupNode {
             key,
             setup,
-            older: AtomicPtr::new(self.newest.load(Ordering::Acquire)),
+            older: AtomicPtr::new(older),
             seq,
         }));
-        self.newest.store(node, Ordering::SeqCst);
+        // `SeqCst`, against the `walking` load in `reclaim`: a reader counted in after this sees the replaced node
+        // gone. A reader walking already sees the old node or the new one, never neither.
+        link.store(node, Ordering::SeqCst);
+        if !replaced.is_null() {
+            retired.push(replaced);
+        }
         // After the node: a reader that sees the count finds the node.
         self.count.store(seq + 1, Ordering::Release);
         // SAFETY: the caller's contract.
@@ -156,29 +175,41 @@ impl GkSetupList {
         }
     }
 
-    /// Applies to `conn` the registrations after the first `applied`, oldest first, and counts each one done. Stops
-    /// at the first that fails, which is tried again at the next use.
+    /// Applies to `conn` the registrations it has not applied, in the list's order (oldest place first), and records
+    /// each one done. `applied`: every registration numbered below it is applied, or replaced by one that is listed;
+    /// `done`: those numbered at or above it applied since. Stops at the first that fails, which is tried again at the
+    /// next use, without applying again the ones done before it.
     pub(crate) fn catch_up(
         &self,
         conn: &mut Connection,
         applied: &mut u64,
+        done: &mut SmallVec<[u64; 4]>,
     ) -> rusqlite::Result<()> {
         // Counted in before the first load: the writer frees nothing while this walk lasts.
         self.walking.fetch_add(1, Ordering::SeqCst);
         let _walking = GkWalking(&self.walking);
+        // Read before the walk: every registration numbered below it is reachable now, itself or its replacement
+        // (`push` links before it counts). One made during the walk may or may not be seen: it is numbered at or
+        // above it, and recorded in `done` if applied.
+        let listed = self.count.load(Ordering::Acquire);
         let mut node = self.newest.load(Ordering::SeqCst);
         let mut missing: SmallVec<[&GkSetupNode; 4]> = SmallVec::new();
+        // A replacement takes the place of the one it replaced, so the numbers are not in order along the list: the
+        // whole list is walked. It holds one node per key, and is walked only when something changed.
         // SAFETY: a node reached while counted in stays alive until counted out, and only its `older` changes.
-        while let Some(current) = unsafe { node.as_ref() }
-            && current.seq >= *applied
-        {
-            missing.push(current);
+        while let Some(current) = unsafe { node.as_ref() } {
+            if current.seq >= *applied && !done.contains(&current.seq) {
+                missing.push(current);
+            }
             node = current.older.load(Ordering::SeqCst);
         }
         for current in missing.into_iter().rev() {
             current.setup.call(conn, GkConnectionRole::Reader)?;
-            *applied = current.seq + 1;
+            done.push(current.seq);
         }
+        // Everything numbered below `listed` is applied, or was replaced by what is.
+        *applied = (*applied).max(listed);
+        done.retain(|seq| *seq >= *applied);
         Ok(())
     }
 
@@ -245,18 +276,22 @@ mod tests {
         let list = GkSetupList::new();
         let mut conn = log_table();
         let mut applied = 0;
-        list.catch_up(&mut conn, &mut applied).unwrap();
+        list.catch_up(&mut conn, &mut applied, &mut SmallVec::new())
+            .unwrap();
         assert_eq!((list.len(), applied), (0, 0));
         // SAFETY: this test is the one thread that pushes.
         unsafe {
             list.push(None, logging(1));
             list.push(None, logging(2));
         }
-        list.catch_up(&mut conn, &mut applied).unwrap();
+        list.catch_up(&mut conn, &mut applied, &mut SmallVec::new())
+            .unwrap();
         // SAFETY: as above.
         unsafe { list.push(None, logging(3)) };
-        list.catch_up(&mut conn, &mut applied).unwrap();
-        list.catch_up(&mut conn, &mut applied).unwrap();
+        list.catch_up(&mut conn, &mut applied, &mut SmallVec::new())
+            .unwrap();
+        list.catch_up(&mut conn, &mut applied, &mut SmallVec::new())
+            .unwrap();
         assert_eq!((list.len(), applied), (3, 3));
         assert_eq!(logged(&conn), [1, 2, 3]);
     }
@@ -269,7 +304,8 @@ mod tests {
         let mut early_applied = 0;
         // SAFETY: this test is the one thread that pushes.
         unsafe { list.push(key(), logging(1)) };
-        list.catch_up(&mut early, &mut early_applied).unwrap();
+        list.catch_up(&mut early, &mut early_applied, &mut SmallVec::new())
+            .unwrap();
         for n in 2..=100 {
             // SAFETY: as above.
             unsafe { list.push(key(), logging(n)) };
@@ -279,13 +315,68 @@ mod tests {
         // One node per key, plus the keyless one; nothing retired is left, since no reader walked meanwhile.
         assert_eq!(list.nodes(), 2);
         // A reader that saw the first applies only the latest of the key; a new one, only what is still listed.
-        list.catch_up(&mut early, &mut early_applied).unwrap();
+        list.catch_up(&mut early, &mut early_applied, &mut SmallVec::new())
+            .unwrap();
         assert_eq!(logged(&early), [1, 100, 1000]);
         let mut late = log_table();
         let mut late_applied = 0;
-        list.catch_up(&mut late, &mut late_applied).unwrap();
+        list.catch_up(&mut late, &mut late_applied, &mut SmallVec::new())
+            .unwrap();
         assert_eq!(logged(&late), [100, 1000]);
         assert_eq!((early_applied, late_applied), (list.len(), list.len()));
+    }
+
+    #[test]
+    fn a_replacement_keeps_the_place_of_the_one_it_replaces() {
+        let list = GkSetupList::new();
+        let key = || Some(GkCompactStr::new("f"));
+        let mut early = log_table();
+        let mut early_applied = 0;
+        // SAFETY: this test is the one thread that pushes.
+        unsafe {
+            list.push(key(), logging(1));
+            list.push(None, logging(2));
+        }
+        list.catch_up(&mut early, &mut early_applied, &mut SmallVec::new())
+            .unwrap();
+        // SAFETY: as above.
+        unsafe { list.push(key(), logging(3)) };
+        // A reader that applied the first applies the new one; a new reader applies it before what came after the
+        // first, as the writer had.
+        list.catch_up(&mut early, &mut early_applied, &mut SmallVec::new())
+            .unwrap();
+        assert_eq!(logged(&early), [1, 2, 3]);
+        let mut late = log_table();
+        let mut late_applied = 0;
+        list.catch_up(&mut late, &mut late_applied, &mut SmallVec::new())
+            .unwrap();
+        assert_eq!(logged(&late), [3, 2]);
+    }
+
+    #[test]
+    fn a_reader_that_failed_resumes_without_applying_twice() {
+        static FAIL: AtomicU32 = AtomicU32::new(1);
+        let list = GkSetupList::new();
+        let failing = GkConnectionSetup::new(|conn: &mut Connection, _| {
+            if FAIL.load(Ordering::SeqCst) == 1 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            conn.execute("INSERT INTO log VALUES (99)", []).map(drop)
+        });
+        // SAFETY: this test is the one thread that pushes.
+        unsafe {
+            list.push(Some(GkCompactStr::new("a")), logging(1));
+            list.push(None, logging(2));
+            list.push(Some(GkCompactStr::new("a")), logging(3));
+            list.push(None, failing);
+        }
+        let mut conn = log_table();
+        let (mut applied, mut done) = (0, SmallVec::new());
+        assert!(list.catch_up(&mut conn, &mut applied, &mut done).is_err());
+        FAIL.store(0, Ordering::SeqCst);
+        list.catch_up(&mut conn, &mut applied, &mut done).unwrap();
+        assert_eq!(logged(&conn), [3, 2, 99]);
+        assert_eq!((applied, done.len()), (list.len(), 0));
     }
 
     #[test]

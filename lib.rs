@@ -46,6 +46,20 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 static DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Whether SQLite opens `path` as a database private to each connection: the empty path, an in-memory URI without a
+/// shared cache, or a `memdb` name that does not start with `/` (only those are shared between connections).
+fn gives_each_connection_its_own(path: &str) -> bool {
+    let Some(uri) = path.strip_prefix("file:") else {
+        return path.is_empty();
+    };
+    let (name, query) = uri.split_once('?').unwrap_or((uri, ""));
+    // BRANCH: the memdb VFS shares a database only under a name that starts with `/`
+    if query.contains("vfs=memdb") {
+        return !name.starts_with('/');
+    }
+    (name == ":memory:" || query.contains("mode=memory")) && !query.contains("cache=shared")
+}
+
 // ============================================================================
 // Database Handle Definition
 // ============================================================================
@@ -75,8 +89,8 @@ intrusive_refcount!(GkSqliteDb);
 
 impl Drop for GkSqliteDb {
     fn drop(&mut self) {
-        // Every thread's reader closes now: no thread can be using one, since none holds this database any more. Then
-        // the writer stops, its connection the last, which removes the WAL.
+        // Every thread's reader closes now (one in use closes when its thread is done with it). Then the writer stops,
+        // its connection normally the last, which removes the WAL.
         self.writer.close_slots(&self.slots);
     }
 }
@@ -137,11 +151,7 @@ impl GkSqliteDb {
     ) -> Result<GkRefCounted<Self>, GkSqliteErrorEnum> {
         config.validate()?;
         // BRANCH: SQLite would give the writer and every reader a database of its own
-        if path.is_empty()
-            || (path.starts_with("file:")
-                && (path.starts_with("file::memory:") || path.contains("mode=memory"))
-                && !path.contains("cache=shared"))
-        {
+        if gives_each_connection_its_own(path) {
             return Err(GkSqliteErrorEnum::InvalidInput(
                 "the path gives every connection a database of its own; use \":memory:\"",
             ));
@@ -237,6 +247,11 @@ impl GkSqliteDb {
     fn classify_statement(&self, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
         // BRANCH: a reader cannot see the caller's open transaction
         if self.in_transaction() {
+            return Ok(false);
+        }
+        // BRANCH: about a schema the writer may have and readers lack (a temporary table, an attached database). Before
+        // the cache: the answer changed when the writer got one.
+        if self.writer.has_private_schema() && router::is_schema_pragma(sql) {
             return Ok(false);
         }
         if let Some(readonly) = router::cached_readonly(sql) {
