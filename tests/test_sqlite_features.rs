@@ -1228,3 +1228,168 @@ fn dropping_the_database_closes_this_threads_reader() {
     // SQLite removes the log when the last connection closes.
     assert!(!dir.path().join("f.db-wal").exists());
 }
+
+// ==== Writes run on the calling thread ====
+
+#[test]
+fn a_write_run_on_the_calling_thread_never_overtakes_its_threads_queued_writes() {
+    let (_dir, db) = open_seeded();
+    db.execute("CREATE TABLE log (n INTEGER)", ()).unwrap();
+    for round in 0..300i64 {
+        // Queued first: the write this thread then runs, perhaps itself, must come after them.
+        let queued: Vec<_> = (0..3)
+            .map(|k| db.execute_async("INSERT INTO log VALUES (?1)", (round * 4 + k,)))
+            .collect();
+        db.execute("INSERT INTO log VALUES (?1)", (round * 4 + 3,))
+            .unwrap();
+        for write in queued {
+            block_on(write).unwrap();
+        }
+        // Now and then the writer thread falls asleep, and lends its connection.
+        if round % 30 == 0 {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let order = db
+        .query_map("SELECT n FROM log ORDER BY rowid", (), |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
+    assert_eq!(order, (0..1200).collect::<Vec<_>>());
+}
+
+#[test]
+fn writes_on_the_calling_thread_mix_safely_with_transactions_and_sessions() {
+    let (_dir, db) = open_seeded();
+    db.execute("CREATE TABLE mix (who INTEGER, n INTEGER)", ())
+        .unwrap();
+    const ROUNDS: i64 = 200;
+    thread::scope(|scope| {
+        // Plain writes, which run on their own thread whenever the writer thread sleeps.
+        for who in 0..3i64 {
+            let db = &db;
+            scope.spawn(move || {
+                let mut last_seq = 0;
+                for n in 0..ROUNDS {
+                    let outcome = db
+                        .execute("INSERT INTO mix VALUES (?1, ?2)", (who, n))
+                        .unwrap();
+                    assert!(
+                        outcome.seq > last_seq,
+                        "{who}: {} after {last_seq}",
+                        outcome.seq
+                    );
+                    last_seq = outcome.seq;
+                    if n % 50 == 0 {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            });
+        }
+        // A transaction in SQL, which holds the writer while it is open.
+        let db_sql = &db;
+        scope.spawn(move || {
+            for n in 0..ROUNDS / 4 {
+                run(db_sql, "BEGIN").unwrap();
+                db_sql
+                    .execute("INSERT INTO mix VALUES (10, ?1)", (n,))
+                    .unwrap();
+                db_sql
+                    .execute("INSERT INTO mix VALUES (10, ?1)", (n,))
+                    .unwrap();
+                run(db_sql, "COMMIT").unwrap();
+            }
+        });
+        // Closures and sessions.
+        let db_tx = &db;
+        scope.spawn(move || {
+            for n in 0..ROUNDS / 4 {
+                db_tx
+                    .transaction(move |conn| {
+                        Ok(conn.execute("INSERT INTO mix VALUES (11, ?1)", [n])?)
+                    })
+                    .unwrap();
+                let session = db_tx.begin_session().unwrap();
+                db_tx
+                    .session_execute(session, "INSERT INTO mix VALUES (12, ?1)", (n,))
+                    .unwrap();
+                db_tx.end_session(session, true).unwrap();
+            }
+        });
+    });
+    let count = |who: i64| -> i64 {
+        db.query_row("SELECT count(*) FROM mix WHERE who = ?1", (who,), |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    for who in 0..3 {
+        assert_eq!(count(who), ROUNDS, "{who}");
+    }
+    assert_eq!(count(10), ROUNDS / 2);
+    assert_eq!((count(11), count(12)), (ROUNDS / 4, ROUNDS / 4));
+    let check: String = db
+        .query_row("PRAGMA integrity_check", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
+}
+
+#[test]
+fn a_write_run_on_the_calling_thread_is_counted_as_committed() {
+    let (_dir, db) = open_seeded();
+    for _ in 0..20 {
+        // Asleep with nothing to do, the writer thread lends its connection.
+        thread::sleep(Duration::from_millis(2));
+        let before = db.last_committed();
+        let outcome = db.execute("INSERT INTO t (id) VALUES (NULL)", ()).unwrap();
+        assert_eq!(outcome.rows, 1);
+        assert!(outcome.seq > before);
+        assert_eq!(db.last_committed(), outcome.seq);
+    }
+}
+
+#[test]
+fn a_write_from_another_thread_stays_out_of_an_open_transaction() {
+    let (_dir, db) = open_seeded();
+    db.execute("CREATE TABLE kept (who TEXT)", ()).unwrap();
+    // A transaction in SQL, then a session: each is rolled back while another thread writes.
+    for holder in ["sql", "session"] {
+        let session = match holder {
+            "sql" => {
+                run(&db, "BEGIN").unwrap();
+                None
+            }
+            _ => Some(db.begin_session().unwrap()),
+        };
+        let inside = format!("INSERT INTO kept VALUES ('{holder}: rolled back')");
+        match session {
+            None => run(&db, &inside).unwrap(),
+            Some(id) => {
+                db.session_execute(id, &inside, ()).unwrap();
+            }
+        }
+        thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                db.execute(
+                    "INSERT INTO kept VALUES (?1)",
+                    (format!("{holder}: other"),),
+                )
+            });
+            // The writer thread sleeps meanwhile, with the transaction open: its connection is not lent.
+            thread::sleep(Duration::from_millis(100));
+            match session {
+                None => run(&db, "ROLLBACK").unwrap(),
+                Some(id) => {
+                    db.end_session(id, false).unwrap();
+                }
+            }
+            other.join().unwrap().unwrap();
+        });
+    }
+    let kept = db
+        .query_map("SELECT who FROM kept ORDER BY rowid", (), |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap();
+    assert_eq!(kept, ["sql: other", "session: other"]);
+}

@@ -49,6 +49,8 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
 - A `:memory:` database uses SQLite's `memdb` VFS instead of a shared cache: a read waits for the write in progress (an open session included) up to `busy_timeout`, and the database is limited to 1 GiB (SQLite's default for `memdb`).
 
 ### Added
+- A synchronous `execute` of one plain statement runs on the calling thread, as rusqlite would, when the writer thread sleeps with nothing to do (no transaction, session or batch open, nothing queued, autocommit mode). The writer lends its connection through an atomic flag and takes it back before its next message; a thread's earlier queued writes still run first. One writing thread now matches rusqlite: 161k against 164k txn/s alone (was 132k), 43k against 45k writes/s beside four busy readers (was 27k). Under load the writer never sleeps, so writes still queue and share commits.
+- `GkWriterTx::queued` and `GkWriterRx::taken`: a count of the messages sent that the consumer has not started on.
 - Named parameters (`GkSqliteParams::named`, `gk_named_params!`), `gk_params!`, tuples of up to 16 values, and conversions from `bool`, the smaller integers, `f32`, `&[u8]`, `Cow<str>`, `Box<str>` and `rusqlite::types::Value`. `GkSqliteValue::from_to_sql` takes anything rusqlite can bind.
 - `GkOptionalExtension`: `.optional()` on a query result.
 - `GkSqliteConfig::idle_transaction_timeout` (builder: `idle_transaction_timeout`), 15 s by default: how long a transaction opened with `BEGIN` or `SAVEPOINT`, or a session, may go unused before the writer rolls it back. It was a fixed 15 s.
@@ -64,6 +66,7 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
 - Writes queued behind a session that is rolled back for being idle now run (unless they waited longer than `busy_timeout`). Before, they all failed with `Timeout`.
 - Faster writes: the writer and a blocked caller spin and yield for a few microseconds before they sleep, with settings per platform (Apple, and all others). The writer's window restarts with every message. This trades CPU for throughput while writes keep coming: about two cores for one thread writing back to back, none when idle.
 - `execute_many` checks and looks up its statement once instead of once per row.
+- Faster string work on every call. The classification cache hashes with foldhash and keeps short keys inline (a hit takes about 7 ns, was 15 to 20). The router reads a statement's first keyword once per check, by bytes (about 6 ns, was up to 23). Keyword searches over a batch fold it to lowercase and use `memchr`'s SIMD search (a 1 KB batch takes 0.15 µs, was 1.2). Text values of 32 bytes or more are checked as UTF-8 with `simdutf8` (a 4 KB value 3 times as fast). A batch's statements are read back from SQLite only when it holds a keyword that needs it, and savepoint names and replayed column names are quoted without intermediate strings. `memchr`, `foldhash` and `simdutf8` are now direct dependencies; all three were already in the dependency tree or the crate cache.
 
 ### Fixed
 - A transaction or session was rolled back as idle right after a statement in it that ran longer than the idle limit: idle time counted from the start of its last statement instead of the end.

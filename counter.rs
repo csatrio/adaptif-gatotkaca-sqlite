@@ -50,7 +50,8 @@ impl FromSql for GkSqliteValue {
             ValueRef::Integer(i) => Ok(Self::Integer(i)),
             ValueRef::Real(f) => Ok(Self::Real(f)),
             ValueRef::Text(s) => {
-                let s_str = std::str::from_utf8(s).map_err(|e| FromSqlError::Other(Box::new(e)))?;
+                let s_str =
+                    crate::sqlscan::utf8(s).map_err(|e| FromSqlError::Other(Box::new(e)))?;
                 Ok(Self::Text(GkCompactStr::new(s_str)))
             }
             ValueRef::Blob(b) => Ok(Self::Blob(SmallVec::from_slice(b))),

@@ -55,7 +55,7 @@ use std::{
     cell::RefCell,
     fmt,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -177,6 +177,8 @@ impl GkWriterQueueConfig {
 struct GkQueueShared {
     refs: AtomicU32,
     id: u64,
+    /// Messages sent and not yet [`taken`](GkWriterRx::taken) by the consumer.
+    queued: AtomicUsize,
     /// Set when the receiver drops; the thread-local sweep frees senders of closed queues.
     closed: AtomicBool,
 }
@@ -351,7 +353,18 @@ impl<T: Send + 'static> GkWriterTx<T> {
     /// gone, or when the channel has no memory for a new thread's sender.
     #[inline]
     pub fn send(&self, value: T) -> Result<(), T> {
-        send_treiber(self, value)
+        // Counted before it is pushed, so that the count never misses a message the consumer can already see.
+        self.shared.queued.fetch_add(1, Ordering::AcqRel);
+        send_treiber(self, value).inspect_err(|_| {
+            self.shared.queued.fetch_sub(1, Ordering::AcqRel);
+        })
+    }
+
+    /// Messages sent to this queue that its consumer has not yet [`taken`](GkWriterRx::taken). A message this thread
+    /// sent is counted from the moment `send` began.
+    #[inline]
+    pub fn queued(&self) -> usize {
+        self.shared.queued.load(Ordering::Acquire)
     }
 
     /// Frees the calling thread's sender (and its slab) for this queue. Messages it already sent are still delivered.
@@ -397,6 +410,13 @@ pub struct GkWriterRx<T: Send + 'static> {
 }
 
 impl<T: Send + 'static> GkWriterRx<T> {
+    /// Tells the queue that the consumer has started on one message it received: [`GkWriterTx::queued`] counts it no
+    /// longer. A consumer that never calls this leaves the count high, which only ever says "busy".
+    #[inline]
+    pub fn taken(&self) {
+        self.shared.queued.fetch_sub(1, Ordering::AcqRel);
+    }
+
     /// Waits for the next message. [`GkQueueError::DISCONNECTED`] once every [`GkWriterTx`] is dropped and the queue
     /// is empty.
     pub fn recv(&mut self) -> Result<T, GkQueueError> {
@@ -471,6 +491,7 @@ pub fn writer_queue<T: Send + 'static>(
     let shared = GkQueueShared {
         refs: AtomicU32::new(0),
         id: QUEUE_ID.fetch_add(1, Ordering::Relaxed),
+        queued: AtomicUsize::new(0),
         closed: AtomicBool::new(false),
     }
     .into_counted();

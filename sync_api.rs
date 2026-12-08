@@ -12,6 +12,7 @@ use crate::{
     reader,
     reply::reply_channel,
     router::{self, is_explicit_transaction_sql},
+    sqlscan::push_quoted_identifier,
     writer::{
         GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, GkTransactionBody,
         records_from_conn,
@@ -56,6 +57,10 @@ impl GkSqliteDb {
         cmd: GkSqliteWriteCommand,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
         let caller = GkCallerId::current();
+        // BRANCH: the writer thread sleeps with nothing to do: run the statement here, as rusqlite would
+        if let Some(done) = self.writer.try_run_here(caller, &cmd) {
+            return done;
+        }
         self.writer
             .call(|reply| GkSqliteMsg::Write { caller, cmd, reply })
     }
@@ -278,14 +283,8 @@ fn replay_sql(columns: &[GkCompactStr]) -> String {
             sql.push_str(", ");
         }
         // Written in place: no string per column. (Writing to a `String` cannot fail.)
-        let _ = write!(sql, "?{} AS \"", i + 1);
-        for part in name.split_inclusive('"') {
-            sql.push_str(part);
-            if part.ends_with('"') {
-                sql.push('"');
-            }
-        }
-        sql.push('"');
+        let _ = write!(sql, "?{} AS ", i + 1);
+        push_quoted_identifier(&mut sql, name);
     }
     sql
 }

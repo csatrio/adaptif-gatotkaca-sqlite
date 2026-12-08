@@ -2,7 +2,12 @@
 // Import Definition
 // ============================================================================
 
-use crate::error::GkSqliteErrorEnum;
+use crate::{
+    counter::GkCompactStr,
+    error::GkSqliteErrorEnum,
+    sqlscan::{skip_blank, split_name, split_word, sql_words},
+};
+use foldhash::fast::RandomState;
 use rusqlite::{Batch, Connection, fallible_iterator::FallibleIterator};
 use std::{cell::RefCell, collections::HashMap};
 
@@ -12,8 +17,11 @@ use std::{cell::RefCell, collections::HashMap};
 
 thread_local! {
     /// Read-only classification per SQL text. Whether a statement is read-only depends on its text
-    /// alone, so one parse on this thread answers every later call without touching SQLite.
-    static READONLY_CACHE: RefCell<HashMap<Box<str>, bool>> = RefCell::new(HashMap::new());
+    /// alone, so one parse on this thread answers every later call without touching SQLite. Hashed with foldhash,
+    /// several times as fast as the standard library's SipHash on SQL text (the keys are the application's own SQL,
+    /// so SipHash's resistance to chosen keys buys nothing), and keyed inline up to 24 bytes.
+    static READONLY_CACHE: RefCell<HashMap<GkCompactStr, bool, RandomState>> =
+        RefCell::new(HashMap::with_hasher(RandomState::default()));
 }
 
 /// Upper bound on cached classifications per thread (dynamic SQL would otherwise grow it forever).
@@ -22,32 +30,67 @@ const READONLY_CACHE_LIMIT: usize = 4096;
 /// Longest batch whose classification is remembered: a long script is not run often enough to be worth keeping.
 const CACHED_BATCH_LIMIT: usize = 4096;
 
-/// `sql` without leading whitespace and comments, and without empty statements when `semicolons` is set.
-fn skip_blank(mut sql: &str, semicolons: bool) -> &str {
-    loop {
-        sql = sql.trim_start_matches(|c: char| c.is_ascii_whitespace() || (semicolons && c == ';'));
-        // BRANCH: a line comment, a block comment (unterminated ones run to the end), or something else
-        sql = if let Some(comment) = sql.strip_prefix("--") {
-            comment.split_once('\n').map_or("", |(_, rest)| rest)
-        } else if let Some(comment) = sql.strip_prefix("/*") {
-            comment.split_once("*/").map_or("", |(_, rest)| rest)
-        } else {
-            return sql;
-        };
-    }
+// The keywords the router acts on.
+const BEGIN: &str = "BEGIN";
+const COMMIT: &str = "COMMIT";
+const END: &str = "END";
+const ROLLBACK: &str = "ROLLBACK";
+const SAVEPOINT: &str = "SAVEPOINT";
+const RELEASE: &str = "RELEASE";
+const TRANSACTION: &str = "TRANSACTION";
+const TO: &str = "TO";
+const PRAGMA: &str = "PRAGMA";
+const ATTACH: &str = "ATTACH";
+const DETACH: &str = "DETACH";
+const VACUUM: &str = "VACUUM";
+const CREATE: &str = "CREATE";
+const JOURNAL_MODE: &str = "journal_mode";
+const WAL_CHECKPOINT: &str = "wal_checkpoint";
+
+// Words looked for anywhere in a text, in lowercase.
+sql_words!(TRANSACTION_WORDS = ["begin", "commit", "end", "rollback", "savepoint", "release"]);
+sql_words!(CONNECTION_WORDS = ["pragma", "attach", "detach", "vacuum"]);
+sql_words!(PRIVATE_SCHEMA_WORDS = ["attach", "temp", "temporary"]);
+sql_words!(TEMPORARY_WORDS = ["temp", "temporary"]);
+sql_words!(JOURNAL_MODE_WORDS = ["journal_mode"]);
+
+/// The first keyword of a statement, as far as the router cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GkKeyword {
+    Begin,
+    /// `COMMIT` or `END`.
+    Commit,
+    Rollback,
+    Savepoint,
+    Release,
+    Pragma,
+    Attach,
+    Detach,
+    Vacuum,
+    Create,
+    Other,
 }
 
-/// `sql` from its first keyword on.
-fn from_first_keyword(sql: &str) -> &str {
-    skip_blank(sql, true)
-}
-
-/// The leading run of letters, and what follows it.
-fn split_word(sql: &str) -> (&str, &str) {
-    let end = sql
-        .find(|c: char| !c.is_ascii_alphabetic())
-        .unwrap_or(sql.len());
-    sql.split_at(end)
+/// The statement's first keyword and the text after it: one pass over the blanks and the word, whatever is then asked.
+fn head(sql: &str) -> (GkKeyword, &str) {
+    let (word, rest) = split_word(skip_blank(sql, true));
+    let is = |keyword: &str| word.eq_ignore_ascii_case(keyword);
+    // The length first: most words are compared with nothing.
+    let keyword = match word.len() {
+        3 if is(END) => GkKeyword::Commit,
+        5 if is(BEGIN) => GkKeyword::Begin,
+        6 if is(COMMIT) => GkKeyword::Commit,
+        6 if is(PRAGMA) => GkKeyword::Pragma,
+        6 if is(ATTACH) => GkKeyword::Attach,
+        6 if is(DETACH) => GkKeyword::Detach,
+        6 if is(VACUUM) => GkKeyword::Vacuum,
+        6 if is(CREATE) => GkKeyword::Create,
+        7 if is(RELEASE) => GkKeyword::Release,
+        8 if is(ROLLBACK) => GkKeyword::Rollback,
+        9 if is(SAVEPOINT) => GkKeyword::Savepoint,
+        _ => GkKeyword::Other,
+    };
+    (keyword, rest)
 }
 
 /// A statement that opens, closes or marks a transaction.
@@ -64,31 +107,32 @@ pub(crate) enum GkTxnVerb {
     Release,
 }
 
+/// The transaction verb of a statement that starts with `keyword`, `rest` following it.
+fn verb_of(keyword: GkKeyword, rest: &str) -> Option<GkTxnVerb> {
+    Some(match keyword {
+        GkKeyword::Begin => GkTxnVerb::Begin,
+        GkKeyword::Commit => GkTxnVerb::Commit,
+        GkKeyword::Rollback => {
+            let (mut next, rest) = split_word(skip_blank(rest, false));
+            if next.eq_ignore_ascii_case(TRANSACTION) {
+                next = split_word(skip_blank(rest, false)).0;
+            }
+            if next.eq_ignore_ascii_case(TO) {
+                GkTxnVerb::RollbackTo
+            } else {
+                GkTxnVerb::Rollback
+            }
+        }
+        GkKeyword::Savepoint => GkTxnVerb::Savepoint,
+        GkKeyword::Release => GkTxnVerb::Release,
+        _ => return None,
+    })
+}
+
 /// The transaction-control statement `sql` starts with, if it does.
 pub(crate) fn transaction_verb(sql: &str) -> Option<GkTxnVerb> {
-    let (word, rest) = split_word(from_first_keyword(sql));
-    let is = |keyword: &str| word.eq_ignore_ascii_case(keyword);
-    Some(if is("BEGIN") {
-        GkTxnVerb::Begin
-    } else if is("COMMIT") || is("END") {
-        GkTxnVerb::Commit
-    } else if is("ROLLBACK") {
-        let (mut next, rest) = split_word(skip_blank(rest, false));
-        if next.eq_ignore_ascii_case("TRANSACTION") {
-            next = split_word(skip_blank(rest, false)).0;
-        }
-        if next.eq_ignore_ascii_case("TO") {
-            GkTxnVerb::RollbackTo
-        } else {
-            GkTxnVerb::Rollback
-        }
-    } else if is("SAVEPOINT") {
-        GkTxnVerb::Savepoint
-    } else if is("RELEASE") {
-        GkTxnVerb::Release
-    } else {
-        return None;
-    })
+    let (keyword, rest) = head(sql);
+    verb_of(keyword, rest)
 }
 
 /// Returns true if the statement is transaction control: `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT` or
@@ -168,28 +212,8 @@ impl GkPragma<'_> {
     }
 }
 
-/// One identifier, bare or quoted, and what follows it.
-fn split_name(sql: &str) -> (&str, &str) {
-    let close = match sql.as_bytes().first() {
-        Some(b'"') => '"',
-        Some(b'`') => '`',
-        Some(b'\'') => '\'',
-        Some(b'[') => ']',
-        _ => {
-            let end = sql
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(sql.len());
-            return sql.split_at(end);
-        }
-    };
-    sql[1..].split_once(close).unwrap_or(("", sql))
-}
-
-fn parse_pragma(sql: &str) -> Option<GkPragma<'_>> {
-    let (word, rest) = split_word(from_first_keyword(sql));
-    if !word.eq_ignore_ascii_case("PRAGMA") {
-        return None;
-    }
+/// The `PRAGMA` whose text, after the keyword, is `rest`.
+fn pragma_of(rest: &str) -> GkPragma<'_> {
     let (mut name, mut rest) = split_name(skip_blank(rest, false));
     rest = skip_blank(rest, false);
     // BRANCH: what came first was the schema's name
@@ -197,66 +221,102 @@ fn parse_pragma(sql: &str) -> Option<GkPragma<'_>> {
         (name, rest) = split_name(skip_blank(qualified, false));
         rest = skip_blank(rest, false);
     }
-    Some(GkPragma {
+    GkPragma {
         name,
-        has_value: rest.starts_with(['=', '(']),
-    })
+        has_value: matches!(rest.as_bytes().first(), Some(b'=' | b'(')),
+    }
 }
 
-/// Whether the statement starts with one of these keywords.
-fn starts_with_keyword(sql: &str, keywords: &[&str]) -> bool {
-    let word = split_word(from_first_keyword(sql)).0;
-    keywords.iter().any(|k| word.eq_ignore_ascii_case(k))
+/// The statement as a `PRAGMA`, if it is one.
+fn parse_pragma(sql: &str) -> Option<GkPragma<'_>> {
+    match head(sql) {
+        (GkKeyword::Pragma, rest) => Some(pragma_of(rest)),
+        _ => None,
+    }
 }
 
-/// Whether one of these words is anywhere in the text, strings and comments included.
-fn mentions(sql: &str, words: &[&str]) -> bool {
-    sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .any(|word| words.iter().any(|w| word.eq_ignore_ascii_case(w)))
+impl GkPragma<'_> {
+    /// Whether it belongs to the writer: it sets or does something, or reads a setting of the writer.
+    fn belongs_to_writer(&self) -> bool {
+        self.changes_something() || self.is_one_of(&WRITER_PRAGMAS)
+    }
+
+    /// Whether it must run outside a transaction to work as on a plain connection.
+    fn needs_autocommit(&self) -> bool {
+        self.name.eq_ignore_ascii_case(WAL_CHECKPOINT)
+            || (self.has_value && self.is_one_of(&AUTOCOMMIT_PRAGMAS))
+    }
 }
 
 /// Returns true if the statement is a PRAGMA that belongs to the writer connection: one that sets or does something,
 /// or reads a setting of the writer.
 pub fn is_state_modifying_pragma(sql: &str) -> bool {
-    parse_pragma(sql).is_some_and(|p| p.changes_something() || p.is_one_of(&WRITER_PRAGMAS))
+    parse_pragma(sql).is_some_and(|p| p.belongs_to_writer())
 }
 
 /// Whether the statement goes to the writer whatever SQLite says about it being read-only. (SQLite calls `ATTACH`
 /// read-only, and applies some PRAGMAs while it prepares them: neither may reach a reader.)
 pub(crate) fn belongs_to_writer(sql: &str) -> bool {
-    is_explicit_transaction_sql(sql)
-        || is_state_modifying_pragma(sql)
-        || starts_with_keyword(sql, &["ATTACH", "DETACH", "VACUUM"])
+    match head(sql) {
+        (GkKeyword::Pragma, rest) => pragma_of(rest).belongs_to_writer(),
+        (GkKeyword::Create | GkKeyword::Other, _) => false,
+        // Transaction control, ATTACH, DETACH and VACUUM.
+        _ => true,
+    }
 }
 
 /// [`belongs_to_writer`] for a batch, judged by the words in it.
 pub(crate) fn batch_belongs_to_writer(sql: &str) -> bool {
-    mentions(sql, &["PRAGMA", "ATTACH", "DETACH", "VACUUM"])
+    CONNECTION_WORDS.in_text(sql)
+}
+
+/// Whether a batch may hold transaction control, or a statement about the connection: only then does the text of each
+/// of its statements need a look.
+pub(crate) fn batch_needs_a_look(sql: &str) -> bool {
+    TRANSACTION_WORDS.in_text(sql) || CONNECTION_WORDS.in_text(sql)
+}
+
+/// Whether a batch may hold transaction control.
+pub(crate) fn batch_may_control_transactions(sql: &str) -> bool {
+    TRANSACTION_WORDS.in_text(sql)
 }
 
 /// Whether the statement, or batch, may change the journal mode. A lone read of it does not.
 pub(crate) fn may_change_journal_mode(sql: &str) -> bool {
-    mentions(sql, &["journal_mode"])
+    JOURNAL_MODE_WORDS.in_text(sql)
         && !parse_pragma(sql)
-            .is_some_and(|p| p.name.eq_ignore_ascii_case("journal_mode") && !p.has_value)
+            .is_some_and(|p| p.name.eq_ignore_ascii_case(JOURNAL_MODE) && !p.has_value)
 }
 
 /// Whether the statement must run outside a transaction to work as it does on a plain connection.
 pub(crate) fn needs_autocommit(sql: &str) -> bool {
-    if let Some(p) = parse_pragma(sql) {
-        return p.name.eq_ignore_ascii_case("wal_checkpoint")
-            || (p.has_value && p.is_one_of(&AUTOCOMMIT_PRAGMAS));
+    match head(sql) {
+        (GkKeyword::Pragma, rest) => pragma_of(rest).needs_autocommit(),
+        (keyword, _) => matches!(
+            keyword,
+            GkKeyword::Attach | GkKeyword::Detach | GkKeyword::Vacuum
+        ),
     }
-    starts_with_keyword(sql, &["ATTACH", "DETACH", "VACUUM"])
+}
+
+/// Whether the statement runs with no transaction of the writer's around it: it controls transactions itself, or
+/// [`needs_autocommit`]. One parse for both.
+pub(crate) fn runs_outside_a_transaction(sql: &str) -> bool {
+    match head(sql) {
+        (GkKeyword::Pragma, rest) => pragma_of(rest).needs_autocommit(),
+        (GkKeyword::Create | GkKeyword::Other, _) => false,
+        _ => true,
+    }
 }
 
 /// What the statement's text says about it, before SQLite is asked: `Some(true)` it changes something, `Some(false)`
 /// it is a PRAGMA that only reads. `None`: ask SQLite.
 pub(crate) fn changes_by_text(sql: &str) -> Option<bool> {
-    if let Some(p) = parse_pragma(sql) {
-        return Some(p.changes_something());
+    match head(sql) {
+        (GkKeyword::Pragma, rest) => Some(pragma_of(rest).changes_something()),
+        (GkKeyword::Attach | GkKeyword::Detach | GkKeyword::Vacuum, _) => Some(true),
+        _ => None,
     }
-    starts_with_keyword(sql, &["ATTACH", "DETACH", "VACUUM"]).then_some(true)
 }
 
 /// Whether the statement only reads a setting of the writer connection: it shows nothing of a transaction that is open
@@ -268,13 +328,16 @@ pub(crate) fn reads_writer_setting(sql: &str) -> bool {
 /// Whether the statement gives the writer connection something the readers will not have: an attached database or a
 /// temporary object.
 pub(crate) fn creates_private_schema(sql: &str) -> bool {
-    starts_with_keyword(sql, &["ATTACH"])
-        || (starts_with_keyword(sql, &["CREATE"]) && mentions(sql, &["TEMP", "TEMPORARY"]))
+    match head(sql) {
+        (GkKeyword::Attach, _) => true,
+        (GkKeyword::Create, rest) => TEMPORARY_WORDS.in_text(rest),
+        _ => false,
+    }
 }
 
 /// [`creates_private_schema`] for a batch, judged by the words in it.
 pub(crate) fn batch_may_create_private_schema(sql: &str) -> bool {
-    mentions(sql, &["ATTACH", "TEMP", "TEMPORARY"])
+    PRIVATE_SCHEMA_WORDS.in_text(sql)
 }
 
 /// Returns the cached classification for `sql` on this thread, if it was classified before.
@@ -302,6 +365,12 @@ pub fn is_readonly_statement(conn: &Connection, sql: &str) -> Result<bool, GkSql
         return Ok(readonly);
     }
 
+    ask_sqlite(conn, sql)
+}
+
+/// [`is_readonly_statement`] for a caller that has already looked at the text and the cache: SQLite is asked, and its
+/// answer remembered.
+pub(crate) fn ask_sqlite(conn: &Connection, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
     let readonly = conn.prepare(sql)?.readonly();
     remember_readonly(sql, readonly);
     Ok(readonly)
@@ -314,7 +383,8 @@ fn remember_readonly(sql: &str, readonly: bool) {
         if map.len() >= READONLY_CACHE_LIMIT {
             map.clear();
         }
-        map.insert(Box::from(sql), readonly);
+        // Inline up to 24 bytes: no allocation for a short statement.
+        map.insert(GkCompactStr::new(sql), readonly);
     });
 }
 
@@ -329,11 +399,15 @@ pub fn is_readonly_batch(conn: &Connection, sql: &str) -> Result<bool, GkSqliteE
         return Ok(readonly);
     }
     let mut readonly = !batch_belongs_to_writer(sql);
+    // SQLite calls transaction control read-only, so a statement's text is looked at, but only when the batch may hold
+    // some: fetching it copies it.
+    let control = readonly && batch_may_control_transactions(sql);
     let mut statements = Batch::new(conn, sql);
     // Stops at the first write: a later statement may need what an earlier one creates.
     while readonly && let Some(statement) = statements.next()? {
-        let text = statement.expanded_sql().unwrap_or_default();
-        readonly = !is_explicit_transaction_sql(&text) && statement.readonly();
+        readonly = statement.readonly()
+            && !(control
+                && is_explicit_transaction_sql(&statement.expanded_sql().unwrap_or_default()));
     }
     // BRANCH: short enough to keep
     if sql.len() <= CACHED_BATCH_LIMIT {

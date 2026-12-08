@@ -24,6 +24,7 @@ Callers see a unified connection-like handle (`GkSqliteDb`) with two APIs, a syn
   - Statements use structured command enums (`GkSqliteWriteCommand`, `GkSqliteReadCommand`) rather than arbitrary heap-boxed closures; the closure-based path is `transaction`. The crate stores closures without trait objects. SQL text travels as `GkSqlText`: a `&'static str` is carried without a copy.
   - Replies to the writer protocol use oneshot nodes from a per-thread `GkTreiberPool` (64 per thread and reply type, then the heap).
   - Small parameters (up to 4 arguments) and small strings (up to 24 bytes) use inline stack storage via `GkSqliteParams` (`SmallVec<[GkSqliteValue; 4]>`) and `CompactString` (SSO).
+- **Writes on the Calling Thread When the Writer Is Idle**: a synchronous `execute` of one plain statement, while the writer thread sleeps with nothing to do (no transaction, session or batch open, nothing queued, autocommit mode), runs on the calling thread, as rusqlite would. The writer thread lends its connection through an atomic flag and takes it back before its next message; a write queued earlier by the same thread always runs first. This saves the two thread hand-offs of a write, which cost more than the statement on a machine whose cores are busy. Under load the writer never sleeps, so writes queue and share commits as before. Transaction control, statements about the connection, batches, `execute_many`, closures, sessions and the async API always use the queue.
 - **Brief Waiting Before Sleeping**: waking a sleeping thread costs more than a small write, so both ends of the writer queue stay awake for a moment first, spinning and then yielding.
   - The writer's window restarts with every message, and it sleeps once the window passes without one. A blocked synchronous caller looks for its reply for 20 µs, then sleeps. Futures are polled and never spin.
   - Writer window: 20 µs, or 5 µs on Apple platforms. Callers awake at once, in the whole process: a quarter of the CPUs (at least one), or one on Apple platforms.
@@ -31,12 +32,13 @@ Callers see a unified connection-like handle (`GkSqliteDb`) with two APIs, a syn
 - **Native Query Classification**:
   - Statements are classified directly via SQLite's native `sqlite3_stmt_readonly` on the thread-local reader (`GkSqliteReader`).
   - Non-readonly statements are dropped immediately without entering the compiled statement cache, avoiding statement cache pollution.
-  - The verdict is remembered per thread, keyed by SQL text (`router::cached_readonly`, capped at 4096 entries). A repeated statement is classified with one hash lookup: no parse and no borrow of the reader connection. 
+  - The verdict is remembered per thread, keyed by SQL text (`router::cached_readonly`, capped at 4096 entries). A repeated statement is classified with one hash lookup: no parse and no borrow of the reader connection. The map hashes with foldhash rather than SipHash, and keeps keys of up to 24 bytes inline.
 - **Prepared Statements Everywhere**:
   - Reader and writer connections keep 256 cached statements (`STATEMENT_CACHE_CAPACITY`; rusqlite's default of 16 thrashes quickly).
   - The writer's control statements (`BEGIN IMMEDIATE`, `COMMIT`, and `SAVEPOINT`/`RELEASE`/`ROLLBACK TO` for multi-statement commands) run through that cache with constant SQL text (the savepoint is always `gk_sp`). A single `Execute` runs without a savepoint: SQLite already undoes a failed single statement.
   - `execute_many`, `RETURNING` writes and the writer-side reads use `prepare_cached`.
-  - SQL keyword checks (`BEGIN`/`COMMIT`/..., `PRAGMA ...`) compare ASCII case-insensitively in place instead of allocating an uppercased copy. `RETURNING` is detected from the prepared statement's column count, not by scanning the text.
+  - SQL keyword checks (`BEGIN`/`COMMIT`/..., `PRAGMA ...`) work on bytes, compare ASCII case-insensitively in place, and read a statement's first keyword once per check. `RETURNING` is detected from the prepared statement's column count, not by scanning the text.
+  - Searches over a whole text use SIMD (`sqlscan.rs`): `memchr` for comment ends, quotes and keywords in a batch (the text folded to lowercase, then one search per keyword), `simdutf8` for the UTF-8 of text values from 32 bytes. Shorter text goes byte by byte, which is faster there. A batch's statements are read back from SQLite (a copy each) only when the batch holds a keyword that needs it.
   - `query_row`/`query_map` no longer clone and convert the parameters up front; they are converted once, on whichever path runs.
 - **Causal Read-Your-Writes Consistency**:
   - Each write receives a monotonically increasing sequence token from the writer (`GkSqliteWriteOutcome`).
@@ -342,7 +344,7 @@ A write error is final for that statement: the crate does not retry it, and neit
 
 ## Benchmarks
 
-Measured with `--release` on one laptop (Apple M3, 8 logical CPUs, macOS) with only an editor open, each figure the median of 3 full runs, WAL and `synchronous=NORMAL` on both sides, same 64 MB cache and 256 MB mmap. They show the shape, not guarantees: run them on your own hardware.
+Measured with `--release` on one laptop (Apple M3, 8 logical CPUs, macOS) with only an editor open, each figure the median of 3 full runs (6 for the comparison with rusqlite), WAL and `synchronous=NORMAL` on both sides, a 64 MB cache and 256 MB mmap on every reader (and on the rusqlite writer; this crate's writer keeps its defaults). They show the shape, not guarantees: run them on your own hardware.
 
 ### This crate vs plain `rusqlite`
 
@@ -350,24 +352,28 @@ Measured with `--release` on one laptop (Apple M3, 8 logical CPUs, macOS) with o
 
 | Scenario | This crate | rusqlite | Ratio |
 |---|---:|---:|---:|
-| Point reads, 1 thread | 683k reads/s | 697k | 0.98x |
-| Point reads, 4 threads | 2.91M | 3.03M | 0.96x |
-| Point reads, 8 threads | 1.44M | 1.44M | 1.00x |
-| Writes, 1 client, every insert committed and acknowledged | 132k txn/s | 164k | 0.81x |
-| Writes, 4 clients, each acknowledged (rusqlite connections busy-wait for the write lock) | 154k txn/s | 71k | **2.16x** |
-| Mixed, 1 writer + 4 readers: reads | 823k reads/s | 837k | 0.98x |
-| Mixed, 1 writer + 4 readers: writes | 27k writes/s | 44k | 0.60x |
-| Mixed, 1 writer + 1 reader: reads / writes | 197k / 111k | 197k / 127k | 1.00x / 0.87x |
+| Point reads, 1 thread | 684k reads/s | 702k | 0.98x |
+| Point reads, 4 threads | 3.02M | 3.12M | 0.97x |
+| Point reads, 8 threads | 1.40M | 1.38M | 1.01x |
+| Writes, 1 client, every insert committed and acknowledged | 161k txn/s | 164k | 0.98x |
+| Writes, 4 clients, each acknowledged (rusqlite connections busy-wait for the write lock) | 154k txn/s | 80k | **1.93x** |
+| Writes, 8 clients, each acknowledged (as above) | 160k txn/s | 61k | **2.62x** |
+| Mixed, 1 writer + 4 readers: reads | 701k reads/s | 849k | 0.82x |
+| Mixed, 1 writer + 4 readers: writes | 43k writes/s | 45k | 0.97x |
+| Mixed, 1 writer + 1 reader: reads / writes | 186k / 125k | 203k / 129k | 0.92x / 0.97x |
+| Mixed, 3 writers + 4 readers: reads | 869k reads/s | 842k | 1.03x |
+| Mixed, 3 writers + 4 readers: writes | 47k writes/s | 43k | **1.08x** |
 
 What this says:
-- **Reads match plain rusqlite** (within about 4%): routing and classification cost almost nothing, and you get that without managing connections. Reads in the mixed runs are on par too; those figures move by about 10% from one session to another.
-- **Concurrent writers are faster** (2.2x): the writer thread group-commits whatever queued up while it was busy, and callers never fight over the SQLite write lock.
-- **A single in-process writer is slower than calling rusqlite directly** (0.81x), and so is the writer when four readers run (0.6x): every write is a handoff to the writer thread and back, and with busy reader threads on every core that wakeup waits for a core. If one thread does all your writing and nothing else competes, direct rusqlite autocommit is faster; what you buy here is that many threads can write and read without locks, plus the async API.
+- **Writes from one thread match plain rusqlite** (0.97x to 0.98x, alone or with readers busy): while the writer thread sleeps with nothing to do, a plain `execute` runs on the calling thread, as rusqlite does, instead of travelling to the writer thread and back. Before that, those two hand-offs cost 0.82x alone and 0.59x with four readers, where the readers kept every performance core busy and each hand-off waited for the scheduler.
+- **Concurrent writers are faster** (1.9x with 4 clients, 2.6x with 8, 1.08x with three writers and four readers busy): the writer thread group-commits whatever queued up while it was busy, and callers never fight over the SQLite write lock. In rusqlite, the writer connections wait for one another's lock in SQLite's busy handler, which sleeps. This crate's throughput stays flat as clients are added (154k to 160k txn/s); rusqlite's falls and varies (single runs with 8 clients ranged from 56k to 71k).
+- **Point reads match plain rusqlite** (within about 3%): routing and classification cost almost nothing, and you get that without managing connections.
+- **Reads beside one busy writer are lower** (0.92x with one reader, 0.82x with four; single runs with four readers ranged from 579k to 790k, rusqlite's from 798k to 896k). The writer connection here uses SQLite's default cache and no mmap, where the rusqlite baseline gives its writer the same 64 MB cache and 256 MB mmap as its readers; with those set on this crate's writer (`GkSqlitePragmas::writer_default().with_mmap_size(..).with_cache_size_kib(..)`), two runs gave 0.96x to 0.97x with one reader and 0.85x and 1.01x with four. The cause is not settled.
 - Batching 1000 inserts per explicit transaction in rusqlite reaches about 3.0M inserts/s, but those inserts are not individually acknowledged; it is a ceiling, not a like-for-like comparison. Use `execute_many` or `transaction` for that pattern here.
 
 ### Write path
 
-`cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` (1 client, then 4 clients): about 133k and 160k txn/s.
+`cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` (1 client, then 4 clients): about 163k and 159k txn/s.
 
 ### Linux
 
@@ -385,7 +391,7 @@ All tests live in `tests/`; every Rust file is an explicit `[[test]]` target (`a
 | `sqlite_features` | `tests/test_sqlite_features.rs` | writer channel, pragmas, connection hook, writer thread options, async API, session and batch regressions |
 | `sqlite_parity` | `tests/test_parity.rs` | what a `rusqlite` program expects: connection statements, attached and temporary tables, parameters, rows |
 | `sqlite_pragma` / `sqlite_reply` / `sqlite_queue` | `tests/test_{pragma,reply,queue}.rs` | the pragma, reply-oneshot and writer-queue modules |
-| `sqlite_bench_vs_rusqlite` | `tests/bench_vs_rusqlite.rs` | this crate vs plain rusqlite: reads, single and multi-client writes, mixed load (`--ignored --nocapture`) |
+| `sqlite_bench_vs_rusqlite` | `tests/bench_vs_rusqlite.rs` | this crate vs plain rusqlite: reads, writes from 1, 4 and 8 clients, mixed load with one or three writers (`--ignored --nocapture`) |
 
 Run them with `cargo test` from this directory, or with `just verify`: the gate that also runs the format check, clippy and the shell lint (see the `Justfile`). `scripts/standalone-check.sh` copies this repo alone to a scratch directory (no sibling, no
 `../adaptif-gatotkaca`) and runs fmt, `cargo build --all-targets`, clippy (`-D warnings`) and `cargo test` there (`STANDALONE_CHECK_ONLY=1` for `cargo check`). The scratch copy is made under `STANDALONE_TMP` (default `$HOME/standalone-check-scratch`, outside the `~/rust-dev` tree; its path is printed, it is removed on success and kept on failure or with `--keep`). The script also scans the copy for stray references to the main repo (explicit allow-list inside the script), asserts through `cargo metadata` (read with `jq`) that no `adaptif-gatotkaca-*` package comes from outside the closure, and runs `cargo clippy --all-targets -- -D warnings`. `Cargo.lock` is git-ignored in this repo, so a standalone build resolves fresh dependency versions from crates.io (main's lock file does not apply).

@@ -14,6 +14,7 @@ mod refcount;
 pub mod reply;
 pub mod router;
 mod spin;
+mod sqlscan;
 pub mod sqltext;
 mod sync_api;
 pub mod thread_options;
@@ -182,7 +183,8 @@ impl GkSqliteDb {
             self.make_way_for(sql);
             return Ok(false);
         }
-        self.on_reader_or_writer(|conn| router::is_readonly_statement(conn, sql))
+        // The text and the cache are settled above: ask SQLite straight away.
+        self.on_reader_or_writer(|conn| router::ask_sqlite(conn, sql))
     }
 
     /// Leaving WAL needs every other connection closed, and this thread's reader is the one that can be.

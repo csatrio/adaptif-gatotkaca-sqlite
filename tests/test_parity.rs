@@ -592,3 +592,25 @@ fn a_row_from_the_writer_keeps_its_column_names_quotes_included() {
         )
     );
 }
+
+#[test]
+fn transaction_control_later_in_a_batch_is_seen() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "CREATE TABLE t(a)");
+    // Short and long texts are searched differently.
+    let pad = format!("/* {} */", "padding ".repeat(10));
+    for pad in ["", pad.as_str()] {
+        // A batch that reads first, then opens a transaction, runs on the writer, and leaves the transaction open.
+        db.execute_batch(&format!("SELECT 1; {pad} begin;"))
+            .unwrap();
+        assert!(db.in_transaction(), "{pad}");
+        let before = db.last_committed();
+        // A COMMIT that ends a batch commits, and says so.
+        db.execute_batch(&format!("INSERT INTO t VALUES (1); {pad} Commit;"))
+            .unwrap();
+        assert!(!db.in_transaction(), "{pad}");
+        assert!(db.last_committed() > before, "{pad}");
+    }
+    assert_eq!(int(db, "SELECT count(*) FROM t"), 2);
+}

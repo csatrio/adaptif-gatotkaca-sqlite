@@ -239,9 +239,18 @@ fn writes_multi_ours(db: &GkSqliteDb, threads: usize, n: usize) -> f64 {
     (threads * n) as f64 / d.as_secs_f64()
 }
 
-// ==== Mixed: one writer + readers for a fixed time ====
+// ==== Mixed: writers + readers for a fixed time ====
 
-fn mixed(readers: usize, secs: u64, ours: Option<&GkSqliteDb>, path: &str) -> (f64, f64) {
+/// Rows each writer of a mixed run may insert before its ids would reach the next writer's.
+const WRITER_ID_SPAN: i64 = 10_000_000;
+
+fn mixed(
+    writers: usize,
+    readers: usize,
+    secs: u64,
+    ours: Option<&GkSqliteDb>,
+    path: &str,
+) -> (f64, f64) {
     let stop = AtomicBool::new(false);
     let reads = AtomicU64::new(0);
     let writes = AtomicU64::new(0);
@@ -279,30 +288,36 @@ fn mixed(readers: usize, secs: u64, ours: Option<&GkSqliteDb>, path: &str) -> (f
                 reads.fetch_add(local, Ordering::Relaxed);
             });
         }
-        scope.spawn(|| {
-            let conn = ours.is_none().then(|| open_rusqlite(path, false));
-            gate.wait();
-            let mut i = 0i64;
-            while !stop.load(Ordering::Relaxed) {
-                let id = 40_000_000 + i;
-                // BRANCH: our engine or a dedicated rusqlite writer connection
-                match (&ours, &conn) {
-                    (Some(db), _) => {
-                        db.execute(INSERT_SQL, (id, "x", i)).unwrap();
+        for w in 0..writers {
+            let (stop, writes, gate) = (&stop, &writes, &gate);
+            // Ids of its own, so that writers never collide.
+            let first_id = 40_000_000 + WRITER_ID_SPAN * w as i64;
+            scope.spawn(move || {
+                // rusqlite: a connection per writer, which waits out the others with its busy timeout.
+                let conn = ours.is_none().then(|| open_rusqlite(path, false));
+                gate.wait();
+                let mut i = 0i64;
+                while !stop.load(Ordering::Relaxed) {
+                    let id = first_id + i;
+                    // BRANCH: our engine or a dedicated rusqlite writer connection
+                    match (&ours, &conn) {
+                        (Some(db), _) => {
+                            db.execute(INSERT_SQL, (id, "x", i)).unwrap();
+                        }
+                        (None, Some(conn)) => {
+                            conn.prepare_cached(INSERT_SQL)
+                                .unwrap()
+                                .execute(params![id, "x", i])
+                                .unwrap();
+                        }
+                        (None, None) => unreachable!(),
                     }
-                    (None, Some(conn)) => {
-                        conn.prepare_cached(INSERT_SQL)
-                            .unwrap()
-                            .execute(params![id, "x", i])
-                            .unwrap();
-                    }
-                    (None, None) => unreachable!(),
+                    i += 1;
                 }
-                i += 1;
-            }
-            writes.fetch_add(i as u64, Ordering::Relaxed);
-        });
-        let start = gate.release(readers + 1);
+                writes.fetch_add(i as u64, Ordering::Relaxed);
+            });
+        }
+        let start = gate.release(readers + writers);
         thread::sleep(Duration::from_secs(secs));
         stop.store(true, Ordering::Relaxed);
         start
@@ -370,38 +385,38 @@ fn compare_with_rusqlite() {
         );
     }
 
-    println!("\nWrites, 4 clients, each insert acknowledged (txn/s total)");
-    {
+    println!("\nWrites, N clients, each insert acknowledged (txn/s total)");
+    for clients in [4usize, 8] {
         let (_d1, p1) = seeded();
         let (_d2, p2) = seeded();
         let ours_db = GkSqliteDb::open(&p1, GkSqliteConfig::default()).unwrap();
-        let ours = median(|| writes_multi_ours(&ours_db, 4, 10_000));
-        let std_threads = median(|| writes_multi_per_thread_rusqlite(&p2, 4, 1_000));
+        let ours = median(|| writes_multi_ours(&ours_db, clients, 10_000));
+        let std_threads = median(|| writes_multi_per_thread_rusqlite(&p2, clients, 1_000));
         row(
-            "vs rusqlite connection per thread (busy)",
+            &format!("{clients} clients vs rusqlite connection per thread (busy)"),
             ours,
             std_threads,
             "txn/s",
         );
     }
 
-    println!("\nMixed: 1 writer + N readers for 3 s (rusqlite: separate connection per thread)");
-    for readers in [1usize, 4] {
+    println!("\nMixed: N writers + N readers for 3 s (rusqlite: separate connection per thread)");
+    for (writers, readers) in [(1usize, 1usize), (1, 4), (3, 4)] {
         let (_d1, p1) = seeded();
         let (_d2, p2) = seeded();
         let ours_db = GkSqliteDb::open(&p1, GkSqliteConfig::default()).unwrap();
-        let (r_ours, w_ours) = mixed(readers, 3, Some(&ours_db), &p1);
+        let (r_ours, w_ours) = mixed(writers, readers, 3, Some(&ours_db), &p1);
         // Its writer stops before rusqlite is measured.
         drop(ours_db);
-        let (r_std, w_std) = mixed(readers, 3, None, &p2);
+        let (r_std, w_std) = mixed(writers, readers, 3, None, &p2);
         row(
-            &format!("{readers} reader(s): reads/s"),
+            &format!("{writers}w + {readers}r: reads/s"),
             r_ours,
             r_std,
             "reads/s",
         );
         row(
-            &format!("{readers} reader(s): writes/s"),
+            &format!("{writers}w + {readers}r: writes/s"),
             w_ours,
             w_std,
             "writes/s",

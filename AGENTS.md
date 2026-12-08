@@ -33,7 +33,12 @@ README; rules for working on the code belong here.
   pointer. Tests rarely need either: use a `static` or `thread::scope`. The exception is a signature the standard
   library fixes, such as `Wake`, which takes an `Arc`.
 - Tests and benchmarks use no `Mutex` either. Give each thread its own state instead of sharing it behind a lock.
-- The crate starts one `std::thread`, the writer, and no other; reads run on the calling thread. Don't add a thread
+- The crate starts one `std::thread`, the writer, and no other; reads run on the calling thread. A plain synchronous
+  write may run on the calling thread too, through the writer's seat (`GkWriterSeat` in `writer.rs`): only the thread
+  holding the seat touches the writer's state; the writer lends it only while it sleeps with no transaction, session,
+  batch or queued work, in autocommit mode, and reclaims it before each message; a caller backs off while anything is
+  queued, so that it never overtakes its own earlier writes. Transaction control and connection statements never take
+  the seat. Keep `tests/test_sqlite_features.rs`' "calling thread" tests passing when changing it. Don't add a thread
   pool, a pluggable executor or an MPMC queue: the writer's `GkTreiberChannel` (many producers, one consumer) is the
   only queue.
 - Two APIs: `sync_api.rs` returns results, `async_api.rs` returns futures driven by `poll` alone. Don't add an async
@@ -81,6 +86,8 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `sync_api.rs`: the synchronous methods of `GkSqliteDb`.
 - `async_api.rs`: `GkSqliteFuture`, `read` and the `*_async` methods.
 - `sqltext.rs`: `GkSqlText`.
+- `sqlscan.rs`: byte-level and SIMD string helpers (blanks and comments, words, whole-word search, UTF-8, quoted
+  identifiers). String work on the read and write paths goes through it; measure before changing its thresholds.
 - `refcount.rs`: `intrusive_refcount!`, which makes a struct count its own owners.
 - `error.rs`: `GkSqliteErrorEnum`.
 - `tests/`: integration tests and benchmarks. `Cargo.toml` sets `autotests = false`, so every test file needs its own

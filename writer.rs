@@ -13,24 +13,29 @@ use crate::{
     error::{GkPanicError, GkSqliteErrorEnum},
     queue::{GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx, writer_queue},
     router::{
-        GkTxnVerb, batch_may_create_private_schema, changes_by_text, creates_private_schema,
-        is_explicit_transaction_sql, needs_autocommit, reads_writer_setting, transaction_verb,
+        GkTxnVerb, batch_may_control_transactions, batch_may_create_private_schema,
+        batch_needs_a_look, changes_by_text, creates_private_schema, is_explicit_transaction_sql,
+        needs_autocommit, reads_writer_setting, runs_outside_a_transaction, transaction_verb,
     },
     spin::{WRITER_WINDOW, wait_awake},
+    sqlscan::push_quoted_identifier,
     sqltext::GkSqlText,
     thread_options::GkThreadOptions,
 };
 use adaptif_gatotkaca_utils::GkRefCounted;
+use crossbeam_utils::Backoff;
 use rusqlite::{
     Batch, CachedStatement, Connection, OpenFlags, Row, Statement,
     fallible_iterator::FallibleIterator,
 };
 use smallvec::SmallVec;
 use std::{
+    cell::UnsafeCell,
     collections::VecDeque,
     fmt,
     ops::Deref,
     panic::{AssertUnwindSafe, catch_unwind},
+    ptr::NonNull,
     sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -39,6 +44,15 @@ use std::{
 // ============================================================================
 // Control Constants Definition
 // ============================================================================
+
+// The statements the writer issues itself. Constant text, so the statement cache finds them by the same key each time.
+const SQL_BEGIN_IMMEDIATE: &str = "BEGIN IMMEDIATE";
+const SQL_COMMIT: &str = "COMMIT";
+const SQL_ROLLBACK: &str = "ROLLBACK";
+const SQL_SAVEPOINT: &str = "SAVEPOINT gk_sp";
+const SQL_RELEASE: &str = "RELEASE gk_sp";
+const SQL_ROLLBACK_TO: &str = "ROLLBACK TO gk_sp";
+const SQL_CHECKPOINT: &str = "PRAGMA wal_checkpoint(PASSIVE)";
 
 pub const CTL_COMMIT: u32 = 1;
 pub const CTL_SET_AUTOCOMMIT: u32 = 2;
@@ -194,7 +208,7 @@ fn leading_verb(cmd: &GkSqliteWriteCommand) -> Option<GkTxnVerb> {
 fn starts_outside_a_transaction(cmd: &GkSqliteWriteCommand) -> bool {
     match cmd {
         GkSqliteWriteCommand::Execute { sql, .. } | GkSqliteWriteCommand::ExecuteBatch { sql } => {
-            transaction_verb(sql).is_some() || needs_autocommit(sql)
+            runs_outside_a_transaction(sql)
         }
         GkSqliteWriteCommand::TransactionStatements { .. } => false,
     }
@@ -334,11 +348,123 @@ struct GkWriterFlags {
 
 intrusive_refcount!(GkWriterFlags);
 
+// Who holds the writer's state (`GkWriterSeat::owner`).
+/// The writer thread, working or about to.
+const SEAT_WRITER: u8 = 0;
+/// Nobody: the writer thread sleeps with nothing to do, and a calling thread may take the seat.
+const SEAT_IDLE: u8 = 1;
+/// A calling thread, running one statement as rusqlite would.
+const SEAT_CALLER: u8 = 2;
+/// The writer has stopped; nobody takes the seat again.
+const SEAT_CLOSED: u8 = 3;
+
+/// The writer's state and connection, lent to a calling thread while the writer thread sleeps with nothing to do. A
+/// write then runs on the caller's thread, as with rusqlite, instead of travelling to the writer thread and back: two
+/// wake-ups saved, which on a busy machine cost more than the statement.
+///
+/// `owner` says who may touch `writer`: only the thread that set it to [`SEAT_WRITER`] or [`SEAT_CALLER`].
+struct GkWriterSeat {
+    writer: UnsafeCell<Option<GkWriter>>,
+    refs: AtomicU32,
+    owner: AtomicU8,
+}
+
+intrusive_refcount!(GkWriterSeat);
+
+// SAFETY: `writer` is touched only by the thread that holds the seat. The writer thread holds it from `new` until it
+// lends it, and again once `reclaim` has won it back; a caller holds it from a won `try_claim` until its guard drops.
+// Each hand-over is a `Release` store matched by an `Acquire` exchange, so every touch happens after the last one.
+unsafe impl Sync for GkWriterSeat {}
+
+impl GkWriterSeat {
+    /// Held by the writer thread, which fills it.
+    fn new() -> GkRefCounted<Self> {
+        Self {
+            writer: UnsafeCell::new(None),
+            refs: AtomicU32::new(0),
+            owner: AtomicU8::new(SEAT_WRITER),
+        }
+        .into_counted()
+    }
+
+    /// Puts the writer's state in the seat.
+    ///
+    /// # Safety
+    /// Called by the writer thread, which holds the seat, before it first lends it.
+    unsafe fn install(&self, writer: GkWriter) -> NonNull<GkWriter> {
+        // SAFETY: from the contract, this thread holds the seat: nothing else touches the cell.
+        NonNull::from(unsafe { (*self.writer.get()).insert(writer) })
+    }
+
+    /// The writer thread lets callers take the seat while it sleeps. It must not touch the state until `reclaim`.
+    fn lend(&self) {
+        self.owner.store(SEAT_IDLE, Ordering::Release);
+    }
+
+    /// The writer thread takes the seat back, waiting for a caller that holds it to finish its statement.
+    ///
+    /// # Safety
+    /// Called by the writer thread after `lend`; a reference to the state it had before is not used again.
+    unsafe fn reclaim(&self) -> NonNull<GkWriter> {
+        let backoff = Backoff::new();
+        while self
+            .owner
+            .compare_exchange_weak(SEAT_IDLE, SEAT_WRITER, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            backoff.snooze();
+        }
+        // SAFETY: this thread holds the seat again, and the `Acquire` above orders it after the caller's last touch.
+        let writer = unsafe { (*self.writer.get()).as_mut() };
+        // `install` filled the seat before the first `lend`, and only `close` empties it.
+        NonNull::from(writer.expect("the writer's state is in its seat until it closes"))
+    }
+
+    /// A caller takes the seat if the writer thread has lent it. `None`: the writer thread holds it, or another caller.
+    fn try_claim(&self) -> Option<GkSeatGuard<'_>> {
+        self.owner
+            .compare_exchange(SEAT_IDLE, SEAT_CALLER, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| GkSeatGuard { seat: self })
+    }
+
+    /// The writer stops: nobody takes the seat again, and the state (with the connection) is dropped on this thread.
+    ///
+    /// # Safety
+    /// Called by the writer thread, which holds the seat; its references to the state are not used again.
+    unsafe fn close(&self) {
+        self.owner.store(SEAT_CLOSED, Ordering::Release);
+        // SAFETY: from the contract, this thread holds the seat, and `SEAT_CLOSED` keeps callers out.
+        drop(unsafe { (*self.writer.get()).take() });
+    }
+}
+
+/// A caller's hold on the seat. Dropping it hands the seat back, also when the statement panics.
+struct GkSeatGuard<'a> {
+    seat: &'a GkWriterSeat,
+}
+
+impl GkSeatGuard<'_> {
+    /// The writer's state, while this guard holds the seat.
+    fn writer(&mut self) -> Option<&mut GkWriter> {
+        // SAFETY: this guard won the seat with an `Acquire` exchange and holds it until it drops; the reference borrows
+        // the guard, so it ends first.
+        unsafe { (*self.seat.writer.get()).as_mut() }
+    }
+}
+
+impl Drop for GkSeatGuard<'_> {
+    fn drop(&mut self) {
+        self.seat.owner.store(SEAT_IDLE, Ordering::Release);
+    }
+}
+
 pub struct GkSqliteWriterHandle {
     thread: Option<JoinHandle<()>>,
     sender: GkRefCounted<GkWriterTx<GkSqliteMsg>>,
     committed: GkRefCounted<GkSqliteCommitCounter>,
     flags: GkRefCounted<GkWriterFlags>,
+    seat: GkRefCounted<GkWriterSeat>,
 }
 
 impl GkSqliteWriterHandle {
@@ -362,19 +488,19 @@ impl GkSqliteWriterHandle {
         }
         .into_counted();
         let flags_clone = flags.clone();
+        let seat = GkWriterSeat::new();
+        let seat_clone = seat.clone();
 
         let (ready_tx, ready_rx) = reply_channel();
         let thread_handle = thread_options
             .spawn_thread(0, move || {
-                run_writer_loop(
-                    &path_string,
-                    receiver,
-                    committed_clone,
-                    flags_clone,
+                let setup = GkWriterSetup {
                     options,
                     idle_limit,
-                    ready_tx,
-                );
+                    committed: committed_clone,
+                    flags: flags_clone,
+                };
+                run_writer_loop(&path_string, receiver, &seat_clone, setup, ready_tx);
             })
             .map_err(|e| {
                 // The error enum cannot carry the cause.
@@ -391,7 +517,36 @@ impl GkSqliteWriterHandle {
             thread: Some(thread_handle),
             committed,
             flags,
+            seat,
         })
+    }
+
+    /// Runs `cmd` on the calling thread, as rusqlite would, when it is one plain statement and the writer thread sleeps
+    /// with nothing to do. `None`: it goes through the queue. Transaction control and statements about the connection
+    /// always do, so that the writer thread sees every transaction that opens.
+    pub(crate) fn try_run_here(
+        &self,
+        caller: GkCallerId,
+        cmd: &GkSqliteWriteCommand,
+    ) -> Option<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>> {
+        let GkSqliteWriteCommand::Execute { sql, params } = cmd else {
+            return None;
+        };
+        if runs_outside_a_transaction(sql) {
+            return None;
+        }
+        let mut seat = self.seat.try_claim()?;
+        // BRANCH: something is queued, perhaps sent earlier by this very thread: it goes first
+        if self.sender.queued() != 0 {
+            return None;
+        }
+        let writer = seat.writer()?;
+        // The writer thread lends the seat only in this state; checked again all the same.
+        if !writer.may_lend() {
+            return None;
+        }
+        writer.note_private_schema(cmd);
+        Some(writer.run_alone(caller, sql, params))
     }
 
     #[inline(always)]
@@ -520,24 +675,24 @@ fn exec_cached(conn: &Connection, sql: &str) -> rusqlite::Result<()> {
 /// fixed name is enough (and keeps the SQL text constant, hence cacheable).
 #[inline]
 fn sp_begin(conn: &Connection) -> rusqlite::Result<()> {
-    exec_cached(conn, "SAVEPOINT gk_sp")
+    exec_cached(conn, SQL_SAVEPOINT)
 }
 
 #[inline]
 fn sp_release(conn: &Connection) -> rusqlite::Result<()> {
-    exec_cached(conn, "RELEASE gk_sp")
+    exec_cached(conn, SQL_RELEASE)
 }
 
 /// Undoes the writes since `sp_begin`. If that cannot be done on its own, the whole transaction goes: `settle` then
 /// fails the batch, instead of committing a write that is reported as failed.
 fn sp_rollback(conn: &Connection) {
-    let undone = exec_cached(conn, "ROLLBACK TO gk_sp").and_then(|()| sp_release(conn));
+    let undone = exec_cached(conn, SQL_ROLLBACK_TO).and_then(|()| sp_release(conn));
     // BRANCH: still in a transaction that holds the failed write (SQLite may have ended it itself)
     if let Err(e) = undone
         && !conn.is_autocommit()
     {
         log::error!("SQLite savepoint rollback failed: {e:?}; rolling the batch back");
-        if let Err(e) = exec_cached(conn, "ROLLBACK") {
+        if let Err(e) = exec_cached(conn, SQL_ROLLBACK) {
             log::error!("SQLite ROLLBACK failed: {e:?}");
         }
     }
@@ -633,7 +788,7 @@ impl GkWriter {
     fn join_batch(&mut self) -> rusqlite::Result<()> {
         // BRANCH: the first write of a batch
         if self.batch_len == 0 {
-            exec_cached(&self.conn, "BEGIN IMMEDIATE")?;
+            exec_cached(&self.conn, SQL_BEGIN_IMMEDIATE)?;
             // Only read outside autocommit mode, whose batches have an age limit.
             if !self.autocommit_mode() {
                 self.batch_start = Instant::now();
@@ -795,18 +950,71 @@ impl GkWriter {
     ) -> (Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>, bool) {
         let mut committed = false;
         let result = execute_native(&self.conn, cmd, &mut committed);
+        (self.publish(result, committed), committed)
+    }
+
+    /// The outcome of a command run as SQLite runs it, with what it `committed` published.
+    fn publish(
+        &mut self,
+        result: Result<(usize, i64), GkSqliteErrorEnum>,
+        committed: bool,
+    ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
         self.seq += 1;
         if committed {
             self.committed.store(self.seq, Ordering::Release);
         } else if self.conn.is_autocommit() {
             self.seq = self.committed.load(Ordering::Acquire);
         }
-        let outcome = result.map(|(rows, last_insert_rowid)| GkSqliteWriteOutcome {
+        result.map(|(rows, last_insert_rowid)| GkSqliteWriteOutcome {
             rows,
             seq: self.seq,
             last_insert_rowid,
-        });
-        (outcome, committed)
+        })
+    }
+
+    /// Whether the writer thread may lend its seat while it sleeps: no transaction, session or batch open, nothing
+    /// waiting, and autocommit mode (whose batches must not be bypassed otherwise).
+    fn may_lend(&self) -> bool {
+        self.lease.is_none()
+            && self.batch_len == 0
+            && self.pending_jobs.is_empty()
+            && self.pending_sessions.is_empty()
+            && self.autocommit_mode()
+    }
+
+    /// Runs one plain statement for `caller` on the thread that holds the seat, as SQLite runs it.
+    fn run_alone(
+        &mut self,
+        caller: GkCallerId,
+        sql: &str,
+        params: &GkSqliteParams,
+    ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
+        // BRANCH: the caller's transaction was lost; a plain write would commit on its own (as `admit` has it)
+        if self.aborted.contains(&caller) {
+            return Err(GkSqliteErrorEnum::TransactionAborted);
+        }
+        let mut committed = false;
+        let result = execute_one(&self.conn, sql, params, &mut committed);
+        self.publish(result, committed)
+    }
+
+    /// Whether a write may run on its own, as one autocommit statement: a single statement, with no batch or
+    /// transaction open and nothing queued behind it (`alone`) to share a commit with. That is one statement for SQLite
+    /// to run instead of three (`BEGIN IMMEDIATE`, the write, `COMMIT`), with the same reply once it is committed.
+    fn may_run_alone(&self, cmd: &GkSqliteWriteCommand, alone: bool) -> bool {
+        alone
+            && self.lease.is_none()
+            && self.batch_len == 0
+            && self.autocommit_mode()
+            && matches!(cmd, GkSqliteWriteCommand::Execute { .. })
+    }
+
+    /// Runs a write [`may_run_alone`](Self::may_run_alone) allowed, as SQLite runs it.
+    fn write_alone(&mut self, caller: GkCallerId, cmd: GkSqliteWriteCommand, reply: GkWriteReply) {
+        // A caller whose transaction was lost is answered as on any other path.
+        if let Some(GkJob::Command(cmd, reply)) = self.admit(caller, GkJob::Command(cmd, reply)) {
+            self.script(caller, cmd, reply);
+        }
     }
 
     /// A command that runs as SQLite runs it, from a caller holding no transaction: one that controls transactions
@@ -907,7 +1115,7 @@ impl GkWriter {
         if self.batch_len == 0 {
             return;
         }
-        match exec_cached(&self.conn, "COMMIT") {
+        match exec_cached(&self.conn, SQL_COMMIT) {
             Ok(()) => {
                 self.batch_len = 0;
                 // Order matters: COMMIT, publish `committed`, then reply.
@@ -947,7 +1155,7 @@ impl GkWriter {
     fn rollback(&mut self) {
         // BRANCH: still in a transaction
         if !self.conn.is_autocommit()
-            && let Err(e) = exec_cached(&self.conn, "ROLLBACK")
+            && let Err(e) = exec_cached(&self.conn, SQL_ROLLBACK)
         {
             log::error!("SQLite ROLLBACK failed: {:?}", e);
         }
@@ -995,7 +1203,7 @@ impl GkWriter {
         id: u64,
         reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
     ) -> bool {
-        match exec_cached(&self.conn, "BEGIN IMMEDIATE") {
+        match exec_cached(&self.conn, SQL_BEGIN_IMMEDIATE) {
             Ok(()) => {
                 self.hold(Some(GkHolder::Session(id)));
                 reply.send(Ok(id));
@@ -1161,7 +1369,7 @@ impl GkWriter {
         }
         let last_insert_rowid = self.conn.last_insert_rowid();
         let outcome = if commit {
-            match exec_cached(&self.conn, "COMMIT") {
+            match exec_cached(&self.conn, SQL_COMMIT) {
                 Ok(()) => {
                     self.seq += 1;
                     self.committed.store(self.seq, Ordering::Release);
@@ -1209,9 +1417,11 @@ impl GkWriter {
                 self.max_batch = (arg as usize).max(1);
                 Ok(self.max_batch as u64)
             }
+            // Cached: parsed once, not on every checkpoint. It returns one row, which is stepped and dropped.
             CTL_CHECKPOINT => self
                 .conn
-                .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+                .prepare_cached(SQL_CHECKPOINT)
+                .and_then(|mut stmt| stmt.raw_query().next().map(|_| ()))
                 .map(|()| committed())
                 .map_err(GkSqliteErrorEnum::SqliteError),
             _ => Err(GkSqliteErrorEnum::InvalidInput("Unknown control command")),
@@ -1234,15 +1444,27 @@ fn write_failure(code: i32, reason: &str) -> GkSqliteErrorEnum {
     ))
 }
 
+/// What the writer thread starts from, besides its queue and seat.
+struct GkWriterSetup {
+    options: GkConnectionOptions,
+    idle_limit: Duration,
+    committed: GkRefCounted<GkSqliteCommitCounter>,
+    flags: GkRefCounted<GkWriterFlags>,
+}
+
 fn run_writer_loop(
     path: &str,
     mut receiver: GkWriterRx<GkSqliteMsg>,
-    committed: GkRefCounted<GkSqliteCommitCounter>,
-    flags: GkRefCounted<GkWriterFlags>,
-    options: GkConnectionOptions,
-    idle_limit: Duration,
+    seat: &GkWriterSeat,
+    setup: GkWriterSetup,
     ready_tx: GkReplySender<Result<(), GkSqliteErrorEnum>>,
 ) {
+    let GkWriterSetup {
+        options,
+        idle_limit,
+        committed,
+        flags,
+    } = setup;
     let busy_timeout = options.busy_timeout;
     let conn = match open_writer_connection(path, &options) {
         // BRANCH: Successfully opened write connection
@@ -1260,7 +1482,9 @@ fn run_writer_loop(
 
     // A shutdown was asked for: stop once nothing is queued.
     let mut closing = false;
-    let mut writer = GkWriter {
+    // A message taken from the queue to see whether a write is alone, and not yet run.
+    let mut ahead: Option<GkSqliteMsg> = None;
+    let state = GkWriter {
         conn,
         seq: committed.load(Ordering::Acquire),
         committed,
@@ -1278,6 +1502,9 @@ fn run_writer_loop(
         pending_sessions: VecDeque::new(),
         pending_jobs: VecDeque::new(),
     };
+    // SAFETY: this is the writer thread, and the seat is held from `new` on. The reference lives while this thread
+    // holds the seat, and is replaced, not used, after each lend.
+    let mut writer = unsafe { seat.install(state).as_mut() };
 
     loop {
         // BRANCH: a transaction is open: what waits behind it is answered in time, and it is rolled back once idle,
@@ -1298,7 +1525,7 @@ fn run_writer_loop(
             }
         }
 
-        let msg = match receiver.try_recv() {
+        let msg = match ahead.take().or_else(|| receiver.try_recv()) {
             Some(msg) => msg,
             None if closing => break,
             None => {
@@ -1314,6 +1541,15 @@ fn run_writer_loop(
                     (None, Some((_, used))) => {
                         receiver.recv_timeout(writer.sleep_limit(used, Instant::now()))
                     }
+                    // BRANCH: nothing to do: callers may run their statements themselves until a message comes
+                    (None, None) if writer.may_lend() && !closing => {
+                        seat.lend();
+                        let received = receiver.recv();
+                        // SAFETY: the writer thread, after `lend`; the seat is held again until the next lend, and
+                        // `writer` is replaced here, its old value unused.
+                        writer = unsafe { seat.reclaim().as_mut() };
+                        received
+                    }
                     (None, None) => receiver.recv(),
                 };
                 match received {
@@ -1323,6 +1559,8 @@ fn run_writer_loop(
                 }
             }
         };
+        // Counted out only now, with the seat held: a caller that saw it counted could not have overtaken it.
+        receiver.taken();
 
         let autocommit = writer.autocommit_mode();
         // Only writes share a transaction (and closures, outside autocommit mode): anything else runs after the
@@ -1336,7 +1574,15 @@ fn run_writer_loop(
         match msg {
             GkSqliteMsg::Write { caller, cmd, reply } => {
                 writer.note_private_schema(&cmd);
-                writer.dispatch(caller, GkJob::Command(cmd, reply));
+                // One message ahead: only a write with nothing behind it runs alone. Whatever came is next in line.
+                if writer.may_run_alone(&cmd, true) {
+                    ahead = receiver.try_recv();
+                }
+                if writer.may_run_alone(&cmd, ahead.is_none()) {
+                    writer.write_alone(caller, cmd, reply);
+                } else {
+                    writer.dispatch(caller, GkJob::Command(cmd, reply));
+                }
             }
             GkSqliteMsg::TransactionClosure {
                 caller,
@@ -1368,11 +1614,14 @@ fn run_writer_loop(
                 reply,
             } => writer.in_session(session_id, reply, |writer| {
                 let (verb, name) = match &action {
-                    GkSavepointAction::Savepoint(name) => ("SAVEPOINT", name),
-                    GkSavepointAction::RollbackTo(name) => ("ROLLBACK TO", name),
-                    GkSavepointAction::Release(name) => ("RELEASE", name),
+                    GkSavepointAction::Savepoint(name) => ("SAVEPOINT ", name),
+                    GkSavepointAction::RollbackTo(name) => ("ROLLBACK TO ", name),
+                    GkSavepointAction::Release(name) => ("RELEASE ", name),
                 };
-                let sql = format!("{verb} \"{}\";", name.replace('"', "\"\""));
+                // One allocation, sized up front; the name's quotes are doubled as they are copied.
+                let mut sql = String::with_capacity(verb.len() + name.len() + 2);
+                sql.push_str(verb);
+                push_quoted_identifier(&mut sql, name);
                 Ok(writer.conn.execute_batch(&sql)?)
             }),
             GkSqliteMsg::EndSession {
@@ -1417,6 +1666,8 @@ fn run_writer_loop(
     } else {
         writer.flush();
     }
+    // SAFETY: the writer thread holds the seat (it reclaims it before every message), and `writer` is not used again.
+    unsafe { seat.close() };
 }
 
 /// Transaction control inside a command would end the transaction wrapped around it.
@@ -1465,13 +1716,17 @@ fn execute_write_command(
             Ok(run_statement(conn, &mut stmt, params)?)
         }
         GkSqliteWriteCommand::ExecuteBatch { sql } => {
+            // Fetching a statement's text copies it: done only when the batch has a word that needs it.
+            let look = batch_needs_a_look(sql);
             let mut statements = Batch::new(conn, sql);
             while let Some(mut statement) = statements.next()? {
-                let text = statement.expanded_sql().unwrap_or_default();
-                refuse_transaction_control(&text)?;
-                // BRANCH: SQLite would refuse or ignore it here. The same signal sends the batch to run as written.
-                if needs_autocommit(&text) {
-                    return Err(GkSqliteErrorEnum::UseTransactionApi);
+                if look {
+                    let text = statement.expanded_sql().unwrap_or_default();
+                    refuse_transaction_control(&text)?;
+                    // BRANCH: SQLite would refuse or ignore it here. The same signal sends the batch to run as written.
+                    if needs_autocommit(&text) {
+                        return Err(GkSqliteErrorEnum::UseTransactionApi);
+                    }
                 }
                 // One step per statement, as `Connection::execute_batch` does.
                 statement.raw_query().next()?;
@@ -1502,30 +1757,40 @@ fn execute_write_command(
     }
 }
 
+/// Whether a statement that has just finished, with this transaction verb, left something committed.
+fn left_committed(conn: &Connection, verb: Option<GkTxnVerb>, readonly: bool) -> bool {
+    conn.is_autocommit()
+        && match verb {
+            Some(GkTxnVerb::Rollback | GkTxnVerb::RollbackTo) => false,
+            Some(_) => true,
+            None => !readonly,
+        }
+}
+
+/// Runs one statement as written. Sets `committed` if it committed something.
+fn execute_one(
+    conn: &Connection,
+    sql: &str,
+    params: &GkSqliteParams,
+    committed: &mut bool,
+) -> Result<(usize, i64), GkSqliteErrorEnum> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let done = run_statement(conn, &mut stmt, params)?;
+    *committed |= left_committed(conn, transaction_verb(sql), stmt.readonly());
+    Ok(done)
+}
+
 /// Runs a command as written, transaction control included. Sets `committed` once anything is.
 fn execute_native(
     conn: &Connection,
     cmd: &GkSqliteWriteCommand,
     committed: &mut bool,
 ) -> Result<(usize, i64), GkSqliteErrorEnum> {
-    // Whether the statement that has just finished left something committed.
-    let mut note = |sql: &str, readonly: bool| {
-        if conn.is_autocommit() {
-            *committed |= match transaction_verb(sql) {
-                Some(GkTxnVerb::Rollback | GkTxnVerb::RollbackTo) => false,
-                Some(_) => true,
-                None => !readonly,
-            };
-        }
-    };
     match cmd {
-        GkSqliteWriteCommand::Execute { sql, params } => {
-            let mut stmt = conn.prepare_cached(sql)?;
-            let done = run_statement(conn, &mut stmt, params)?;
-            note(sql, stmt.readonly());
-            Ok(done)
-        }
+        GkSqliteWriteCommand::Execute { sql, params } => execute_one(conn, sql, params, committed),
         GkSqliteWriteCommand::ExecuteBatch { sql } => {
+            // Fetching a statement's text copies it: done only when the batch may hold transaction control.
+            let control = batch_may_control_transactions(sql);
             let mut statements = Batch::new(conn, sql);
             while let Some(mut statement) = statements.next()? {
                 let readonly = statement.readonly();
@@ -1536,7 +1801,12 @@ fn execute_native(
                     while rows.next()?.is_some() {}
                 }
                 drop(rows);
-                note(&statement.expanded_sql().unwrap_or_default(), readonly);
+                let verb = if control {
+                    transaction_verb(&statement.expanded_sql().unwrap_or_default())
+                } else {
+                    None
+                };
+                *committed |= left_committed(conn, verb, readonly);
             }
             Ok((0, conn.last_insert_rowid()))
         }
