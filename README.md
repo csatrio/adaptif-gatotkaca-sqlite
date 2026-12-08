@@ -54,7 +54,7 @@ Add `adaptif-gatotkaca-sqlite` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-adaptif-gatotkaca-sqlite = "0.3"
+adaptif-gatotkaca-sqlite = "0.4"
 ```
 
 SQLite is bundled (`rusqlite` with the `bundled` feature), so no system library is needed. The minimum Rust version is 1.93.
@@ -243,7 +243,7 @@ A `rusqlite` program has one connection. Here there is a writer connection and a
 `GkSqliteDb` mirrors the methods of rusqlite's `Connection`, with the same names and arguments where the design allows. The ones behind a rusqlite feature are behind the same feature of this crate, which turns rusqlite's on:
 
 ```toml
-adaptif-gatotkaca-sqlite = { version = "0.3", features = ["functions", "hooks", "backup"] } # or "modern-full" for all
+adaptif-gatotkaca-sqlite = { version = "0.4", features = ["functions", "hooks", "backup"] } # or "modern-full" for all
 ```
 
 Where each runs, since there are several connections:

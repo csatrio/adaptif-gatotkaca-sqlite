@@ -2,19 +2,11 @@
 
 ## Unreleased
 
+## 0.4.0 - rusqlite's Connection API, async guards and pooled reads, memory sized from the database
+
 ### Breaking
 - Parameters are `GkParams`, as rusqlite's `Params`, instead of `Into<GkSqliteParams>`: tuples, arrays, slices and `Vec`s of any `ToSql` value (`GkParam`), `gk_params_from_iter`, the macros, or a `GkSqliteParams`. Every method that took parameters changes its bound. `gk_params!` and `gk_named_params!` now return a `rusqlite::Result<GkSqliteParams>`, which the methods take as it is. `execute_many` takes any iterator of `GkParams` (a `Vec<GkSqliteParams>` still works). rusqlite's `fallible_uint` feature is on, for `u64` and `usize` values.
 - `GkSqliteMsg::BeginSession` has a `behavior` field and `GkSqliteMsg::Connection` is new.
-
-### Added
-- rusqlite's `Connection` API on `GkSqliteDb` (README, "rusqlite's API"): `query_one`, `query_row_and_then`, `query_and_then`; `pragma_query_value`, `pragma_query`, `pragma`, `pragma_update`, `pragma_update_and_check`; `last_insert_rowid` and `changes` (per thread), `total_changes`, `is_autocommit`, `is_busy`, `is_readonly`, `db_name`, `table_exists`, `column_exists`, `get_interrupt_handle`, `cache_flush`, `release_memory`, `busy_timeout`, `busy_handler`, `set_prepared_statement_cache_capacity`, `flush_prepared_statement_cache`, `db_config`, `set_db_config`, `open_in_memory`.
-- Behind cargo features that forward rusqlite's (`functions`, `window`, `collation`, `limits`, `load_extension`, `trace`, `hooks`, `preupdate_hook`, `backup`, `blob`, `serialize`, and the rest of rusqlite's, up to `modern-full`): functions, collations, limits, extensions, tracing, the progress handler and the authorizer on every connection; commit, rollback, update, WAL and pre-update hooks on the writer; `backup` and `restore`; `blob_read` and `blob_write`; `serialize`.
-- `apply_to_connections`: applies a closure to every connection, the writer at once and each reader before its next use, at run time, as `on_connection_open` does at open. `writer_connection`: runs a closure on the writer outside any transaction but the caller's own.
-- Transaction guards, as rusqlite's: `unchecked_transaction`, `transaction_with_behavior`, `savepoint` and `savepoint_with_name` return `GkTransaction` and `GkSavepoint`, with nested savepoints, `commit`, `rollback`, `finish` and the drop behavior. `begin_session_with_behavior` starts a session with `BEGIN DEFERRED`, `IMMEDIATE` or `EXCLUSIVE`.
-- Spinning can be turned off: `GkSqliteConfig::spin` takes a `GkSpinOptions { writer, callers }` (`ON` by default, or `OFF`), and the builder has `spin`, `writer_spin` and `caller_spin`. With it off, the writer thread and blocked callers sleep at once instead of waiting awake a few microseconds. `GkReplyReceiver::wait_asleep` is the reply wait without the window awake.
-- The rusqlite comparison has a last section with spinning on, off, and rusqlite, and the CPU cores each kept busy. `libc` is a dev-dependency on Unix for it (already in the tree through `tempfile`).
-
-### Breaking
 - `GkSqliteMsg::ReadFallback` answers with a `GkSqliteRows` (its rows, and the write when the statement wrote) instead of a `Vec<GkSqliteRowRecord>`.
 - `GkSqliteErrorEnum` has a new variant, `JournalModeRefused { kept, requested }`: a match on it must handle it.
 - A journal mode SQLite refuses fails the open with that error instead of a warning in the log. An in-memory path other than `:memory:` (`file:..?mode=memory&cache=shared`, `file:/name?vfs=memdb`) with the default `writer_pragmas` (WAL) now fails: set `journal_mode` to `GkJournalMode::Memory` or `None`. `:memory:` asks for `Memory` by itself.
@@ -28,6 +20,12 @@
 - `GkSqlitePragmas::apply` (and so `open`) refuses an extra pragma (`with_extra`) SQLite does not know, which SQLite ignores without an error: a misspelt name did nothing, unnoticed.
 
 ### Added
+- rusqlite's `Connection` API on `GkSqliteDb` (README, "rusqlite's API"): `query_one`, `query_row_and_then`, `query_and_then`; `pragma_query_value`, `pragma_query`, `pragma`, `pragma_update`, `pragma_update_and_check`; `last_insert_rowid` and `changes` (per thread), `total_changes`, `is_autocommit`, `is_busy`, `is_readonly`, `db_name`, `table_exists`, `column_exists`, `get_interrupt_handle`, `cache_flush`, `release_memory`, `busy_timeout`, `busy_handler`, `set_prepared_statement_cache_capacity`, `flush_prepared_statement_cache`, `db_config`, `set_db_config`, `open_in_memory`.
+- Behind cargo features that forward rusqlite's (`functions`, `window`, `collation`, `limits`, `load_extension`, `trace`, `hooks`, `preupdate_hook`, `backup`, `blob`, `serialize`, and the rest of rusqlite's, up to `modern-full`): functions, collations, limits, extensions, tracing, the progress handler and the authorizer on every connection; commit, rollback, update, WAL and pre-update hooks on the writer; `backup` and `restore`; `blob_read` and `blob_write`; `serialize`.
+- `apply_to_connections`: applies a closure to every connection, the writer at once and each reader before its next use, at run time, as `on_connection_open` does at open. `writer_connection`: runs a closure on the writer outside any transaction but the caller's own.
+- Transaction guards, as rusqlite's: `unchecked_transaction`, `transaction_with_behavior`, `savepoint` and `savepoint_with_name` return `GkTransaction` and `GkSavepoint`, with nested savepoints, `commit`, `rollback`, `finish` and the drop behavior. `begin_session_with_behavior` starts a session with `BEGIN DEFERRED`, `IMMEDIATE` or `EXCLUSIVE`.
+- Spinning can be turned off: `GkSqliteConfig::spin` takes a `GkSpinOptions { writer, callers }` (`ON` by default, or `OFF`), and the builder has `spin`, `writer_spin` and `caller_spin`. With it off, the writer thread and blocked callers sleep at once instead of waiting awake a few microseconds. `GkReplyReceiver::wait_asleep` is the reply wait without the window awake.
+- The rusqlite comparison has a last section with spinning on, off, and rusqlite, and the CPU cores each kept busy. `libc` is a dev-dependency on Unix for it (already in the tree through `tempfile`).
 - `GkSqliteConfig::autobatch` (builder `autobatch`, run time `set_autobatch` and `is_autobatch`): off, every write and `transaction` closure has a transaction of its own, so no caller's failure, or `COMMIT` inside a closure, decides another's outcome, at the cost of a commit per write. README, "Batching".
 - `apply_to_connections_keyed`: a registration that a later one of the same key replaces.
 - Memory budgets: `GkMemoryBudget { mmap_size, cache_size_kib }` (presets `SMALL`, `IN_MEMORY`, `LARGE`), and `GkMemorySizing::{Auto, Fixed}`, set explicitly when opening with the builder's `memory`, `reader_memory` and `writer_memory` (config fields `reader_memory`, `writer_memory`), at run time with `set_memory`, `set_reader_memory` and `set_writer_memory`, and for one thread's reader with `set_thread_reader_memory`, which goes over the database's setting. README, "Memory: mmap and page cache".
@@ -36,6 +34,13 @@
 - Async transaction guards: `transaction_async` and `transaction_async_with_behavior` give a `GkBeginFuture` of a `GkAsyncTransaction`, `Send + 'static`, with savepoints (`GkAsyncSavepoint`) and methods that return futures (`GkSqliteFuture`, `GkRowFuture`, `GkRowsFuture`). The `BEGIN` is sent at the first poll. Dropping any of them, or the begin future, at any point leaves no session holding the writer. README, "Transactions in async code".
 - `GkSqliteFuture` is `#[must_use]` and `Debug`: a write whose future is dropped unawaited now warns.
 - A session rolled back without its asking (idle longer than `idle_transaction_timeout`) answers its next call with `TransactionAborted`, not `InvalidInput("Invalid or expired session ID")`; a rollback of it succeeds.
+
+### Changed
+- The memory map and page cache are sized from the database by default (`GkMemorySizing::Auto`), on the writer and every reader, instead of 256 MB of mmap and 64 MB of cache per reader (and SQLite's 2 MB, no mmap, on the writer). With a file: the mmap is the file's size rounded up to a power of two of whole MB (at least 1 MB), the cache a quarter of it, at most `max_auto_cache_kib` (builder `max_auto_cache_kib`, 64 MB by default). With no file: 8 MB of mmap, 2 MB of cache. It is read when the database opens. `GkSqlitePragmas::reader_default()` no longer sets either; set them there, or use `GkMemoryBudget::LARGE`, to keep the old values.
+- `GkSqliteConfig::low_memory()` gives the writer no mmap and a 2 MB page cache too, not only the readers. It sets them through `reader_memory` and `writer_memory` alone, no longer through `reader_pragmas` too, so `.reader_memory(GkMemorySizing::Auto)` on it works.
+- Auto sizing: a new or empty file gets what a database with no file gets (8 MB of mmap, 2 MB of cache), not 1 MB and 256 KB; the `-wal` file counts in the size; a `file:` URI is read as SQLite reads it (`%XX` escapes, `//localhost`, a `#fragment`, `mode=memory` as a parameter); a file whose size cannot be read gets the no-file budget, with a warning. The sizes are set on the connections, not written into the config: `config()` returns what was asked for, and a database opened with it again is sized for its own file.
+- `just check` runs clippy with no features, with all of them, and with each feature that gates code on its own; `just test` runs with all of them.
+- `GkSqliteConfig` has a new public field, `spin`: a struct literal without `..Default::default()` must add it. `GkSqliteWriterHandle::new` takes the spin options as its last argument.
 
 ### Fixed
 - A crate feature turns on the crate features its rusqlite feature turns on: `window` brings `functions`, `preupdate_hook` and `session` bring `hooks`, and so on, so `--features window` alone builds and has `create_window_function`. `modern-full` turns on every crate feature it covers, not only rusqlite's.
@@ -78,13 +83,6 @@
 - `table_exists` and `column_exists` with `Some("main")` or `Some("temp")` report a failure to refresh the reader's schema instead of answering from a stale one.
 - Registrations replaced while readers kept walking the list, one overlapping the next, were never freed (the reclaim waited for a moment with no reader at all): it now waits only for the readers that may stand on them (two epochs).
 - A thread's first send to a queue that was closing could keep its sender, and its slab, until another queue closed.
-
-### Changed
-- The memory map and page cache are sized from the database by default (`GkMemorySizing::Auto`), on the writer and every reader, instead of 256 MB of mmap and 64 MB of cache per reader (and SQLite's 2 MB, no mmap, on the writer). With a file: the mmap is the file's size rounded up to a power of two of whole MB (at least 1 MB), the cache a quarter of it, at most `max_auto_cache_kib` (builder `max_auto_cache_kib`, 64 MB by default). With no file: 8 MB of mmap, 2 MB of cache. It is read when the database opens. `GkSqlitePragmas::reader_default()` no longer sets either; set them there, or use `GkMemoryBudget::LARGE`, to keep the old values.
-- `GkSqliteConfig::low_memory()` gives the writer no mmap and a 2 MB page cache too, not only the readers. It sets them through `reader_memory` and `writer_memory` alone, no longer through `reader_pragmas` too, so `.reader_memory(GkMemorySizing::Auto)` on it works.
-- Auto sizing: a new or empty file gets what a database with no file gets (8 MB of mmap, 2 MB of cache), not 1 MB and 256 KB; the `-wal` file counts in the size; a `file:` URI is read as SQLite reads it (`%XX` escapes, `//localhost`, a `#fragment`, `mode=memory` as a parameter); a file whose size cannot be read gets the no-file budget, with a warning. The sizes are set on the connections, not written into the config: `config()` returns what was asked for, and a database opened with it again is sized for its own file.
-- `just check` runs clippy with no features, with all of them, and with each feature that gates code on its own; `just test` runs with all of them.
-- `GkSqliteConfig` has a new public field, `spin`: a struct literal without `..Default::default()` must add it. `GkSqliteWriterHandle::new` takes the spin options as its last argument.
 
 ## 0.3.0 - one writer thread, no locks or async runtime, faster writes
 
