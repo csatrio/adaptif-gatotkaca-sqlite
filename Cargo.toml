@@ -1,7 +1,7 @@
 [package]
 name = "adaptif-gatotkaca-sqlite"
 description = "SQLite engine: lock-free thread-local readers, one writer thread, session routing"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["PT Adaptif Sinergi Dinamis"]
@@ -10,8 +10,8 @@ readme = "README.md"
 keywords = ["sqlite", "database", "lock-free", "async", "wal"]
 categories = ["database", "concurrency"]
 autotests = false
-# One crate on crates.io: the repo tooling stays out of the package.
-exclude = ["/scripts/", "/AGENTS.md", "/.gitattributes", "/.gitignore"]
+# What goes to crates.io. A list of what to take, so that repo tooling and anything else lying in the tree stays out.
+include = ["/*.rs", "/tests/*.rs", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 [dependencies]
 crossbeam-utils = "0.8.23"

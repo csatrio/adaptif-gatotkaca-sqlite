@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 - one writer thread, no locks or async runtime, faster writes
+
 The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`; reads run on the caller's thread, and the async API needs no runtime. Replies use the oneshot of `adaptif-gatotkaca-utils` 0.18.1.
 
 ### Breaking

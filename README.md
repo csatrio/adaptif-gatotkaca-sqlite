@@ -51,7 +51,7 @@ Add `adaptif-gatotkaca-sqlite` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-adaptif-gatotkaca-sqlite = "0.2"
+adaptif-gatotkaca-sqlite = "0.3"
 ```
 
 SQLite is bundled (`rusqlite` with the `bundled` feature), so no system library is needed.
