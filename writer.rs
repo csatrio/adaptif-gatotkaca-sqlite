@@ -508,9 +508,16 @@ impl GkSqliteWriterHandle {
                 GkSqliteErrorEnum::InvalidInput("Failed to spawn sqlite writer thread")
             })?;
 
-        ready_rx
-            .wait()
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)??;
+        match ready_rx.wait() {
+            Ok(opened) => opened?,
+            // BRANCH: the writer thread ended without answering, which only a panic does: record it
+            Err(_) => {
+                if thread_handle.join().is_err() {
+                    log::error!("SQLite writer thread panicked while opening the database");
+                }
+                return Err(GkSqliteErrorEnum::WriterDead);
+            }
+        }
 
         Ok(Self {
             sender,
@@ -1087,11 +1094,10 @@ impl GkWriter {
         // BRANCH: SQLite ends the whole transaction on some failures (`OR ROLLBACK`, `RAISE(ROLLBACK)`, a full
         // disk). The earlier writes of the batch are gone with it.
         if self.conn.is_autocommit() {
-            const REASON: &str = "the transaction of this batch was rolled back";
-            self.fail_batch(rusqlite::ffi::SQLITE_ABORT, REASON);
+            self.fail_batch(rusqlite::ffi::SQLITE_ABORT_ROLLBACK);
             reply.send(Err(match result {
                 Err(e) => e,
-                Ok(_) => write_failure(rusqlite::ffi::SQLITE_ABORT, REASON),
+                Ok(_) => write_failure(rusqlite::ffi::SQLITE_ABORT_ROLLBACK),
             }));
             return;
         }
@@ -1137,17 +1143,17 @@ impl GkWriter {
                     rusqlite::Error::SqliteFailure(failure, _) => failure.extended_code,
                     _ => rusqlite::ffi::SQLITE_ERROR,
                 };
-                self.fail_batch(code, &format!("Commit failed: {:?}", e));
+                self.fail_batch(code);
             }
         }
     }
 
     /// Ends the batch without committing and fails the writes waiting for it.
-    fn fail_batch(&mut self, code: i32, reason: &str) {
+    fn fail_batch(&mut self, code: i32) {
         self.rollback();
         self.batch_len = 0;
         for ack in self.acks.drain(..) {
-            ack.reply.send(Err(write_failure(code, reason)));
+            ack.reply.send(Err(write_failure(code)));
         }
     }
 
@@ -1436,11 +1442,14 @@ fn invalid_session() -> GkSqliteErrorEnum {
     GkSqliteErrorEnum::InvalidInput("Invalid or expired session ID")
 }
 
-/// The error of a write that was lost with its transaction.
-fn write_failure(code: i32, reason: &str) -> GkSqliteErrorEnum {
+/// The error of a write that was lost with its transaction: SQLite's code, and no message of its own, so that failing
+/// a whole batch allocates nothing. It reads as SQLite's text for the code (`abort due to ROLLBACK`, `database is
+/// locked`); the cause of a failed `COMMIT` goes to the log.
+#[inline]
+fn write_failure(code: i32) -> GkSqliteErrorEnum {
     GkSqliteErrorEnum::SqliteError(rusqlite::Error::SqliteFailure(
         rusqlite::ffi::Error::new(code),
-        Some(reason.to_owned()),
+        None,
     ))
 }
 
@@ -1721,7 +1730,11 @@ fn execute_write_command(
             let mut statements = Batch::new(conn, sql);
             while let Some(mut statement) = statements.next()? {
                 if look {
-                    let text = statement.expanded_sql().unwrap_or_default();
+                    // BRANCH: SQLite could not copy the text (out of memory, or longer than `SQLITE_LIMIT_LENGTH`), so
+                    // it cannot be checked: the batch runs as written instead, which is right whatever it holds
+                    let Some(text) = statement.expanded_sql() else {
+                        return Err(GkSqliteErrorEnum::UseTransactionApi);
+                    };
                     refuse_transaction_control(&text)?;
                     // BRANCH: SQLite would refuse or ignore it here. The same signal sends the batch to run as written.
                     if needs_autocommit(&text) {
@@ -1802,7 +1815,12 @@ fn execute_native(
                 }
                 drop(rows);
                 let verb = if control {
-                    transaction_verb(&statement.expanded_sql().unwrap_or_default())
+                    // No text (SQLite could not copy it): taken for a `COMMIT` if the connection is back in
+                    // autocommit. Publishing a commit that did not happen costs nothing; missing one would leave
+                    // it unpublished.
+                    statement
+                        .expanded_sql()
+                        .map_or(Some(GkTxnVerb::Commit), |text| transaction_verb(&text))
                 } else {
                     None
                 };

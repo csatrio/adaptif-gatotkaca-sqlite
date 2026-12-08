@@ -10,7 +10,7 @@ use crate::{
     GkSqliteRowRecord, GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
     reader,
-    reply::reply_channel,
+    reply::{GkNoUnwind, GkStackReply},
     router::{self, is_explicit_transaction_sql},
     sqlscan::push_quoted_identifier,
     writer::{
@@ -308,20 +308,27 @@ impl GkSqliteDb {
         F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteErrorEnum> + Send + 'static,
         R: Send + 'static,
     {
-        let (res_tx, res_rx) = reply_channel();
+        // The result comes back on this stack: the acknowledgement of the transaction already orders the threads.
+        let mut result = None;
+        // SAFETY: the writer runs the body, the only place that puts, before it acknowledges the transaction, and
+        // never after: the body travels with the acknowledgement's sender until it runs or is dropped. `call` waits
+        // for that acknowledgement with no deadline, and `GkNoUnwind` keeps a panic from leaving this frame earlier.
+        let slot = unsafe { GkStackReply::new(&mut result) };
         let closure = GkTransactionBody::new(move |conn: &mut rusqlite::Connection| {
-            let res = f(conn)?;
-            res_tx.send(res);
+            slot.put(f(conn)?);
             Ok(())
         });
 
         let caller = GkCallerId::current();
-        self.writer.call(|reply| GkSqliteMsg::TransactionClosure {
+        let waiting = GkNoUnwind;
+        let acknowledged = self.writer.call(|reply| GkSqliteMsg::TransactionClosure {
             caller,
             closure,
             reply,
-        })?;
-        res_rx.wait().map_err(|_| GkSqliteErrorEnum::WriterDead)
+        });
+        waiting.done();
+        acknowledged?;
+        result.ok_or(GkSqliteErrorEnum::WriterDead)
     }
 
     pub fn begin_session(&self) -> Result<u64, GkSqliteErrorEnum> {

@@ -7,7 +7,7 @@
 // ==== Import Definition ====
 
 use adaptif_gatotkaca_sqlite::rusqlite::{Connection, OpenFlags, params};
-use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb};
+use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb, GkSqlitePragmas};
 use std::{
     sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     thread,
@@ -27,6 +27,28 @@ fn next_base() -> i64 {
     NEXT_BASE.fetch_add(100_000_000, Ordering::Relaxed)
 }
 
+/// The page cache and memory map of every connection on both sides, readers and writers.
+const MMAP_BYTES: i64 = 268_435_456;
+const CACHE_KIB: i64 = 64_000;
+
+/// This crate with the settings the rusqlite connections get: its readers have them by default, its writer is given
+/// them here.
+fn ours_config() -> GkSqliteConfig {
+    GkSqliteConfig::builder()
+        .writer_pragmas(
+            GkSqlitePragmas::writer_default()
+                .with_mmap_size(MMAP_BYTES)
+                .with_cache_size_kib(CACHE_KIB),
+        )
+        .reader_pragmas(
+            GkSqlitePragmas::reader_default()
+                .with_mmap_size(MMAP_BYTES)
+                .with_cache_size_kib(CACHE_KIB),
+        )
+        .build()
+        .unwrap()
+}
+
 fn open_rusqlite(path: &str, read_only: bool) -> Connection {
     let flags = if read_only {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -42,9 +64,8 @@ fn open_rusqlite(path: &str, read_only: bool) -> Connection {
         conn.pragma_update(None, "synchronous", "NORMAL").unwrap();
     }
     conn.busy_timeout(Duration::from_secs(5)).unwrap();
-    conn.pragma_update(None, "mmap_size", 268_435_456i64)
-        .unwrap();
-    conn.pragma_update(None, "cache_size", -64_000i64).unwrap();
+    conn.pragma_update(None, "mmap_size", MMAP_BYTES).unwrap();
+    conn.pragma_update(None, "cache_size", -CACHE_KIB).unwrap();
     conn.set_prepared_statement_cache_capacity(256);
     conn
 }
@@ -353,7 +374,7 @@ fn compare_with_rusqlite() {
     );
 
     let (_dir, path) = seeded();
-    let db = GkSqliteDb::open(&path, GkSqliteConfig::default()).unwrap();
+    let db = GkSqliteDb::open(&path, ours_config()).unwrap();
 
     println!("\nPoint reads, reads/s total (rusqlite: one connection per thread)");
     for threads in [1usize, 4, 8] {
@@ -367,7 +388,7 @@ fn compare_with_rusqlite() {
         let (_d1, p1) = seeded();
         let (_d2, p2) = seeded();
         let (_d3, p3) = seeded();
-        let ours_db = GkSqliteDb::open(&p1, GkSqliteConfig::default()).unwrap();
+        let ours_db = GkSqliteDb::open(&p1, ours_config()).unwrap();
         let ours = median(|| writes_one_client_ours(&ours_db, 30_000));
         let std = median(|| writes_one_client_rusqlite(&p2, 30_000, 1));
         row(
@@ -389,7 +410,7 @@ fn compare_with_rusqlite() {
     for clients in [4usize, 8] {
         let (_d1, p1) = seeded();
         let (_d2, p2) = seeded();
-        let ours_db = GkSqliteDb::open(&p1, GkSqliteConfig::default()).unwrap();
+        let ours_db = GkSqliteDb::open(&p1, ours_config()).unwrap();
         let ours = median(|| writes_multi_ours(&ours_db, clients, 10_000));
         let std_threads = median(|| writes_multi_per_thread_rusqlite(&p2, clients, 1_000));
         row(
@@ -404,7 +425,7 @@ fn compare_with_rusqlite() {
     for (writers, readers) in [(1usize, 1usize), (1, 4), (3, 4)] {
         let (_d1, p1) = seeded();
         let (_d2, p2) = seeded();
-        let ours_db = GkSqliteDb::open(&p1, GkSqliteConfig::default()).unwrap();
+        let ours_db = GkSqliteDb::open(&p1, ours_config()).unwrap();
         let (r_ours, w_ours) = mixed(writers, readers, 3, Some(&ours_db), &p1);
         // Its writer stops before rusqlite is measured.
         drop(ours_db);

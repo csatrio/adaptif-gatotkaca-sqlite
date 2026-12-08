@@ -344,7 +344,7 @@ A write error is final for that statement: the crate does not retry it, and neit
 
 ## Benchmarks
 
-Measured with `--release` on one laptop (Apple M3, 8 logical CPUs, macOS) with only an editor open, each figure the median of 3 full runs (6 for the comparison with rusqlite), WAL and `synchronous=NORMAL` on both sides, a 64 MB cache and 256 MB mmap on every reader (and on the rusqlite writer; this crate's writer keeps its defaults). They show the shape, not guarantees: run them on your own hardware.
+Measured with `--release` on one laptop (Apple M3, 8 logical CPUs, macOS) with only an editor open, each figure the median of 3 full runs (6 for the comparison with rusqlite), WAL and `synchronous=NORMAL` on both sides, the same 64 MB cache and 256 MB mmap on every connection, readers and writers alike. They show the shape, not guarantees: run them on your own hardware.
 
 ### This crate vs plain `rusqlite`
 
@@ -352,23 +352,22 @@ Measured with `--release` on one laptop (Apple M3, 8 logical CPUs, macOS) with o
 
 | Scenario | This crate | rusqlite | Ratio |
 |---|---:|---:|---:|
-| Point reads, 1 thread | 684k reads/s | 702k | 0.98x |
-| Point reads, 4 threads | 3.02M | 3.12M | 0.97x |
-| Point reads, 8 threads | 1.40M | 1.38M | 1.01x |
-| Writes, 1 client, every insert committed and acknowledged | 161k txn/s | 164k | 0.98x |
-| Writes, 4 clients, each acknowledged (rusqlite connections busy-wait for the write lock) | 154k txn/s | 80k | **1.93x** |
-| Writes, 8 clients, each acknowledged (as above) | 160k txn/s | 61k | **2.62x** |
-| Mixed, 1 writer + 4 readers: reads | 701k reads/s | 849k | 0.82x |
-| Mixed, 1 writer + 4 readers: writes | 43k writes/s | 45k | 0.97x |
-| Mixed, 1 writer + 1 reader: reads / writes | 186k / 125k | 203k / 129k | 0.92x / 0.97x |
-| Mixed, 3 writers + 4 readers: reads | 869k reads/s | 842k | 1.03x |
-| Mixed, 3 writers + 4 readers: writes | 47k writes/s | 43k | **1.08x** |
+| Point reads, 1 thread | 684k reads/s | 701k | 0.98x |
+| Point reads, 4 threads | 3.02M | 2.97M | 1.02x |
+| Point reads, 8 threads | 1.42M | 1.43M | 0.99x |
+| Writes, 1 client, every insert committed and acknowledged | 160k txn/s | 164k | 0.98x |
+| Writes, 4 clients, each acknowledged (rusqlite connections busy-wait for the write lock) | 154k txn/s | 83k | **1.86x** |
+| Writes, 8 clients, each acknowledged (as above) | 159k txn/s | 59k | **2.69x** |
+| Mixed, 1 writer + 4 readers: reads | 762k reads/s | 791k | 0.96x |
+| Mixed, 1 writer + 4 readers: writes | 44k writes/s | 46k | 0.96x |
+| Mixed, 1 writer + 1 reader: reads / writes | 199k / 126k | 206k / 130k | 0.97x / 0.97x |
+| Mixed, 3 writers + 4 readers: reads | 862k reads/s | 838k | 1.03x |
+| Mixed, 3 writers + 4 readers: writes | 48k writes/s | 44k | **1.09x** |
 
 What this says:
-- **Writes from one thread match plain rusqlite** (0.97x to 0.98x, alone or with readers busy): while the writer thread sleeps with nothing to do, a plain `execute` runs on the calling thread, as rusqlite does, instead of travelling to the writer thread and back. Before that, those two hand-offs cost 0.82x alone and 0.59x with four readers, where the readers kept every performance core busy and each hand-off waited for the scheduler.
-- **Concurrent writers are faster** (1.9x with 4 clients, 2.6x with 8, 1.08x with three writers and four readers busy): the writer thread group-commits whatever queued up while it was busy, and callers never fight over the SQLite write lock. In rusqlite, the writer connections wait for one another's lock in SQLite's busy handler, which sleeps. This crate's throughput stays flat as clients are added (154k to 160k txn/s); rusqlite's falls and varies (single runs with 8 clients ranged from 56k to 71k).
-- **Point reads match plain rusqlite** (within about 3%): routing and classification cost almost nothing, and you get that without managing connections.
-- **Reads beside one busy writer are lower** (0.92x with one reader, 0.82x with four; single runs with four readers ranged from 579k to 790k, rusqlite's from 798k to 896k). The writer connection here uses SQLite's default cache and no mmap, where the rusqlite baseline gives its writer the same 64 MB cache and 256 MB mmap as its readers; with those set on this crate's writer (`GkSqlitePragmas::writer_default().with_mmap_size(..).with_cache_size_kib(..)`), two runs gave 0.96x to 0.97x with one reader and 0.85x and 1.01x with four. The cause is not settled.
+- **Writes from one thread match plain rusqlite** (0.96x to 0.98x, alone or with readers busy): while the writer thread sleeps with nothing to do, a plain `execute` runs on the calling thread, as rusqlite does, instead of travelling to the writer thread and back. Before that, those two hand-offs cost 0.82x alone and 0.59x with four readers, where the readers kept every performance core busy and each hand-off waited for the scheduler.
+- **Concurrent writers are faster** (1.86x with 4 clients, 2.7x with 8, 1.09x with three writers and four readers busy): the writer thread group-commits whatever queued up while it was busy, and callers never fight over the SQLite write lock. In rusqlite, the writer connections wait for one another's lock in SQLite's busy handler, which sleeps. This crate's throughput stays flat as clients are added (154k to 159k txn/s); rusqlite's falls and varies (single runs with 8 clients ranged from 49k to 76k).
+- **Reads match plain rusqlite** (within about 4%), alone and beside busy writers: routing and classification cost almost nothing, and you get that without managing connections. Four readers beside one busy writer vary most from run to run on both sides (this crate 701k to 774k reads/s, rusqlite 638k to 855k).
 - Batching 1000 inserts per explicit transaction in rusqlite reaches about 3.0M inserts/s, but those inserts are not individually acknowledged; it is a ceiling, not a like-for-like comparison. Use `execute_many` or `transaction` for that pattern here.
 
 ### Write path

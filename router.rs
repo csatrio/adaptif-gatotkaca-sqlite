@@ -405,9 +405,13 @@ pub fn is_readonly_batch(conn: &Connection, sql: &str) -> Result<bool, GkSqliteE
     let mut statements = Batch::new(conn, sql);
     // Stops at the first write: a later statement may need what an earlier one creates.
     while readonly && let Some(statement) = statements.next()? {
+        // No text (SQLite could not copy it: out of memory, or longer than `SQLITE_LIMIT_LENGTH`): the writer takes
+        // the batch, which is right whatever the statement is.
         readonly = statement.readonly()
             && !(control
-                && is_explicit_transaction_sql(&statement.expanded_sql().unwrap_or_default()));
+                && statement
+                    .expanded_sql()
+                    .is_none_or(|text| is_explicit_transaction_sql(&text)));
     }
     // BRANCH: short enough to keep
     if sql.len() <= CACHED_BATCH_LIMIT {

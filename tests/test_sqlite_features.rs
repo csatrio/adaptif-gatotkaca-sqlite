@@ -491,6 +491,47 @@ fn open_seeded() -> (tempfile::TempDir, GkRefCounted<GkSqliteDb>) {
     (dir, db)
 }
 
+#[test]
+fn a_statement_whose_text_sqlite_cannot_copy_is_taken_for_transaction_control() {
+    // Readers may hold no string longer than 100 bytes, so SQLite cannot give back the text of the `BEGIN` below.
+    let config = GkSqliteConfig::builder()
+        .on_connection_open(|conn, role| {
+            if role == GkConnectionRole::Reader {
+                // SAFETY: a live handle of this connection, on its own thread.
+                unsafe {
+                    rusqlite::ffi::sqlite3_limit(
+                        conn.handle(),
+                        rusqlite::ffi::SQLITE_LIMIT_LENGTH,
+                        100,
+                    );
+                    // SQL text itself may stay longer.
+                    rusqlite::ffi::sqlite3_limit(
+                        conn.handle(),
+                        rusqlite::ffi::SQLITE_LIMIT_SQL_LENGTH,
+                        1_000,
+                    );
+                };
+            }
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let (_dir, db) = open_with(config);
+    // Straight to the writer: preparing a `CREATE TABLE` on a reader would hit the reader's limit too.
+    db.transaction(|conn| Ok(conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())?))
+        .unwrap();
+    // Read-only by SQLite's account. Taken for one without its text, the `BEGIN` would run on a reader.
+    let begin = format!("SELECT 1; BEGIN /* {} */;", "long ".repeat(30));
+    db.execute_batch(&begin).unwrap();
+    assert!(
+        db.in_transaction(),
+        "the transaction is this thread's, on the writer"
+    );
+    db.execute("INSERT INTO t VALUES (2)", ()).unwrap();
+    db.execute_batch("ROLLBACK").unwrap();
+    assert!(ids(&db).is_empty());
+}
+
 fn ids(db: &GkSqliteDb) -> Vec<i64> {
     db.query_map("SELECT id FROM t ORDER BY id", (), |r| r.get(0))
         .unwrap()
@@ -517,10 +558,54 @@ fn a_write_is_not_reported_failed_after_an_earlier_one_rolled_the_batch_back() {
     release_tx.send(()).unwrap();
     holding.join().unwrap().unwrap();
 
-    assert!(block_on(before).is_err(), "rolled back with the batch");
+    // Lost with the batch: SQLite's own code for it, and no message to allocate.
+    let lost = block_on(before).expect_err("rolled back with the batch");
+    assert!(
+        matches!(
+            &lost,
+            GkSqliteErrorEnum::SqliteError(rusqlite::Error::SqliteFailure(e, None))
+                if e.extended_code == rusqlite::ffi::SQLITE_ABORT_ROLLBACK
+        ),
+        "{lost:?}"
+    );
     assert!(block_on(rolling_back).is_err());
     assert!(block_on(after).is_ok(), "ran in a new transaction");
     assert_eq!(ids(&db), [1, 3]);
+}
+
+#[test]
+fn a_transaction_hands_back_its_result_on_every_path() {
+    let (_dir, db) = open_seeded();
+    // Many threads at once, each result owned and checked: every one comes back to its own caller.
+    thread::scope(|scope| {
+        for worker in 0..4_i64 {
+            let db = &db;
+            scope.spawn(move || {
+                for round in 0..200_i64 {
+                    let id = 10 + worker * 1_000 + round;
+                    let got = db
+                        .transaction(move |conn| {
+                            conn.execute("INSERT INTO t VALUES (?1)", [id])?;
+                            Ok(format!("{worker}:{round}"))
+                        })
+                        .unwrap();
+                    assert_eq!(got, format!("{worker}:{round}"));
+                }
+            });
+        }
+    });
+    // A body that fails hands back its error, and one that panics the panic.
+    let failed = db.transaction(|conn| {
+        conn.execute("INSERT INTO t VALUES (1)", ())?;
+        Ok(vec![1_u8])
+    });
+    assert!(matches!(failed, Err(GkSqliteErrorEnum::SqliteError(_))));
+    let panicked = db.transaction(|_| -> Result<String, GkSqliteErrorEnum> { panic!("boom") });
+    assert!(matches!(
+        panicked,
+        Err(GkSqliteErrorEnum::Panic(GkPanicError::TRANSACTION_BODY))
+    ));
+    assert_eq!(db.transaction(|_| Ok(7_u64)).unwrap(), 7);
 }
 
 #[test]

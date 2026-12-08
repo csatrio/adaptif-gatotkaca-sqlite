@@ -20,6 +20,7 @@ use std::{
     fmt,
     future::Future,
     pin::Pin,
+    ptr::NonNull,
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -161,6 +162,55 @@ fn with_waiter<R>(f: impl FnOnce(&mut GkTaskThreadWaiter) -> R) -> R {
     // `Err`: the thread is exiting and has no locals left to keep the waiter in.
     let _ = WAITER.try_with(|cell| cell.set(Some(waiter)));
     result
+}
+
+// ============================================================================
+// Stack Reply Definition
+// ============================================================================
+
+/// A value for a caller that blocks for an acknowledgement, put in an `Option` on the caller's own stack: no channel
+/// and no allocation. The acknowledgement orders the two threads: the value is put before it is sent, and read after
+/// it is received.
+pub(crate) struct GkStackReply<T>(NonNull<Option<T>>);
+
+// SAFETY: it only moves a `T` to the thread that owns the slot.
+unsafe impl<T: Send> Send for GkStackReply<T> {}
+
+impl<T> GkStackReply<T> {
+    /// A way to put a value in `slot` from another thread.
+    ///
+    /// # Safety
+    ///
+    /// [`put`](Self::put) is called, if at all, before the acknowledgement the caller waits for is sent or its sender
+    /// is dropped; the caller leaves the frame that owns `slot` only after that, and reads `slot` only after that.
+    /// Hold a [`GkNoUnwind`] over the wait, so that a panic cannot leave the frame early.
+    pub(crate) unsafe fn new(slot: &mut Option<T>) -> Self {
+        Self(NonNull::from(slot))
+    }
+
+    /// Puts `value` in the caller's slot.
+    pub(crate) fn put(self, value: T) {
+        // SAFETY: by the contract of `new`, the slot is alive and its owner does not touch it until the
+        // acknowledgement, which comes after this.
+        unsafe { *self.0.as_ptr() = Some(value) };
+    }
+}
+
+/// Ends the process if dropped: held over a wait that must not unwind, because another thread may still write to the
+/// waiting frame. [`done`](Self::done) disarms it.
+pub(crate) struct GkNoUnwind;
+
+impl GkNoUnwind {
+    pub(crate) fn done(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for GkNoUnwind {
+    fn drop(&mut self) {
+        log::error!("a wait that another thread writes into was left by a panic; aborting");
+        std::process::abort();
+    }
 }
 
 // ============================================================================
