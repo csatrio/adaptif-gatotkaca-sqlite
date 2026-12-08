@@ -2,12 +2,15 @@
 //! `synchronous=NORMAL`, 64 MB cache, 256 MB mmap). The rusqlite baseline is one connection per thread. Neither side
 //! of the comparison, and nothing in the harness, takes a lock. Numbers are machine-specific.
 //!
+//! The last section runs the writing scenarios again with this crate's spinning off ([`GkSpinOptions::OFF`]), beside
+//! spinning on and rusqlite, with the CPU cores each kept busy.
+//!
 //! `cargo test --release --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`
 
 // ==== Import Definition ====
 
 use adaptif_gatotkaca_sqlite::rusqlite::{Connection, OpenFlags, params};
-use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb, GkSqlitePragmas};
+use adaptif_gatotkaca_sqlite::{GkSpinOptions, GkSqliteConfig, GkSqliteDb, GkSqlitePragmas};
 use std::{
     sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     thread,
@@ -33,8 +36,9 @@ const CACHE_KIB: i64 = 64_000;
 
 /// This crate with the settings the rusqlite connections get: its readers have them by default, its writer is given
 /// them here.
-fn ours_config() -> GkSqliteConfig {
+fn ours_config(spin: GkSpinOptions) -> GkSqliteConfig {
     GkSqliteConfig::builder()
+        .spin(spin)
         .writer_pragmas(
             GkSqlitePragmas::writer_default()
                 .with_mmap_size(MMAP_BYTES)
@@ -139,6 +143,56 @@ fn median(mut f: impl FnMut() -> f64) -> f64 {
     let mut v: Vec<f64> = (0..3).map(|_| f()).collect();
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     v[1]
+}
+
+/// CPU time this process has used so far, user and system.
+#[cfg(unix)]
+fn cpu_time() -> Duration {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: `getrusage` fills the struct it is given; it is read only after a success.
+    let usage = unsafe {
+        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()), 0);
+        usage.assume_init()
+    };
+    let time = |t: libc::timeval| {
+        Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
+    };
+    time(usage.ru_utime) + time(usage.ru_stime)
+}
+
+/// Not measured here: the CPU columns read 0.
+#[cfg(not(unix))]
+fn cpu_time() -> Duration {
+    Duration::ZERO
+}
+
+/// What `f` returns, and the CPU cores the process kept busy meanwhile, on average.
+fn with_cpu<T>(f: impl FnOnce() -> T) -> (T, f64) {
+    let (wall, cpu) = (Instant::now(), cpu_time());
+    let out = f();
+    let cores = (cpu_time() - cpu).as_secs_f64() / wall.elapsed().as_secs_f64();
+    (out, cores)
+}
+
+/// [`median`] of a throughput, with the CPU cores of the run that gave it.
+fn median_with_cpu(mut f: impl FnMut() -> f64) -> (f64, f64) {
+    let mut v: Vec<(f64, f64)> = (0..3).map(|_| with_cpu(&mut f)).collect();
+    v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    v[1]
+}
+
+/// A row of the spinning section: throughput and CPU cores with spinning on, off, and for rusqlite.
+fn spin_row(label: &str, on: (f64, f64), off: (f64, f64), std: (f64, f64)) {
+    println!(
+        "  {label:<20} {:>9.0} {:>5.1} {:>9.0} {:>5.1} {:>9.0} {:>5.1}   {:>5.2}x",
+        on.0,
+        on.1,
+        off.0,
+        off.1,
+        std.0,
+        std.1,
+        off.0 / std.0
+    );
 }
 
 fn row(label: &str, ours: f64, std: f64, unit: &str) {
@@ -350,6 +404,66 @@ fn mixed(
     )
 }
 
+// ==== Spinning off ====
+
+/// The writing scenarios with this crate's spinning on and off, beside rusqlite, with the CPU cores each kept busy.
+fn spinning_section() {
+    println!(
+        "\nSpinning on vs off (GkSpinOptions::OFF), with CPU cores busy; ratio is spinning off / rusqlite"
+    );
+    println!(
+        "  {:<20} {:>9} {:>5} {:>9} {:>5} {:>9} {:>5}   {:>6}",
+        "scenario", "spin on", "cores", "spin off", "cores", "rusqlite", "cores", "ratio"
+    );
+    let open = |path: &str, spin| GkSqliteDb::open(path, ours_config(spin)).unwrap();
+    {
+        let (_d1, p1) = seeded();
+        let (_d2, p2) = seeded();
+        let (_d3, p3) = seeded();
+        let (on_db, off_db) = (open(&p1, GkSpinOptions::ON), open(&p2, GkSpinOptions::OFF));
+        let on = median_with_cpu(|| writes_one_client_ours(&on_db, 30_000));
+        let off = median_with_cpu(|| writes_one_client_ours(&off_db, 30_000));
+        let std = median_with_cpu(|| writes_one_client_rusqlite(&p3, 30_000, 1));
+        spin_row("writes, 1 client", on, off, std);
+    }
+    for clients in [4usize, 8] {
+        let (_d1, p1) = seeded();
+        let (_d2, p2) = seeded();
+        let (_d3, p3) = seeded();
+        let (on_db, off_db) = (open(&p1, GkSpinOptions::ON), open(&p2, GkSpinOptions::OFF));
+        let on = median_with_cpu(|| writes_multi_ours(&on_db, clients, 10_000));
+        let off = median_with_cpu(|| writes_multi_ours(&off_db, clients, 10_000));
+        let std = median_with_cpu(|| writes_multi_per_thread_rusqlite(&p3, clients, 1_000));
+        spin_row(&format!("writes, {clients} clients"), on, off, std);
+    }
+    for (writers, readers) in [(1usize, 1usize), (1, 4), (3, 4)] {
+        let (_d1, p1) = seeded();
+        let (_d2, p2) = seeded();
+        let (_d3, p3) = seeded();
+        // Each database's writer stops before the next side is measured.
+        let ours = |path: &str, spin| {
+            let db = open(path, spin);
+            with_cpu(|| mixed(writers, readers, 3, Some(&db), path))
+        };
+        let ((r_on, w_on), c_on) = ours(&p1, GkSpinOptions::ON);
+        let ((r_off, w_off), c_off) = ours(&p2, GkSpinOptions::OFF);
+        let ((r_std, w_std), c_std) = with_cpu(|| mixed(writers, readers, 3, None, &p3));
+        let label = format!("{writers}w + {readers}r");
+        spin_row(
+            &format!("{label}: reads"),
+            (r_on, c_on),
+            (r_off, c_off),
+            (r_std, c_std),
+        );
+        spin_row(
+            &format!("{label}: writes"),
+            (w_on, c_on),
+            (w_off, c_off),
+            (w_std, c_std),
+        );
+    }
+}
+
 // ==== The comparison ====
 
 #[ignore]
@@ -357,7 +471,7 @@ fn mixed(
 fn compare_with_rusqlite() {
     // Hard stop for the whole measurement.
     thread::spawn(|| {
-        thread::sleep(Duration::from_secs(300));
+        thread::sleep(Duration::from_secs(600));
         eprintln!("bench_vs_rusqlite: watchdog expired");
         std::process::exit(1);
     });
@@ -374,7 +488,7 @@ fn compare_with_rusqlite() {
     );
 
     let (_dir, path) = seeded();
-    let db = GkSqliteDb::open(&path, ours_config()).unwrap();
+    let db = GkSqliteDb::open(&path, ours_config(GkSpinOptions::ON)).unwrap();
 
     println!("\nPoint reads, reads/s total (rusqlite: one connection per thread)");
     for threads in [1usize, 4, 8] {
@@ -388,7 +502,7 @@ fn compare_with_rusqlite() {
         let (_d1, p1) = seeded();
         let (_d2, p2) = seeded();
         let (_d3, p3) = seeded();
-        let ours_db = GkSqliteDb::open(&p1, ours_config()).unwrap();
+        let ours_db = GkSqliteDb::open(&p1, ours_config(GkSpinOptions::ON)).unwrap();
         let ours = median(|| writes_one_client_ours(&ours_db, 30_000));
         let std = median(|| writes_one_client_rusqlite(&p2, 30_000, 1));
         row(
@@ -410,7 +524,7 @@ fn compare_with_rusqlite() {
     for clients in [4usize, 8] {
         let (_d1, p1) = seeded();
         let (_d2, p2) = seeded();
-        let ours_db = GkSqliteDb::open(&p1, ours_config()).unwrap();
+        let ours_db = GkSqliteDb::open(&p1, ours_config(GkSpinOptions::ON)).unwrap();
         let ours = median(|| writes_multi_ours(&ours_db, clients, 10_000));
         let std_threads = median(|| writes_multi_per_thread_rusqlite(&p2, clients, 1_000));
         row(
@@ -425,7 +539,7 @@ fn compare_with_rusqlite() {
     for (writers, readers) in [(1usize, 1usize), (1, 4), (3, 4)] {
         let (_d1, p1) = seeded();
         let (_d2, p2) = seeded();
-        let ours_db = GkSqliteDb::open(&p1, ours_config()).unwrap();
+        let ours_db = GkSqliteDb::open(&p1, ours_config(GkSpinOptions::ON)).unwrap();
         let (r_ours, w_ours) = mixed(writers, readers, 3, Some(&ours_db), &p1);
         // Its writer stops before rusqlite is measured.
         drop(ours_db);
@@ -443,4 +557,6 @@ fn compare_with_rusqlite() {
             "writes/s",
         );
     }
+
+    spinning_section();
 }

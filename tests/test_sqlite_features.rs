@@ -4,9 +4,9 @@
 // ==== Import Definition ====
 
 use adaptif_gatotkaca_sqlite::{
-    GkConnectionRole, GkPanicError, GkRefCounted, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
-    GkSqliteMsg, GkSqlitePragmas, GkSqliteValue, GkThreadOptions, pragma::GkSynchronous, rusqlite,
-    writer::CTL_SHUTDOWN,
+    GkConnectionRole, GkPanicError, GkRefCounted, GkSpinOptions, GkSqliteConfig, GkSqliteDb,
+    GkSqliteErrorEnum, GkSqliteMsg, GkSqlitePragmas, GkSqliteValue, GkThreadOptions,
+    pragma::GkSynchronous, rusqlite, writer::CTL_SHUTDOWN,
 };
 use std::{
     future::Future,
@@ -530,6 +530,71 @@ fn a_statement_whose_text_sqlite_cannot_copy_is_taken_for_transaction_control() 
     db.execute("INSERT INTO t VALUES (2)", ()).unwrap();
     db.execute_batch("ROLLBACK").unwrap();
     assert!(ids(&db).is_empty());
+}
+
+#[test]
+fn every_kind_of_write_works_with_spinning_off() {
+    let config = GkSqliteConfig::builder()
+        .spin(GkSpinOptions::OFF)
+        .build()
+        .unwrap();
+    assert_eq!(config.spin, GkSpinOptions::OFF);
+    let (_dir, db) = open_with(config);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    // Every wait sleeps at once: writes from several threads, each acknowledged, all kept.
+    thread::scope(|scope| {
+        for worker in 0..4_i64 {
+            let db = &db;
+            scope.spawn(move || {
+                for k in 0..250_i64 {
+                    db.execute("INSERT INTO t VALUES (?1)", (10 + worker * 1_000 + k,))
+                        .unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(ids(&db).len(), 1_000);
+    let id = db
+        .transaction(|conn| {
+            conn.execute("INSERT INTO t VALUES (1)", ())?;
+            Ok(1_i64)
+        })
+        .unwrap();
+    db.execute_batch("BEGIN").unwrap();
+    db.execute("INSERT INTO t VALUES (2)", ()).unwrap();
+    db.execute_batch("COMMIT").unwrap();
+    let session = db.begin_session().unwrap();
+    db.session_execute(session, "INSERT INTO t VALUES (3)", ())
+        .unwrap();
+    db.end_session(session, true).unwrap();
+    block_on(db.execute_async("INSERT INTO t VALUES (4)", ())).unwrap();
+    assert_eq!(id, 1);
+    assert_eq!(ids(&db)[..4], [1, 2, 3, 4]);
+
+    // One side at a time.
+    let writer_only = GkSqliteConfig::builder()
+        .caller_spin(false)
+        .build()
+        .unwrap();
+    assert_eq!(
+        writer_only.spin,
+        GkSpinOptions {
+            writer: true,
+            callers: false
+        }
+    );
+    let (_dir, db) = open_with(writer_only);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    let (_dir, db) = open_with(
+        GkSqliteConfig::builder()
+            .writer_spin(false)
+            .build()
+            .unwrap(),
+    );
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
 }
 
 fn ids(db: &GkSqliteDb) -> Vec<i64> {

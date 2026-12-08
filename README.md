@@ -28,7 +28,8 @@ Callers see a unified connection-like handle (`GkSqliteDb`) with two APIs, a syn
 - **Brief Waiting Before Sleeping**: waking a sleeping thread costs more than a small write, so both ends of the writer queue stay awake for a moment first, spinning and then yielding.
   - The writer's window restarts with every message, and it sleeps once the window passes without one. A blocked synchronous caller looks for its reply for 20 µs, then sleeps. Futures are polled and never spin.
   - Writer window: 20 µs, or 5 µs on Apple platforms. Callers awake at once, in the whole process: a quarter of the CPUs (at least one), or one on Apple platforms.
-  - CPU cost: a thread writing back to back keeps about two cores busy (itself and the writer), where sleeping used about one. An idle database uses none. On a single CPU nothing spins. On a busy machine the threads stop yielding, and a caller whose replies keep arriving late stops waiting awake for a while.
+  - CPU cost: up to about two cores while writes keep coming (the writing threads and the writer), none when idle. Measured on a Mac: one thread writing back to back runs its writes itself and uses 0.9 cores either way; four writing threads use 1.8 cores with spinning and 1.2 without. On a single CPU nothing spins. On a busy machine the threads stop yielding, and a caller whose replies keep arriving late stops waiting awake for a while.
+  - Turn it off with `.spin(GkSpinOptions::OFF)` on the config builder, or one side at a time with `.writer_spin(false)` and `.caller_spin(false)`: every wait then sleeps at once (the reply oneshot still spins well under a microsecond before it parks). See [Spinning off](#spinning-off) for what it costs.
 - **Native Query Classification**:
   - Statements are classified directly via SQLite's native `sqlite3_stmt_readonly` on the thread-local reader (`GkSqliteReader`).
   - Non-readonly statements are dropped immediately without entering the compiled statement cache, avoiding statement cache pollution.
@@ -248,7 +249,8 @@ A `rusqlite` program has one connection. Here there is a writer connection and a
 
 ```rust
 use adaptif_gatotkaca_sqlite::{
-    GkSqliteConfig, GkSqliteDb, GkSqlitePragmas, GkThreadOptions, pragma::GkSynchronous,
+    GkSpinOptions, GkSqliteConfig, GkSqliteDb, GkSqlitePragmas, GkThreadOptions,
+    pragma::GkSynchronous,
 };
 use std::time::Duration;
 
@@ -259,6 +261,7 @@ let config = GkSqliteConfig::builder()
     .reader_pragmas(GkSqlitePragmas::reader_default().with_cache_size_kib(16_384))
     .writer_thread(GkThreadOptions::default().named("db-writer").stack_size(512 * 1024))
     .on_connection_open(|conn, role| { /* register functions, set extra state */ Ok(()) })
+    .spin(GkSpinOptions::ON) // or ::OFF for the least CPU use
     .build()?;
 let db = GkSqliteDb::open("app.db", config)?;
 ```
@@ -275,6 +278,7 @@ Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`. `open`
 | `reader_pragmas` | `query_only`, 256 MB mmap, 64 MB cache | `GkSqlitePragmas::reader_low_memory()` for small footprints. |
 | `writer_thread` | `sqlite-writer-0` | `GkThreadOptions`: name prefix, stack size, `on_start`/`on_stop` hooks (pin cores there; the crate has no affinity dependency). |
 | `on_connection_open` | none | Runs on every new writer and reader connection after its pragmas. |
+| `spin` | `GkSpinOptions::ON` | `GkSpinOptions { writer, callers }`: whether the writer thread waits awake for the next write, and a blocked caller for its reply, a few microseconds before sleeping. `GkSpinOptions::OFF` (or `writer_spin(false)`, `caller_spin(false)`) sleeps at once, for battery-powered or CPU-limited hosts. See [Spinning off](#spinning-off). |
 
 ### Pragmas
 
@@ -369,6 +373,26 @@ What this says:
 - **Concurrent writers are faster** (1.86x with 4 clients, 2.7x with 8, 1.09x with three writers and four readers busy): the writer thread group-commits whatever queued up while it was busy, and callers never fight over the SQLite write lock. In rusqlite, the writer connections wait for one another's lock in SQLite's busy handler, which sleeps. This crate's throughput stays flat as clients are added (154k to 159k txn/s); rusqlite's falls and varies (single runs with 8 clients ranged from 49k to 76k).
 - **Reads match plain rusqlite** (within about 4%), alone and beside busy writers: routing and classification cost almost nothing, and you get that without managing connections. Four readers beside one busy writer vary most from run to run on both sides (this crate 701k to 774k reads/s, rusqlite 638k to 855k).
 - Batching 1000 inserts per explicit transaction in rusqlite reaches about 3.0M inserts/s, but those inserts are not individually acknowledged; it is a ceiling, not a like-for-like comparison. Use `execute_many` or `transaction` for that pattern here.
+
+### Spinning off
+
+The last section of the same benchmark runs the writing scenarios with spinning on (the default), with `GkSpinOptions::OFF`, and with rusqlite, beside the CPU cores each kept busy on average (process CPU time over wall time, from `getrusage`). Same laptop and settings as above, medians of 6 full runs. Ratio is spinning off divided by rusqlite.
+
+| Scenario | Spinning on | cores | Spinning off | cores | rusqlite | cores | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Writes, 1 client | 162k txn/s | 0.9 | 162k | 0.9 | 165k | 0.9 | 0.98x |
+| Writes, 4 clients | 154k txn/s | 1.8 | 152k | **1.2** | 82k | 0.6 | **1.87x** |
+| Writes, 8 clients | 159k txn/s | 1.3 | 160k | 1.2 | 59k | 0.4 | **2.69x** |
+| Mixed, 1 writer + 1 reader: reads / writes | 191k / 124k | 1.8 | 194k / 124k | 1.8 | 196k / 130k | 1.8 | 0.99x / 0.96x |
+| Mixed, 1 writer + 4 readers: reads / writes | 760k / 43k | 3.5 | 670k / 43k | 3.5 | 671k / 47k | 3.6 | 1.00x / 0.92x |
+| Mixed, 3 writers + 4 readers: reads / writes | 866k / 47k | 3.9 | 885k / 44k | 3.8 | 783k / 43k | 3.6 | 1.13x / 1.02x |
+
+What this says, on this Mac:
+- **Turning spinning off costs little here.** Apple's settings already keep it short (a 5 µs writer window, one caller awake at a time), and a lone writing thread runs its writes itself without waiting at all. Write throughput with spinning off stays within 1% of spinning on, except three writers beside four readers (7% fewer writes).
+- **It saves CPU where writers wait on the writer thread:** four writing threads use 1.2 cores instead of 1.8 for the same throughput. In the mixed runs the busy readers dominate the CPU on every side.
+- **Group commit keeps its lead without spinning:** 1.87x and 2.69x rusqlite with 4 and 8 clients, using twice to three times rusqlite's CPU, which spends most of its time asleep in SQLite's busy handler.
+- The 4-reader read figures vary by more than the difference between the columns (single runs of this crate ranged from 586k to 820k reads/s, spinning on or off).
+- On Linux waking a thread costs far more (see [Linux](#linux), where waiting awake took one writing client from 31k to 231k txn/s before writes could run on the calling thread), so spinning off likely costs much more there: measure it before turning it off.
 
 ### Write path
 

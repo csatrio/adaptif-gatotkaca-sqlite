@@ -127,6 +127,12 @@ impl<T> GkReplyReceiver<T> {
         if let Some(reply) = wait_for_reply(|| self.0.try_recv().transpose()) {
             return Ok(reply?);
         }
+        self.wait_asleep()
+    }
+
+    /// Like `wait`, without the window awake: the thread sleeps unless the value is already there, or arrives within
+    /// the oneshot's own few spins (well under a microsecond).
+    pub fn wait_asleep(self) -> Result<T, GkReplyError> {
         Ok(with_waiter(|waiter| self.0.recv(waiter))?)
     }
 

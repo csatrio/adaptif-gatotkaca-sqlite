@@ -96,6 +96,37 @@ impl GkConnectionOptions {
 // Configuration Definition
 // ============================================================================
 
+/// Whether threads wait awake for a moment before they sleep, for the writer thread and for blocked callers. See
+/// [`GkSqliteConfig::spin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GkSpinOptions {
+    /// The writer thread stays awake a few microseconds after its queue runs dry, so that the next write costs no
+    /// wake-up.
+    pub writer: bool,
+    /// A caller blocked on the writer looks for its reply a few microseconds before it sleeps. Only a few callers in
+    /// the process do at once.
+    pub callers: bool,
+}
+
+impl GkSpinOptions {
+    /// Both wait awake: the default, for throughput.
+    pub const ON: Self = Self {
+        writer: true,
+        callers: true,
+    };
+    /// Neither does: every wait sleeps at once, for the least CPU use.
+    pub const OFF: Self = Self {
+        writer: false,
+        callers: false,
+    };
+}
+
+impl Default for GkSpinOptions {
+    fn default() -> Self {
+        Self::ON
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GkSqliteConfig {
     pub busy_timeout: Duration,
@@ -113,6 +144,11 @@ pub struct GkSqliteConfig {
     pub on_connection_open: Option<GkRefCounted<GkConnectionHook>>,
     /// Name, stack size and start/stop hooks of the writer thread.
     pub writer_thread: GkThreadOptions,
+    /// Whether the writer thread and blocked callers wait awake a few microseconds before they sleep (default: both
+    /// do). Waiting awake trades CPU for throughput while writes keep coming, about two cores for one thread writing
+    /// back to back and none when idle. [`GkSpinOptions::OFF`] puts every wait to sleep at once: the least CPU, for
+    /// battery-powered or CPU-limited hosts, at the cost of a wake-up per write.
+    pub spin: GkSpinOptions,
 }
 
 impl Default for GkSqliteConfig {
@@ -126,6 +162,7 @@ impl Default for GkSqliteConfig {
             reader_pragmas: GkSqlitePragmas::reader_default(),
             on_connection_open: None,
             writer_thread: GkThreadOptions::default().named("sqlite-writer"),
+            spin: GkSpinOptions::ON,
         }
     }
 }
@@ -255,6 +292,24 @@ impl GkSqliteConfigBuilder {
 
     pub fn writer_thread(mut self, v: GkThreadOptions) -> Self {
         self.config.writer_thread = v;
+        self
+    }
+
+    /// Whether the writer thread and blocked callers wait awake before they sleep. See [`GkSqliteConfig::spin`].
+    pub fn spin(mut self, v: GkSpinOptions) -> Self {
+        self.config.spin = v;
+        self
+    }
+
+    /// Whether the writer thread waits awake for the next write before it sleeps.
+    pub fn writer_spin(mut self, v: bool) -> Self {
+        self.config.spin.writer = v;
+        self
+    }
+
+    /// Whether a blocked caller waits awake for its reply before it sleeps.
+    pub fn caller_spin(mut self, v: bool) -> Self {
+        self.config.spin.callers = v;
         self
     }
 

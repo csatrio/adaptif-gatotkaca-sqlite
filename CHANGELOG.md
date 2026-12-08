@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+- Spinning can be turned off: `GkSqliteConfig::spin` takes a `GkSpinOptions { writer, callers }` (`ON` by default, or `OFF`), and the builder has `spin`, `writer_spin` and `caller_spin`. With it off, the writer thread and blocked callers sleep at once instead of waiting awake a few microseconds. `GkReplyReceiver::wait_asleep` is the reply wait without the window awake.
+- The rusqlite comparison has a last section with spinning on, off, and rusqlite, and the CPU cores each kept busy. `libc` is a dev-dependency on Unix for it (already in the tree through `tempfile`).
+
+### Changed
+- `GkSqliteConfig` has a new public field, `spin`: a struct literal without `..Default::default()` must add it. `GkSqliteWriterHandle::new` takes the spin options as its last argument.
+
 ## 0.3.0 - one writer thread, no locks or async runtime, faster writes
 
 The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`; reads run on the caller's thread, and the async API needs no runtime. Replies use the oneshot of `adaptif-gatotkaca-utils` 0.18.1.

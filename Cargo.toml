@@ -28,6 +28,10 @@ foldhash = "0.2.0"
 [dev-dependencies]
 tempfile = "3.27.0"
 
+# The benchmark's CPU columns (`getrusage`). Already in the tree through `tempfile`.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2.191"
+
 [lib]
 path = "lib.rs"
 

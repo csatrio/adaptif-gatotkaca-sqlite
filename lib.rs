@@ -116,6 +116,7 @@ impl GkSqliteDb {
             config.writer_options(),
             &config.writer_thread,
             config.idle_transaction_timeout,
+            config.spin,
         )?;
 
         if !config.autocommit_mode {

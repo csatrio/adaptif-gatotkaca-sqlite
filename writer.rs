@@ -5,7 +5,7 @@
 use crate::refcount::intrusive_refcount;
 use crate::reply::{GkPooledReply, GkReplyReceiver, GkReplySender, reply_channel};
 use crate::{
-    config::GkConnectionOptions,
+    config::{GkConnectionOptions, GkSpinOptions},
     counter::{
         GkCompactStr, GkSqliteCommitCounter, GkSqliteParams, GkSqliteValue, GkSqliteWriteOutcome,
     },
@@ -465,6 +465,8 @@ pub struct GkSqliteWriterHandle {
     committed: GkRefCounted<GkSqliteCommitCounter>,
     flags: GkRefCounted<GkWriterFlags>,
     seat: GkRefCounted<GkWriterSeat>,
+    /// Whether a blocked caller waits awake for its reply before it sleeps.
+    caller_spin: bool,
 }
 
 impl GkSqliteWriterHandle {
@@ -475,6 +477,7 @@ impl GkSqliteWriterHandle {
         options: GkConnectionOptions,
         thread_options: &GkThreadOptions,
         idle_limit: Duration,
+        spin: GkSpinOptions,
     ) -> Result<Self, GkSqliteErrorEnum> {
         let (sender, receiver) = writer_queue::<GkSqliteMsg>(queue)
             .map_err(|e| GkSqliteErrorEnum::InvalidInput(e.message()))?;
@@ -499,6 +502,7 @@ impl GkSqliteWriterHandle {
                     idle_limit,
                     committed: committed_clone,
                     flags: flags_clone,
+                    spin: spin.writer,
                 };
                 run_writer_loop(&path_string, receiver, &seat_clone, setup, ready_tx);
             })
@@ -525,6 +529,7 @@ impl GkSqliteWriterHandle {
             committed,
             flags,
             seat,
+            caller_spin: spin.callers,
         })
     }
 
@@ -586,9 +591,14 @@ impl GkSqliteWriterHandle {
     where
         Result<T, GkSqliteErrorEnum>: GkPooledReply,
     {
-        self.submit(msg)?
-            .wait()
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)?
+        let reply = self.submit(msg)?;
+        // BRANCH: wait awake a moment first, or sleep at once
+        let received = if self.caller_spin {
+            reply.wait()
+        } else {
+            reply.wait_asleep()
+        };
+        received.map_err(|_| GkSqliteErrorEnum::WriterDead)?
     }
 
     fn control(&self, cmd: u32, arg: u64) -> Result<(), GkSqliteErrorEnum> {
@@ -1459,6 +1469,8 @@ struct GkWriterSetup {
     idle_limit: Duration,
     committed: GkRefCounted<GkSqliteCommitCounter>,
     flags: GkRefCounted<GkWriterFlags>,
+    /// Whether the writer stays awake a moment for the next message before it sleeps.
+    spin: bool,
 }
 
 fn run_writer_loop(
@@ -1473,6 +1485,7 @@ fn run_writer_loop(
         idle_limit,
         committed,
         flags,
+        spin,
     } = setup;
     let busy_timeout = options.busy_timeout;
     let conn = match open_writer_connection(path, &options) {
@@ -1541,10 +1554,13 @@ fn run_writer_loop(
                 // The queue is drained: commit and acknowledge. Then stay awake for the next message, in a window that
                 // starts again after every one, and sleep only when it passes without one.
                 writer.flush();
-                let received = match (
-                    wait_awake(WRITER_WINDOW, || receiver.try_recv()),
-                    writer.lease,
-                ) {
+                // BRANCH: spinning off: the queue was just found empty, so sleep at once
+                let awake = if spin {
+                    wait_awake(WRITER_WINDOW, || receiver.try_recv())
+                } else {
+                    None
+                };
+                let received = match (awake, writer.lease) {
                     (Some(msg), _) => Ok(msg),
                     // BRANCH: wake up in time to roll an idle transaction back, or to answer what waits behind it
                     (None, Some((_, used))) => {
