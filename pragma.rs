@@ -54,9 +54,14 @@ impl std::error::Error for GkPragmaError {}
 // ============================================================================
 
 /// `PRAGMA journal_mode`. Default: `Wal`.
+///
+/// WAL needs a database file: an in-memory database cannot have it, and keeps its journal in memory
+/// ([`Memory`](Self::Memory)), which `GkSqliteDb::open(":memory:")` asks for by itself. A mode SQLite refuses fails the
+/// open with [`GkSqliteErrorEnum::JournalModeRefused`], whose message says why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GkJournalMode {
-    /// Write-ahead log (readers and the writer do not block each other).
+    /// Write-ahead log (readers and the writer do not block each other). Needs a database file on a filesystem with
+    /// shared memory: not an in-memory database, not a network filesystem.
     #[default]
     Wal,
     /// Rollback journal, deleted after each transaction.
@@ -403,19 +408,25 @@ impl GkSqlitePragmas {
         self.for_each_step(|name, arg| {
             // BRANCH: integer or keyword argument
             match arg {
-                GkPragmaArg::Int(v) => conn.pragma_update(None, name, v),
-                // SQLite answers a journal mode it cannot set with the one it kept, not with an error.
-                GkPragmaArg::Text(v) if name == "journal_mode" => conn
-                    .pragma_update_and_check(None, name, v, |row| row.get::<_, String>(0))
-                    .map(|kept| {
-                        // BRANCH: an in-memory database has its own mode, which is expected
-                        if !kept.eq_ignore_ascii_case(v) && kept != "memory" {
-                            log::warn!("SQLite kept journal_mode={kept}, not {v}");
-                        }
-                    }),
-                GkPragmaArg::Text(v) => conn.pragma_update(None, name, v),
+                // SQLite answers a journal mode it cannot set with the one it kept, not with an error: that is
+                // turned into one here, which says why and what to do.
+                GkPragmaArg::Text(v) if name == "journal_mode" => {
+                    let kept =
+                        conn.pragma_update_and_check(None, name, v, |row| row.get::<_, String>(0))?;
+                    // BRANCH: SQLite kept another mode
+                    if let Some(requested) = self.journal_mode
+                        && !kept.eq_ignore_ascii_case(v)
+                    {
+                        return Err(GkSqliteErrorEnum::JournalModeRefused {
+                            kept: kept.into(),
+                            requested,
+                        });
+                    }
+                    Ok(())
+                }
+                GkPragmaArg::Text(v) => Ok(conn.pragma_update(None, name, v)?),
+                GkPragmaArg::Int(v) => Ok(conn.pragma_update(None, name, v)?),
             }
-            .map_err(GkSqliteErrorEnum::from)
         })
     }
 

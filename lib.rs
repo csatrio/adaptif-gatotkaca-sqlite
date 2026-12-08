@@ -29,7 +29,7 @@ pub use config::*;
 pub use counter::*;
 pub use crossbeam_utils;
 pub use error::{GkOptionalExtension, GkPanicError, GkSqliteError, GkSqliteErrorEnum};
-pub use pragma::GkSqlitePragmas;
+pub use pragma::{GkJournalMode, GkSqlitePragmas};
 pub use queue::GkQueueError;
 pub use reader::{GkSqliteReader, query_map, query_row};
 pub use router::{is_explicit_transaction_sql, is_readonly_batch, is_readonly_statement};
@@ -65,7 +65,9 @@ pub struct GkSqliteDb {
     id: u64,
     committed: GkRefCounted<GkSqliteCommitCounter>,
     /// Registrations made at run time, which each reader applies before its next use.
-    setup: setup::GkSetupList,
+    setup: GkRefCounted<setup::GkSetupList>,
+    /// Each thread's slot of this database (its reader, its last write), closed all at once when the database drops.
+    slots: GkRefCounted<reader::GkSlotRegistry>,
     refs: AtomicU32,
 }
 
@@ -73,9 +75,9 @@ intrusive_refcount!(GkSqliteDb);
 
 impl Drop for GkSqliteDb {
     fn drop(&mut self) {
-        // Other threads' readers close when their threads exit.
-        GkSqliteReader::close_thread_reader(self.id);
-        connection_api::forget_writes(self.id);
+        // Every thread's reader closes now: no thread can be using one, since none holds this database any more. Then
+        // the writer stops, its connection the last, which removes the WAL.
+        self.writer.close_slots(&self.slots);
     }
 }
 
@@ -86,13 +88,46 @@ impl GkSqliteDb {
     where
         F: FnOnce(&rusqlite::Connection) -> Result<R, GkSqliteErrorEnum>,
     {
-        GkSqliteReader::with_setup(
-            self.id,
-            &self.path,
-            &self.reader_options,
-            &self.setup,
-            |conn| f(conn),
-        )
+        self.with_reader_mut(|conn| f(conn))
+    }
+
+    /// [`with_reader`](Self::with_reader), for what takes the connection mutably.
+    #[inline]
+    fn with_reader_mut<F, R>(&self, f: F) -> Result<R, GkSqliteErrorEnum>
+    where
+        F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteErrorEnum>,
+    {
+        let target = reader::GkReaderTarget {
+            path: &self.path,
+            options: &self.reader_options,
+            setup: &self.setup,
+            registry: &self.slots,
+            id: self.id,
+        };
+        // A thread that reads but no longer writes gives back the sender slabs of databases that dropped.
+        queue::sweep_thread_senders();
+        let mut created = false;
+        let result = GkSqliteReader::with_setup(&target, &mut created, f);
+        self.slot_made(created);
+        result
+    }
+
+    /// The calling thread's id for a message to the writer, with its slot of this database made first: the writer
+    /// finds it there when the thread starts a transaction, and so learns when the thread exits.
+    #[inline]
+    pub(crate) fn caller(&self) -> GkCallerId {
+        let created = reader::with_slot(self.id, &self.slots, |_, created| created);
+        self.slot_made(created == Some(true));
+        GkCallerId::current()
+    }
+
+    /// A thread made its slot of this database: a good time to have the writer unlink those of threads that exited,
+    /// which a sleeping writer would not do by itself.
+    #[inline]
+    fn slot_made(&self, created: bool) {
+        if created && self.slots.closed() > 0 {
+            self.writer.prune_threads();
+        }
     }
 
     /// Opens or creates a new SQLite database in WAL mode with read/write routing.
@@ -112,6 +147,11 @@ impl GkSqliteDb {
             ));
         }
         let id = DB_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut config = config;
+        // BRANCH: an in-memory database cannot have WAL: it keeps its journal in memory, which is asked for instead
+        if path == ":memory:" && config.writer_pragmas.journal_mode == Some(GkJournalMode::Wal) {
+            config.writer_pragmas.journal_mode = Some(GkJournalMode::Memory);
+        }
         let normalized_path: Box<str> = if path == ":memory:" {
             // The `memdb` VFS shares one database between connections, with ordinary locks that wait out
             // `busy_timeout`. A shared cache fails at once while the writer is busy.
@@ -120,20 +160,29 @@ impl GkSqliteDb {
             path.into()
         };
         let committed = GkSqliteCommitCounter::new(0);
+        let setup = setup::GkSetupList::new();
+        let slots = reader::GkSlotRegistry::new();
         let writer = GkSqliteWriterHandle::new(
             &normalized_path,
             &GkWriterQueueConfig {
                 capacity: config.writer_queue_size,
             },
-            committed.clone(),
             config.writer_options(),
             &config.writer_thread,
             config.idle_transaction_timeout,
             config.spin,
+            GkWriterShared {
+                committed: committed.clone(),
+                slots: slots.clone(),
+                setup: setup.clone(),
+            },
         )?;
 
         if !config.autocommit_mode {
             writer.set_autocommit_mode(false)?;
+        }
+        if !config.autobatch {
+            writer.set_autobatch(false)?;
         }
 
         Ok(Self {
@@ -144,7 +193,8 @@ impl GkSqliteDb {
             config,
             writer,
             committed,
-            setup: setup::GkSetupList::new(),
+            setup,
+            slots,
         }
         .into_counted())
     }
@@ -248,6 +298,8 @@ impl GkSqliteDb {
     pub fn close(this: &mut GkRefCounted<Self>) -> Result<(), GkSqliteErrorEnum> {
         GkSqliteReader::close_thread_reader(this.id);
         if let Some(db) = GkRefCounted::get_mut(this) {
+            // This is the only handle: no thread uses a reader of it.
+            db.writer.close_slots(&db.slots);
             db.writer.shutdown()?;
         }
         Ok(())

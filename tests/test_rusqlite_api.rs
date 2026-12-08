@@ -246,6 +246,24 @@ fn last_insert_rowid_and_changes_are_the_calling_threads() {
     db.execute("UPDATE t SET name = 'z'", ()).unwrap();
     assert_eq!(db.changes(), 2);
     assert!(db.total_changes().unwrap() >= 4);
+    // A write through `query_*` counts as one through `execute`.
+    let returned: String = db
+        .query_row(
+            "INSERT INTO t (id, name) VALUES (30, 'r') RETURNING name",
+            (),
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(returned, "r");
+    assert_eq!((db.last_insert_rowid(), db.changes()), (30, 1));
+    // So does a transaction closure: its last statement's rows, and its last rowid.
+    db.transaction(|conn| {
+        conn.execute("INSERT INTO t (id, name) VALUES (40, 'x')", [])?;
+        conn.execute("UPDATE t SET name = 'y' WHERE id IN (10, 20, 30)", [])?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((db.last_insert_rowid(), db.changes()), (40, 3));
 }
 
 #[test]

@@ -1394,6 +1394,114 @@ fn execute_insert_with_returning_reports_the_new_row() {
 }
 
 #[test]
+fn a_closure_that_ends_its_own_transaction_stands_without_batching() {
+    for (autocommit, autobatch) in [(true, true), (false, false)] {
+        let config = GkSqliteConfig::builder()
+            .autocommit_mode(autocommit)
+            .autobatch(autobatch)
+            .build()
+            .unwrap();
+        let (_dir, db) = open_with(config);
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+            .unwrap();
+        assert_eq!(db.is_autobatch(), autobatch);
+        thread::scope(|scope| {
+            // Other callers write meanwhile: none shares the closure's transaction, so none is failed by it.
+            let writers: Vec<_> = (0..4)
+                .map(|n| {
+                    let db = &db;
+                    scope.spawn(move || {
+                        for i in 0..50 {
+                            db.execute("INSERT INTO t VALUES (?1)", [1000 + n * 100 + i])
+                                .unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for i in 0..20 {
+                let before = db.last_committed();
+                db.transaction(move |conn| {
+                    conn.execute("INSERT INTO t VALUES (?1)", [i])?;
+                    conn.execute_batch("COMMIT")?;
+                    Ok(())
+                })
+                .unwrap_or_else(|e| panic!("autocommit {autocommit}, autobatch {autobatch}: {e}"));
+                assert!(
+                    db.last_committed() > before,
+                    "the closure's commit is published"
+                );
+            }
+            for writer in writers {
+                writer.join().unwrap();
+            }
+        });
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM t", (), |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 20 + 4 * 50);
+    }
+}
+
+#[test]
+fn batching_is_switched_at_run_time() {
+    let (_dir, db) = open_seeded();
+    assert!(db.is_autobatch());
+    db.set_autobatch(false).unwrap();
+    assert!(!db.is_autobatch());
+    db.execute("INSERT INTO t VALUES (2)", ()).unwrap();
+    db.set_autobatch(true).unwrap();
+    db.execute("INSERT INTO t VALUES (3)", ()).unwrap();
+    assert_eq!(ids(&db), [1, 2, 3]);
+}
+
+#[test]
+fn a_thread_that_exits_holding_a_transaction_is_rolled_back_at_once() {
+    // Idle transactions would take a minute to end: the exit has to be noticed instead.
+    let config = GkSqliteConfig::builder()
+        .idle_transaction_timeout(Duration::from_secs(60))
+        .busy_timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let (_dir, db) = open_with(config);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                db.execute_batch("BEGIN; INSERT INTO t VALUES (1)").unwrap();
+                assert!(db.in_transaction());
+            })
+            .join()
+            .unwrap();
+    });
+    // The thread is gone: the writer rolls its transaction back before this write, which would otherwise wait for
+    // it and time out.
+    db.execute("INSERT INTO t VALUES (2)", ()).unwrap();
+    assert_eq!(ids(&db), [2]);
+}
+
+#[test]
+fn dropping_the_database_closes_every_threads_reader() {
+    let (dir, db) = open_seeded();
+    let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let handle = db.clone();
+    // A thread that reads, gives its handle back, then stays alive doing nothing while the database drops.
+    let idle = thread::spawn(move || {
+        assert_eq!(ids(&handle), [1]);
+        drop(handle);
+        opened_tx.send(()).unwrap();
+        done_rx.recv().unwrap_or(());
+    });
+    opened_rx.recv().unwrap();
+    drop(db);
+    // SQLite removes the log when the last connection closes: the idle thread's reader was closed with the database.
+    assert!(!dir.path().join("f.db-wal").exists());
+    drop(done_tx);
+    idle.join().unwrap();
+}
+
+#[test]
 fn dropping_the_database_closes_this_threads_reader() {
     let (dir, db) = open_seeded();
     assert_eq!(ids(&db), [1]);

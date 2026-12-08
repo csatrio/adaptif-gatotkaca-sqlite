@@ -27,6 +27,21 @@ README; rules for working on the code belong here.
 
 ## Code rules
 
+- **No leaks, ever.** This is a hard rule: a change that adds one is not finished, whatever else it fixes. Memory,
+  connections, file handles, slabs and thread-local entries that a database, thread or queue no longer needs are
+  freed: when it drops, or at the latest at the next use of the crate by the thread that holds them. Nothing may grow
+  with time, with the number of threads that came and went, with the number of databases opened and dropped, or with
+  how often a setting is changed. How the crate keeps to it, and how new code must:
+  - A thread's state of one database (its reader, its last write) lives in its slot (`GkThreadSlot`, `reader.rs`).
+    The database closes every slot when it drops; a thread's exit closes its own; the writer unlinks closed slots and
+    forgets the threads they belonged to (`prune_threads`). Don't add another thread-local keyed by database id.
+  - A list that grows with calls needs a key that replaces the older entry (`GkSetupList::push`) or a bound. A
+    thread-local keyed by queue id is swept when a queue closes (`sweep_closed`, `queue.rs`).
+  - Memory unlinked from a lock-free structure is freed once no reader can reach it (`reclaim`), never kept "just in
+    case". `into_raw`, `Box::into_raw` and `Box::leak` each need the `from_raw` that frees them, named in a comment.
+  - A new map, list, cache, slab or thread-local comes with a test that it shrinks back (see
+    `dropping_the_database_closes_every_threads_reader`, `a_keyed_registration_replaces_the_one_before_it_and_frees_it`
+    and `a_thread_frees_its_sender_of_a_closed_queue_at_its_next_send`). Report a leak you find; don't leave it.
 - No `Mutex`, `RwLock`, `Condvar`, `parking_lot` or `once_cell` on the read or write path. Concurrency uses atomics,
   the Treiber channel and `reply_channel`.
 - No `std::sync::Arc`, in the crate or its tests. Shared ownership is intrusive: the shared struct has its own
@@ -76,7 +91,8 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `config.rs`: the builder, presets and `GkSqliteConfig`.
 - `pragma.rs`: typed, validated pragmas.
 - `writer.rs`: the writer thread.
-- `reader.rs`: the thread-local read connection.
+- `reader.rs`: the thread-local read connection, in each thread's slot of a database (`GkThreadSlot`), with the
+  registry of slots (`GkSlotRegistry`) the database closes when it drops.
 - `router.rs`: read and write classification.
 - `queue.rs`: the writer queue (the Treiber channel).
 - `reply.rs`: the reply oneshot (the `adaptif-gatotkaca-utils` oneshot, with pooled nodes).
@@ -91,7 +107,8 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
   every-connection settings, hooks, backup, blob, serialize), `writer_connection` and `apply_to_connections`. Those
   behind a rusqlite feature are behind the same cargo feature of this crate, which forwards it.
 - `transaction_api.rs`: `GkTransaction` and `GkSavepoint`, rusqlite-style guards built on sessions.
-- `setup.rs`: the lock-free list of run-time registrations each reader applies before its next use.
+- `setup.rs`: the lock-free list of run-time registrations each reader applies before its next use. A keyed
+  registration replaces the older one of its key; only the writer thread changes the list.
 - `async_api.rs`: `GkSqliteFuture`, `read` and the `*_async` methods.
 - `sqltext.rs`: `GkSqlText`.
 - `sqlscan.rs`: byte-level and SIMD string helpers (blanks and comments, words, whole-word search, UTF-8, quoted

@@ -13,9 +13,10 @@
 // ============================================================================
 
 use crate::{
-    GkCallerId, GkConnectionRole, GkParam, GkParams, GkSqliteConfig, GkSqliteDb,
+    GkCompactStr, GkConnectionRole, GkParam, GkParams, GkSqliteConfig, GkSqliteDb,
     GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
+    reader,
     reply::{GkNoUnwind, GkStackReply},
     setup::GkConnectionSetup,
     sqlscan::{push_identifier, push_sql_literal},
@@ -23,56 +24,18 @@ use crate::{
 };
 use adaptif_gatotkaca_utils::GkRefCounted;
 use rusqlite::{Connection, InterruptHandle, Row, config::DbConfig};
-use smallvec::SmallVec;
-use std::{cell::RefCell, time::Duration};
+use std::time::Duration;
 
-// ============================================================================
-// Last Write Definition
-// ============================================================================
-
-/// One thread's last write to one database: (database id, rowid, changed rows).
-type GkLastWrite = (u64, i64, u64);
-
-thread_local! {
-    /// This thread's last write to each database it wrote to. Few threads write to many databases.
-    static LAST_WRITES: RefCell<SmallVec<[GkLastWrite; 2]>> = RefCell::new(SmallVec::new());
+/// The key of a function's registrations: SQLite matches the name in any case.
+#[cfg(feature = "functions")]
+fn function_key(name: &str, n_arg: std::ffi::c_int) -> GkCompactStr {
+    compact_str::format_compact!("function:{}/{n_arg}", name.to_ascii_lowercase())
 }
 
-/// Remembers what this thread's write to database `db` reported, for `last_insert_rowid` and `changes`.
-#[inline]
-pub(crate) fn note_write(db: u64, outcome: &GkSqliteWriteOutcome) {
-    // `Err`: the thread is exiting, and nobody will ask.
-    let _ = LAST_WRITES.try_with(|cell| {
-        let Ok(mut writes) = cell.try_borrow_mut() else {
-            return;
-        };
-        let entry = (db, outcome.last_insert_rowid, outcome.rows as u64);
-        match writes.iter_mut().find(|(id, _, _)| *id == db) {
-            Some(slot) => *slot = entry,
-            None => writes.push(entry),
-        }
-    });
-}
-
-/// What this thread's last write to database `db` reported: (rowid, changed rows). Zeros before its first.
-fn last_write(db: u64) -> (i64, u64) {
-    LAST_WRITES
-        .try_with(|cell| {
-            cell.borrow()
-                .iter()
-                .find(|(id, _, _)| *id == db)
-                .map_or((0, 0), |&(_, rowid, rows)| (rowid, rows))
-        })
-        .unwrap_or((0, 0))
-}
-
-/// Forgets database `db`'s entry on this thread, when the database closes.
-pub(crate) fn forget_writes(db: u64) {
-    let _ = LAST_WRITES.try_with(|cell| {
-        if let Ok(mut writes) = cell.try_borrow_mut() {
-            writes.retain(|(id, _, _)| *id != db);
-        }
-    });
+/// The key of a collation's registrations.
+#[cfg(feature = "collation")]
+fn collation_key(name: &str) -> GkCompactStr {
+    compact_str::format_compact!("collation:{}", name.to_ascii_lowercase())
 }
 
 // ============================================================================
@@ -80,6 +43,21 @@ pub(crate) fn forget_writes(db: u64) {
 // ============================================================================
 
 impl GkSqliteDb {
+    /// Remembers what this thread's write reported, for `last_insert_rowid` and `changes`.
+    #[inline]
+    pub(crate) fn note_write(&self, outcome: &GkSqliteWriteOutcome) {
+        // `None`: the thread is exiting, or a read callback wrote, and nobody will ask.
+        let _ = reader::with_slot(self.id, &self.slots, |slot, _| {
+            slot.last_insert_rowid = outcome.last_insert_rowid;
+            slot.changes = outcome.rows as u64;
+        });
+    }
+
+    /// What this thread's last write reported: (rowid, changed rows). Zeros before its first.
+    fn last_write(&self) -> (i64, u64) {
+        reader::peek_slot(self.id, |slot| (slot.last_insert_rowid, slot.changes)).unwrap_or((0, 0))
+    }
+
     /// A private in-memory database with the default configuration, as rusqlite's `Connection::open_in_memory`. All
     /// of its connections share it.
     pub fn open_in_memory() -> Result<GkRefCounted<Self>, GkSqliteErrorEnum> {
@@ -125,7 +103,7 @@ impl GkSqliteDb {
             slot.put(f(conn)?);
             Ok(())
         });
-        let caller = GkCallerId::current();
+        let caller = self.caller();
         let waiting = GkNoUnwind;
         let answered = self.writer.call(|reply| GkSqliteMsg::Connection {
             caller,
@@ -145,18 +123,56 @@ impl GkSqliteDb {
     ///
     /// On the writer it runs at once, inside whatever transaction is open, so that a thread holding one can still
     /// register: `f` must change settings only, and touch no rows.
+    ///
+    /// Each call is kept, for the connections opened later: a setting changed again and again belongs in
+    /// [`apply_to_connections_keyed`](Self::apply_to_connections_keyed), which keeps only the latest of a key.
     pub fn apply_to_connections<F>(&self, f: F) -> Result<(), GkSqliteErrorEnum>
     where
         F: Fn(&mut Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
     {
-        self.register(GkConnectionSetup::new(f))
+        self.register(None, GkConnectionSetup::new(f))
     }
 
-    fn register(&self, setup: GkRefCounted<GkConnectionSetup>) -> Result<(), GkSqliteErrorEnum> {
-        let on_writer = setup.clone();
-        self.writer_setting(move |conn| Ok(on_writer.call(conn, GkConnectionRole::Writer)?))?;
-        self.setup.push(setup);
-        Ok(())
+    /// [`apply_to_connections`](Self::apply_to_connections) for a setting that a later call of the same `key`
+    /// replaces: a reader that has not applied this one yet applies only the latest, and the database keeps only the
+    /// latest, however often the setting changes.
+    pub fn apply_to_connections_keyed<F>(&self, key: &str, f: F) -> Result<(), GkSqliteErrorEnum>
+    where
+        F: Fn(&mut Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
+    {
+        let key = compact_str::format_compact!("user:{key}");
+        self.register(Some(key), GkConnectionSetup::new(f))
+    }
+
+    /// A registration of the crate's own, which replaces the one before it of the same `key`.
+    fn apply_keyed<F>(&self, key: GkCompactStr, f: F) -> Result<(), GkSqliteErrorEnum>
+    where
+        F: Fn(&mut Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
+    {
+        self.register(Some(key), GkConnectionSetup::new(f))
+    }
+
+    /// Applies a registration on the writer and lists it for the readers, both on the writer thread, so that the
+    /// readers apply registrations in the order the writer did.
+    fn register(
+        &self,
+        key: Option<GkCompactStr>,
+        setup: GkRefCounted<GkConnectionSetup>,
+    ) -> Result<(), GkSqliteErrorEnum> {
+        let list = self.setup.clone();
+        self.writer_setting(move |conn| {
+            let was_open = !conn.is_autocommit();
+            setup.call(conn, GkConnectionRole::Writer)?;
+            // BRANCH: it ended the transaction it ran in; the writer fails the call, and the readers must not get it
+            if was_open && conn.is_autocommit() {
+                return Err(GkSqliteErrorEnum::InvalidInput(
+                    "a connection setting ended the open transaction",
+                ));
+            }
+            // SAFETY: a setting runs on the writer thread, the one thread that changes the list.
+            unsafe { list.push(key, setup) };
+            Ok(())
+        })
     }
 }
 
@@ -364,13 +380,13 @@ impl GkSqliteDb {
     /// `last_insert_rowid` would on that connection: the last insert by anyone, as of that write. 0 before the first.
     /// Writes through the `*_async` methods are not counted, nor one through `query_*` (`RETURNING` gives it there).
     pub fn last_insert_rowid(&self) -> i64 {
-        last_write(self.id).0
+        self.last_write().0
     }
 
     /// The rows this thread's last synchronous write changed, as rusqlite's `changes`. 0 before the first, and after a
     /// `transaction` closure, whose rows are not counted.
     pub fn changes(&self) -> u64 {
-        last_write(self.id).1
+        self.last_write().1
     }
 
     /// Rows changed through the writer connection since it opened, as rusqlite's `total_changes`.
@@ -478,7 +494,9 @@ impl GkSqliteDb {
                 "busy_timeout must be at most i32::MAX milliseconds",
             ));
         }
-        self.apply_to_connections(move |conn, _| conn.busy_timeout(timeout))
+        self.apply_keyed(GkCompactStr::new("busy"), move |conn, _| {
+            conn.busy_timeout(timeout)
+        })
     }
 
     /// Sets the busy handler of every connection, as rusqlite's `busy_handler`; `None` removes it. It replaces the busy
@@ -487,7 +505,9 @@ impl GkSqliteDb {
     where
         F: FnMut(i32) -> bool + Clone + Send + Sync + 'static,
     {
-        self.apply_to_connections(move |conn, _| conn.busy_handler(handler.clone()))
+        self.apply_keyed(GkCompactStr::new("busy"), move |conn, _| {
+            conn.busy_handler(handler.clone())
+        })
     }
 
     /// Sets the statement cache capacity of every connection, as rusqlite's `set_prepared_statement_cache_capacity`.
@@ -495,15 +515,18 @@ impl GkSqliteDb {
         &self,
         capacity: usize,
     ) -> Result<(), GkSqliteErrorEnum> {
-        self.apply_to_connections(move |conn, _| {
-            conn.set_prepared_statement_cache_capacity(capacity);
-            Ok(())
-        })
+        self.apply_keyed(
+            GkCompactStr::new("statement_cache_capacity"),
+            move |conn, _| {
+                conn.set_prepared_statement_cache_capacity(capacity);
+                Ok(())
+            },
+        )
     }
 
     /// Empties the statement cache of every connection, as rusqlite's `flush_prepared_statement_cache`.
     pub fn flush_prepared_statement_cache(&self) -> Result<(), GkSqliteErrorEnum> {
-        self.apply_to_connections(|conn, _| {
+        self.apply_keyed(GkCompactStr::new("statement_cache_flush"), |conn, _| {
             conn.flush_prepared_statement_cache();
             Ok(())
         })
@@ -517,7 +540,10 @@ impl GkSqliteDb {
     /// Sets a database configuration option on every connection, as rusqlite's `set_db_config`. Returns the writer's
     /// new value.
     pub fn set_db_config(&self, config: DbConfig, on: bool) -> Result<bool, GkSqliteErrorEnum> {
-        self.apply_to_connections(move |conn, _| conn.set_db_config(config, on).map(drop))?;
+        self.apply_keyed(
+            compact_str::format_compact!("db_config:{}", config as i32),
+            move |conn, _| conn.set_db_config(config, on).map(drop),
+        )?;
         self.db_config(config)
     }
 }
@@ -546,7 +572,7 @@ impl GkSqliteDb {
         T: rusqlite::functions::SqlFnOutput,
     {
         let name = name.to_owned();
-        self.apply_to_connections(move |conn, _| {
+        self.apply_keyed(function_key(&name, n_arg), move |conn, _| {
             conn.create_scalar_function(name.as_str(), n_arg, flags, f.clone())
         })
     }
@@ -566,7 +592,7 @@ impl GkSqliteDb {
         T: rusqlite::functions::SqlFnOutput,
     {
         let name = name.to_owned();
-        self.apply_to_connections(move |conn, _| {
+        self.apply_keyed(function_key(&name, n_arg), move |conn, _| {
             conn.create_aggregate_function(name.as_str(), n_arg, flags, aggregate.clone())
         })
     }
@@ -586,7 +612,7 @@ impl GkSqliteDb {
         T: rusqlite::functions::SqlFnOutput,
     {
         let name = name.to_owned();
-        self.apply_to_connections(move |conn, _| {
+        self.apply_keyed(function_key(&name, n_arg), move |conn, _| {
             conn.create_window_function(name.as_str(), n_arg, flags, aggregate.clone())
         })
     }
@@ -598,7 +624,9 @@ impl GkSqliteDb {
         n_arg: std::ffi::c_int,
     ) -> Result<(), GkSqliteErrorEnum> {
         let name = name.to_owned();
-        self.apply_to_connections(move |conn, _| conn.remove_function(name.as_str(), n_arg))
+        self.apply_keyed(function_key(&name, n_arg), move |conn, _| {
+            conn.remove_function(name.as_str(), n_arg)
+        })
     }
 }
 
@@ -611,7 +639,7 @@ impl GkSqliteDb {
         C: Fn(&str, &str) -> std::cmp::Ordering + Clone + Send + Sync + 'static,
     {
         let name = name.to_owned();
-        self.apply_to_connections(move |conn, _| {
+        self.apply_keyed(collation_key(&name), move |conn, _| {
             conn.create_collation(name.as_str(), compare.clone())
         })
     }
@@ -622,13 +650,17 @@ impl GkSqliteDb {
         &self,
         needed: fn(&Connection, &str) -> rusqlite::Result<()>,
     ) -> Result<(), GkSqliteErrorEnum> {
-        self.apply_to_connections(move |conn, _| conn.collation_needed(needed))
+        self.apply_keyed(GkCompactStr::new("collation_needed"), move |conn, _| {
+            conn.collation_needed(needed)
+        })
     }
 
     /// Removes a collation from every connection, as rusqlite's `remove_collation`.
     pub fn remove_collation(&self, name: &str) -> Result<(), GkSqliteErrorEnum> {
         let name = name.to_owned();
-        self.apply_to_connections(move |conn, _| conn.remove_collation(name.as_str()))
+        self.apply_keyed(collation_key(&name), move |conn, _| {
+            conn.remove_collation(name.as_str())
+        })
     }
 }
 
@@ -650,7 +682,10 @@ impl GkSqliteDb {
         value: i32,
     ) -> Result<i32, GkSqliteErrorEnum> {
         let earlier = self.limit(limit)?;
-        self.apply_to_connections(move |conn, _| conn.set_limit(limit, value).map(drop))?;
+        self.apply_keyed(
+            compact_str::format_compact!("limit:{}", limit as i32),
+            move |conn, _| conn.set_limit(limit, value).map(drop),
+        )?;
         Ok(earlier)
     }
 }
@@ -670,13 +705,20 @@ impl GkSqliteDb {
     ) -> Result<(), GkSqliteErrorEnum> {
         let path = path.as_ref().to_owned();
         let entry_point = entry_point.map(str::to_owned);
-        self.apply_to_connections(move |conn, _| {
-            // SAFETY: the caller's contract, for every connection.
-            unsafe {
-                let _guard = rusqlite::LoadExtensionGuard::new(conn)?;
-                conn.load_extension(&path, entry_point.as_deref())
-            }
-        })
+        self.apply_keyed(
+            compact_str::format_compact!(
+                "extension:{}:{}",
+                path.display(),
+                entry_point.as_deref().unwrap_or("")
+            ),
+            move |conn, _| {
+                // SAFETY: the caller's contract, for every connection.
+                unsafe {
+                    let _guard = rusqlite::LoadExtensionGuard::new(conn)?;
+                    conn.load_extension(&path, entry_point.as_deref())
+                }
+            },
+        )
     }
 }
 
@@ -692,7 +734,9 @@ impl GkSqliteDb {
     where
         F: FnMut(rusqlite::trace::TraceEvent<'_>) + Clone + Send + Sync + 'static,
     {
-        self.apply_to_connections(move |conn, _| conn.trace_v2(mask, trace.clone()))
+        self.apply_keyed(GkCompactStr::new("trace"), move |conn, _| {
+            conn.trace_v2(mask, trace.clone())
+        })
     }
 }
 
@@ -749,7 +793,9 @@ impl GkSqliteDb {
     where
         F: FnMut() -> bool + Clone + Send + Sync + 'static,
     {
-        self.apply_to_connections(move |conn, _| conn.progress_handler(num_ops, handler.clone()))
+        self.apply_keyed(GkCompactStr::new("progress"), move |conn, _| {
+            conn.progress_handler(num_ops, handler.clone())
+        })
     }
 
     /// Asked about every action a statement takes, on every connection, as rusqlite's `authorizer`. Each connection
@@ -762,7 +808,9 @@ impl GkSqliteDb {
             + Sync
             + 'static,
     {
-        self.apply_to_connections(move |conn, _| conn.authorizer(hook.clone()))
+        self.apply_keyed(GkCompactStr::new("authorizer"), move |conn, _| {
+            conn.authorizer(hook.clone())
+        })
     }
 }
 
@@ -877,23 +925,17 @@ impl GkSqliteDb {
         push_identifier(&mut lock, schema);
         lock.push_str(".sqlite_schema LIMIT 1");
         // `serialize` takes the connection mutably.
-        crate::GkSqliteReader::with_setup(
-            self.id,
-            &self.path,
-            &self.reader_options,
-            &self.setup,
-            |conn| {
-                conn.execute_batch("BEGIN")?;
-                let copied = (|| -> rusqlite::Result<Vec<u8>> {
-                    conn.prepare(&lock)?.raw_query().next()?;
-                    Ok(conn.serialize(schema)?.to_vec())
-                })();
-                // The transaction only read: ending it cannot lose anything, and a reader must not stay in one.
-                let ended = conn.execute_batch("COMMIT");
-                let bytes = copied?;
-                ended?;
-                Ok(bytes)
-            },
-        )
+        self.with_reader_mut(|conn| {
+            conn.execute_batch("BEGIN")?;
+            let copied = (|| -> rusqlite::Result<Vec<u8>> {
+                conn.prepare(&lock)?.raw_query().next()?;
+                Ok(conn.serialize(schema)?.to_vec())
+            })();
+            // The transaction only read: ending it cannot lose anything, and a reader must not stay in one.
+            let ended = conn.execute_batch("COMMIT");
+            let bytes = copied?;
+            ended?;
+            Ok(bytes)
+        })
     }
 }

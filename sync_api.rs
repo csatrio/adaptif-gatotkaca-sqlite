@@ -6,9 +6,8 @@
 // ============================================================================
 
 use crate::{
-    GkCallerId, GkCompactStr, GkParams, GkSavepointAction, GkSqlText, GkSqliteDb,
-    GkSqliteRowRecord, GkSqliteWriteOutcome,
-    connection_api::note_write,
+    GkCompactStr, GkParams, GkSavepointAction, GkSqlText, GkSqliteDb, GkSqliteRowRecord,
+    GkSqliteRows, GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
     reader,
     reply::{GkNoUnwind, GkStackReply},
@@ -57,7 +56,7 @@ impl GkSqliteDb {
         &self,
         cmd: GkSqliteWriteCommand,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
-        let caller = GkCallerId::current();
+        let caller = self.caller();
         // BRANCH: the writer thread sleeps with nothing to do: run the statement here, as rusqlite would
         let outcome = match self.writer.try_run_here(caller, &cmd) {
             Some(done) => done?,
@@ -65,7 +64,7 @@ impl GkSqliteDb {
                 .writer
                 .call(|reply| GkSqliteMsg::Write { caller, cmd, reply })?,
         };
-        note_write(self.id, &outcome);
+        self.note_write(&outcome);
         Ok(outcome)
     }
 
@@ -195,13 +194,20 @@ impl GkSqliteDb {
         self.with_reader(|conn| records_from_conn(conn, sql, &params_val))
     }
 
+    /// Runs a statement on the writer and returns its rows. When it wrote (`INSERT ... RETURNING`), the write counts
+    /// for `last_insert_rowid` and `changes`, as an `execute` of it would.
     fn query_on_writer(
         &self,
         cmd: GkSqliteReadCommand,
     ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum> {
-        let caller = GkCallerId::current();
-        self.writer
-            .call(|reply| GkSqliteMsg::ReadFallback { caller, cmd, reply })
+        let caller = self.caller();
+        let GkSqliteRows { write, records } = self
+            .writer
+            .call(|reply| GkSqliteMsg::ReadFallback { caller, cmd, reply })?;
+        if let Some(write) = write {
+            self.note_write(&write);
+        }
+        Ok(records)
     }
 
     /// Runs `f` over the first row the writer returned.
@@ -327,7 +333,7 @@ impl GkSqliteDb {
             Ok(())
         });
 
-        let caller = GkCallerId::current();
+        let caller = self.caller();
         let waiting = GkNoUnwind;
         let acknowledged = self.writer.call(|reply| GkSqliteMsg::TransactionClosure {
             caller,
@@ -335,7 +341,7 @@ impl GkSqliteDb {
             reply,
         });
         waiting.done();
-        note_write(self.id, &acknowledged?);
+        self.note_write(&acknowledged?);
         result.ok_or(GkSqliteErrorEnum::WriterDead)
     }
 
@@ -349,7 +355,7 @@ impl GkSqliteDb {
         &self,
         behavior: rusqlite::TransactionBehavior,
     ) -> Result<u64, GkSqliteErrorEnum> {
-        let caller = GkCallerId::current();
+        let caller = self.caller();
         self.writer.call(|reply| GkSqliteMsg::BeginSession {
             caller,
             behavior,
@@ -372,7 +378,7 @@ impl GkSqliteDb {
             cmd,
             reply,
         })?;
-        note_write(self.id, &outcome);
+        self.note_write(&outcome);
         Ok(outcome)
     }
 
@@ -398,7 +404,7 @@ impl GkSqliteDb {
             cmd,
             reply,
         })?;
-        note_write(self.id, &outcome);
+        self.note_write(&outcome);
         Ok(outcome)
     }
 
@@ -491,6 +497,16 @@ impl GkSqliteDb {
 
     pub fn set_autocommit_mode(&self, enabled: bool) -> Result<(), GkSqliteErrorEnum> {
         self.writer.set_autocommit_mode(enabled)
+    }
+
+    /// Turns batching on or off at run time: see [`GkSqliteConfig::autobatch`](crate::GkSqliteConfig::autobatch).
+    pub fn set_autobatch(&self, enabled: bool) -> Result<(), GkSqliteErrorEnum> {
+        self.writer.set_autobatch(enabled)
+    }
+
+    /// Whether writes of different callers may share a transaction.
+    pub fn is_autobatch(&self) -> bool {
+        self.writer.is_autobatch()
     }
 
     pub fn checkpoint(&self) -> Result<(), GkSqliteErrorEnum> {

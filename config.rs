@@ -129,26 +129,43 @@ impl Default for GkSpinOptions {
 
 #[derive(Debug, Clone)]
 pub struct GkSqliteConfig {
+    /// Pragmas applied to the writer connection (default: WAL + `synchronous=NORMAL`).
+    pub writer_pragmas: GkSqlitePragmas,
+    /// Pragmas applied to every reader connection (default: `query_only`, 256 MB mmap, 64 MB cache).
+    pub reader_pragmas: GkSqlitePragmas,
+    /// Name, stack size and start/stop hooks of the writer thread.
+    pub writer_thread: GkThreadOptions,
     pub busy_timeout: Duration,
     /// How long a transaction opened with `BEGIN` or `SAVEPOINT`, or a session, may go unused before the writer rolls
     /// it back (default 15 s). Nothing else ends one whose owner forgot it, and every other write waits for it.
     pub idle_transaction_timeout: Duration,
     /// Capacity of the writer queue (per producing thread).
     pub writer_queue_size: usize,
-    pub autocommit_mode: bool,
-    /// Pragmas applied to the writer connection (default: WAL + `synchronous=NORMAL`).
-    pub writer_pragmas: GkSqlitePragmas,
-    /// Pragmas applied to every reader connection (default: `query_only`, 256 MB mmap, 64 MB cache).
-    pub reader_pragmas: GkSqlitePragmas,
     /// Runs on every new connection after its pragmas.
     pub on_connection_open: Option<GkRefCounted<GkConnectionHook>>,
-    /// Name, stack size and start/stop hooks of the writer thread.
-    pub writer_thread: GkThreadOptions,
     /// Whether the writer thread and blocked callers wait awake a few microseconds before they sleep (default: both
     /// do). Waiting awake trades CPU for throughput while writes keep coming, about two cores for one thread writing
     /// back to back and none when idle. [`GkSpinOptions::OFF`] puts every wait to sleep at once: the least CPU, for
     /// battery-powered or CPU-limited hosts, at the cost of a wake-up per write.
     pub spin: GkSpinOptions,
+    pub autocommit_mode: bool,
+    /// Whether the writes of different callers may share one transaction, committed together (default: yes).
+    ///
+    /// On, the writer takes every write waiting in its queue into one transaction and commits them with one `COMMIT`:
+    /// one sync of the WAL for many writes, which is where most of the write throughput under concurrency comes from
+    /// (see the benchmarks in the README). The price is a shared fate: writes in one batch are committed together, and
+    /// a failure that ends the transaction (SQLite's own rollback after `INSERT OR ROLLBACK` or a full disk, a commit
+    /// hook that says no, a `COMMIT` that fails) fails every write in it. Outside autocommit mode a `transaction`
+    /// closure joins the batch too, so a closure that ends the transaction itself (`COMMIT`, `END`, `ROLLBACK`) fails
+    /// the other writes of its batch, whether they were kept or not: the writer cannot tell which.
+    ///
+    /// Off, every write and every `transaction` closure has a transaction of its own, committed before the next
+    /// begins: what one caller does never decides another's outcome, and a closure that ends its own transaction is
+    /// answered as on a connection of its own (what it did stands). The price is one `COMMIT`, and with `synchronous`
+    /// above `NORMAL` one sync, per write: under many concurrent writers, expect throughput to fall toward that of
+    /// writes run one at a time. A lone write in autocommit mode is unaffected: it never shared a transaction.
+    /// [`GkSqliteDb::set_autobatch`](crate::GkSqliteDb::set_autobatch) changes it at run time.
+    pub autobatch: bool,
 }
 
 impl Default for GkSqliteConfig {
@@ -158,6 +175,7 @@ impl Default for GkSqliteConfig {
             idle_transaction_timeout: Duration::from_secs(15),
             writer_queue_size: 1024,
             autocommit_mode: true,
+            autobatch: true,
             writer_pragmas: GkSqlitePragmas::writer_default(),
             reader_pragmas: GkSqlitePragmas::reader_default(),
             on_connection_open: None,
@@ -281,6 +299,12 @@ impl GkSqliteConfigBuilder {
 
     pub fn autocommit_mode(mut self, v: bool) -> Self {
         self.config.autocommit_mode = v;
+        self
+    }
+
+    /// Whether the writes of different callers may share one transaction: see [`GkSqliteConfig::autobatch`].
+    pub fn autobatch(mut self, v: bool) -> Self {
+        self.config.autobatch = v;
         self
     }
 

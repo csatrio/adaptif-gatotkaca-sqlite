@@ -251,8 +251,16 @@ fn apply_on_shared_memory_uri() {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
     let w = Connection::open_with_flags(uri, flags).unwrap();
-    GkSqlitePragmas::writer_default().apply(&w).unwrap();
-    // An in-memory database cannot use WAL; SQLite reports "memory" and does not fail.
+    // An in-memory database cannot use WAL: SQLite keeps "memory", and `apply` says so, with why.
+    let refused = GkSqlitePragmas::writer_default().apply(&w);
+    assert!(matches!(
+        refused,
+        Err(GkSqliteErrorEnum::JournalModeRefused { ref kept, requested: GkJournalMode::Wal }) if kept == "memory"
+    ));
+    GkSqlitePragmas::writer_default()
+        .with_journal_mode(GkJournalMode::Memory)
+        .apply(&w)
+        .unwrap();
     assert_eq!(text(&w, "journal_mode"), "memory");
     w.execute_batch("CREATE TABLE t(x);").unwrap();
     let r = Connection::open_with_flags(

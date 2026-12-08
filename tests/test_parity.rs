@@ -2,8 +2,8 @@
 //! databases and temporary tables, parameters of every kind, and rows that look the same on either path.
 
 use adaptif_gatotkaca_sqlite::{
-    GkOptionalExtension, GkRefCounted, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
-    GkSqliteParams, GkSqliteValue, gk_named_params, gk_params, rusqlite,
+    GkJournalMode, GkOptionalExtension, GkRefCounted, GkSqliteConfig, GkSqliteDb,
+    GkSqliteErrorEnum, GkSqliteParams, GkSqliteValue, gk_named_params, gk_params, rusqlite,
 };
 use std::{
     thread,
@@ -324,11 +324,35 @@ fn a_path_that_gives_every_connection_its_own_database_is_refused() {
             "{path:?}"
         );
     }
-    let shared = GkSqliteDb::open(
+    // A shared in-memory database is one database, but it cannot have WAL: the default asks for it, and the error
+    // says why and what to set instead.
+    let refused = GkSqliteDb::open(
         "file:parity?mode=memory&cache=shared",
         GkSqliteConfig::default(),
     );
+    let Err(error) = refused else {
+        panic!("WAL on an in-memory database was not refused");
+    };
+    assert!(matches!(
+        error,
+        GkSqliteErrorEnum::JournalModeRefused { ref kept, requested: GkJournalMode::Wal } if kept == "memory"
+    ));
+    let message = error.to_string();
+    assert!(
+        message.contains("in-memory database") && message.contains("GkJournalMode::Memory"),
+        "{message}"
+    );
+    let mut config = GkSqliteConfig::default();
+    config.writer_pragmas.journal_mode = Some(GkJournalMode::Memory);
+    let shared = GkSqliteDb::open("file:parity?mode=memory&cache=shared", config);
     run(&shared.unwrap(), "CREATE TABLE t(a)");
+    // `:memory:` asks for MEMORY by itself.
+    let own = GkSqliteDb::open(":memory:", GkSqliteConfig::default()).unwrap();
+    assert_eq!(
+        own.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+            .unwrap(),
+        "memory"
+    );
 }
 
 #[test]

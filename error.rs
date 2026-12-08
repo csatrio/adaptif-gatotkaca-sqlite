@@ -2,6 +2,8 @@
 // Import Definition
 // ============================================================================
 
+use crate::counter::GkCompactStr;
+use crate::pragma::GkJournalMode;
 use std::fmt;
 
 // ============================================================================
@@ -21,6 +23,15 @@ pub enum GkSqliteErrorEnum {
     /// The transaction this thread opened was rolled back without its asking: it went unused for longer than
     /// `idle_transaction_timeout`, or SQLite rolled it back. Send `ROLLBACK` (or `BEGIN`) to go on.
     TransactionAborted,
+    /// SQLite would not set the journal mode the writer pragmas ask for, and kept another: `WAL` on an in-memory
+    /// database, which has no file to keep a log beside, or on a filesystem without shared memory. Its message says
+    /// why, and what to do.
+    JournalModeRefused {
+        /// The mode SQLite kept, as it names it (`memory`, `delete`, ...).
+        kept: GkCompactStr,
+        /// The mode asked for.
+        requested: GkJournalMode,
+    },
 }
 
 pub type GkSqliteError = GkSqliteErrorEnum;
@@ -101,7 +112,52 @@ impl fmt::Display for GkSqliteErrorEnum {
                 f,
                 "The transaction was rolled back (idle longer than idle_transaction_timeout, or by SQLite); send ROLLBACK or BEGIN to continue"
             ),
+            Self::JournalModeRefused { kept, requested } => {
+                journal_mode_refused(f, kept, *requested)
+            }
         }
+    }
+}
+
+/// Why SQLite kept another journal mode, and what to do about it.
+fn journal_mode_refused(
+    f: &mut fmt::Formatter<'_>,
+    kept: &str,
+    requested: GkJournalMode,
+) -> fmt::Result {
+    let asked = requested.as_str();
+    match requested {
+        // BRANCH: WAL asked of an in-memory database
+        GkJournalMode::Wal if kept.eq_ignore_ascii_case("memory") => write!(
+            f,
+            "journal_mode {asked} refused: SQLite kept `{kept}`, because this is an in-memory database. WAL needs a \
+             database file with a `-wal` log and a `-shm` shared-memory file beside it, and an in-memory database has \
+             neither: it can only keep its rollback journal in memory. `GkSqliteDb::open(\":memory:\")` and \
+             `open_in_memory` ask for MEMORY by themselves; for another in-memory path (a `file:...?mode=memory` URI \
+             with `cache=shared`, or one with `vfs=memdb`), set `writer_pragmas.journal_mode` to \
+             `Some(GkJournalMode::Memory)` or `None`. Know what that gives up: without WAL, a read waits for the write \
+             in progress (an open session or transaction included) up to `busy_timeout` instead of reading beside it, \
+             so readers and the writer take turns. For reads that run beside writes, use a database file."
+        ),
+        // BRANCH: WAL asked of a file that cannot have it
+        GkJournalMode::Wal => write!(
+            f,
+            "journal_mode {asked} refused: SQLite kept `{kept}`. WAL needs shared memory beside the database file (the \
+             `-wal` and `-shm` files), so SQLite refuses it on a network filesystem (NFS, SMB), in a directory where \
+             the process cannot create files, on a read-only medium, with a VFS that has no shared memory, or while \
+             another connection holds the database in exclusive locking mode. Without WAL, readers and the writer \
+             block each other, which this crate is built to avoid. Put the database on a local filesystem the process \
+             can write to; if a rollback journal is what you want, set `writer_pragmas.journal_mode` to DELETE, \
+             TRUNCATE or PERSIST knowingly."
+        ),
+        // BRANCH: another mode refused: leaving WAL with other connections open, or any mode on an in-memory database
+        _ => write!(
+            f,
+            "journal_mode {asked} refused: SQLite kept `{kept}`. Leaving WAL needs every other connection to the \
+             database closed, those of other processes included, and an in-memory database keeps `memory` whatever is \
+             asked. Set `writer_pragmas.journal_mode` when the database is first opened, or leave it unset to keep \
+             the mode the database has."
+        ),
     }
 }
 

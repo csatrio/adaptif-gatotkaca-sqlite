@@ -58,3 +58,23 @@ fn the_parameter_and_optional_helpers_resolve() {
     let missing: Result<(), GkSqliteErrorEnum> = Err(rusqlite::Error::QueryReturnedNoRows.into());
     assert!(missing.optional().is_ok_and(|row| row.is_none()));
 }
+
+#[test]
+fn batching_rows_and_journal_mode_paths_resolve() {
+    use adaptif_gatotkaca_sqlite::{GkJournalMode, GkSqliteRows};
+
+    let config = GkSqliteConfig::builder().autobatch(false).build().unwrap();
+    assert!(!config.autobatch);
+    let rows = GkSqliteRows {
+        write: None,
+        records: Vec::new(),
+    };
+    assert!(rows.records.is_empty());
+    let refused = GkSqliteErrorEnum::JournalModeRefused {
+        kept: "memory".into(),
+        requested: GkJournalMode::Wal,
+    };
+    assert!(refused.to_string().contains("in-memory database"));
+    let set: fn(&GkSqliteDb, bool) -> Result<(), GkSqliteErrorEnum> = GkSqliteDb::set_autobatch;
+    let _ = set;
+}

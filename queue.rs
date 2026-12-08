@@ -10,9 +10,9 @@
 //!
 //! - the first `send` from a thread allocates that thread's sender (the only allocation on the send path, once per
 //!   thread and queue); every later `send` is a hash lookup in the thread-local map and the channel's own push;
-//! - when a thread creates a sender for a new queue it first drops the senders it holds for queues whose receiver is
-//!   gone, so the slabs of dead databases are freed (a thread that never creates another sender keeps its stale
-//!   slabs until it exits);
+//! - when a queue's receiver goes, a global count of closed queues goes up; a thread that sees it changed, at its next
+//!   send to any queue (or, through the database, its next read), drops the senders it holds for closed queues, so
+//!   the slabs of dead databases are freed on every thread that still does anything;
 //! - [`GkWriterTx::release_thread_sender`] frees the calling thread's sender for one queue at once (the database calls
 //!   it after the writer has stopped); call it only when nothing is in flight from this thread, because a new sender is
 //!   a new thread channel and the receiver may take its first message before older ones still queued in the old one;
@@ -52,7 +52,7 @@ use adaptif_gatotkaca_utils::{
 };
 use std::{
     any::TypeId,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt,
     ptr::NonNull,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -273,6 +273,40 @@ impl Drop for GkTlsSender {
 
 thread_local! {
     static SENDERS: RefCell<SqliteFastU64Map<GkTlsSender>> = RefCell::new(SqliteFastU64Map::new());
+    /// The count of closed queues when this thread last swept its senders.
+    static SWEPT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Queues whose receiver has gone, ever: a thread that sees it change frees its senders of closed queues.
+static CLOSED_QUEUES: AtomicU64 = AtomicU64::new(0);
+
+/// Moves this thread's senders of closed queues into `dead`, if a queue closed since it last looked: their slabs are
+/// freed when `dead` drops, after the map's borrow (dropping a sender may drop messages, whose `Drop` may send).
+#[inline]
+fn sweep_closed(map: &mut SqliteFastU64Map<GkTlsSender>, dead: &mut Vec<GkTlsSender>) {
+    let closed = CLOSED_QUEUES.load(Ordering::Acquire);
+    // BRANCH: no queue closed since the last look (the usual case: one load, one compare)
+    if SWEPT.try_with(Cell::get).is_ok_and(|swept| swept == closed) {
+        return;
+    }
+    let _ = SWEPT.try_with(|swept| swept.set(closed));
+    dead.extend(
+        map.extract_if(|_, entry| entry.shared.closed.load(Ordering::Acquire))
+            .map(|(_, entry)| entry),
+    );
+}
+
+/// Frees this thread's senders of queues that closed since it last looked. The database calls it on every read, so
+/// that a thread that reads but no longer writes gives the slabs of dropped databases back too.
+#[inline]
+pub fn sweep_thread_senders() {
+    let mut dead: Vec<GkTlsSender> = Vec::new();
+    let _ = SENDERS.try_with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            sweep_closed(&mut map, &mut dead);
+        }
+    });
+    drop(dead);
 }
 
 /// Sends the value in `slot`. When the receiver is gone, the value is back in `slot`.
@@ -286,7 +320,7 @@ fn send_slot<T: Send + 'static>(sender: &mut GkSender<Option<T>>, slot: &mut Opt
     }
 }
 
-/// First send of this thread to this queue: sweep dead queues, create the sender, send. `false` when no sender could
+/// First send of this thread to this queue: create the sender, send. `false` when no sender could
 /// be created.
 #[cold]
 #[inline(never)]
@@ -294,14 +328,7 @@ fn create_and_send<T: Send + 'static>(
     map: &mut SqliteFastU64Map<GkTlsSender>,
     tx: &GkWriterTx<T>,
     slot: &mut Option<T>,
-    dead: &mut Vec<GkTlsSender>,
 ) -> bool {
-    // Dead entries leave the map here but are dropped by the caller after the borrow ends: dropping a sender with a
-    // closed receiver drops queued messages, and a message's `Drop` may send again on this thread.
-    dead.extend(
-        map.extract_if(|_, entry| entry.shared.closed.load(Ordering::Acquire))
-            .map(|(_, entry)| entry),
-    );
     // BRANCH: the receiver is gone or the channel has no memory
     let Ok(mut sender) = tx.channel.sender() else {
         return false;
@@ -320,8 +347,10 @@ fn send_treiber<T: Send + 'static>(tx: &GkWriterTx<T>, value: T) -> Result<(), T
         let Ok(mut map) = cell.try_borrow_mut() else {
             return false;
         };
+        // Senders of closed queues go first: those of dropped databases, on every thread that sends.
+        sweep_closed(&mut map, &mut dead);
         let Some(entry) = map.get_mut(&tx.shared.id) else {
-            return create_and_send(&mut map, tx, &mut slot, &mut dead);
+            return create_and_send(&mut map, tx, &mut slot);
         };
         // BRANCH: this thread already has a sender for the queue (the hot path; ids are unique, so the type matches)
         match entry.sender::<T>() {
@@ -464,6 +493,8 @@ impl<T: Send + 'static> Drop for GkWriterRx<T> {
     fn drop(&mut self) {
         // Release: a thread that sees `closed` in its sweep also sees everything before the drop.
         self.shared.closed.store(true, Ordering::Release);
+        // After the flag: a thread that sees the new count sees the flag, and sweeps.
+        CLOSED_QUEUES.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -516,4 +547,40 @@ pub fn writer_queue<T: Send + 'static>(
             shared,
         },
     ))
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether this thread holds a sender of the queue `id`.
+    fn holds_sender(id: u64) -> bool {
+        SENDERS.with(|cell| cell.borrow().contains_key(&id))
+    }
+
+    #[test]
+    fn a_thread_frees_its_sender_of_a_closed_queue_at_its_next_send() {
+        let config = GkWriterQueueConfig { capacity: 4 };
+        let (closing_tx, closing_rx) = writer_queue::<u32>(&config).unwrap();
+        let (open_tx, mut open_rx) = writer_queue::<u32>(&config).unwrap();
+        closing_tx.send(1).unwrap();
+        let closing = closing_tx.shared.id;
+        assert!(holds_sender(closing));
+        drop(closing_rx);
+        // A send to another queue sees that one closed, and frees this thread's slab of it.
+        open_tx.send(2).unwrap();
+        assert!(!holds_sender(closing));
+        assert_eq!(open_rx.try_recv(), Some(2));
+        // So does a sweep on its own, for a thread that only reads.
+        let (other_tx, other_rx) = writer_queue::<u32>(&config).unwrap();
+        other_tx.send(3).unwrap();
+        let other = other_tx.shared.id;
+        drop(other_rx);
+        sweep_thread_senders();
+        assert!(!holds_sender(other));
+    }
 }

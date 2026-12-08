@@ -153,6 +153,15 @@ A row callback must not read from the database again on the same thread: it gets
 
 `open(":memory:", ..)` gives a database of that handle's own. It has no WAL, so a read waits for the write in progress (an open session included) up to `busy_timeout`, and it is limited to 1 GiB.
 
+#### In-memory databases cannot use WAL
+
+WAL keeps a log file (`-wal`) and a shared-memory index (`-shm`) beside the database file. An in-memory database has no file, so SQLite refuses WAL for it and keeps its rollback journal in memory (`journal_mode = memory`). What that means here:
+
+- `open(":memory:", ..)` and `open_in_memory()` ask for `GkJournalMode::Memory` themselves, in place of the default `Wal`.
+- Any other in-memory path (`file:name?mode=memory&cache=shared`, or a URI with `vfs=memdb`) keeps your `writer_pragmas`. With the default (`Wal`) the open fails with `GkSqliteErrorEnum::JournalModeRefused { kept: "memory", requested: Wal }`, whose message says why and what to set: `writer_pragmas.journal_mode = Some(GkJournalMode::Memory)` (or `None`).
+- Without WAL, readers and the writer take turns: a read waits for the write or transaction in progress, up to `busy_timeout`, instead of reading the last commit beside it. Keep in-memory databases for tests and scratch data; for reads that run beside writes, use a database file.
+- A file database can be refused WAL too: on a network filesystem (NFS, SMB), in a directory where the `-wal` and `-shm` files cannot be created, or on a read-only medium. That is the same error, with a message for that case. The crate does not go on without WAL in silence: readers and the writer would block each other.
+
 ### Multi-Statement Transactions
 
 To execute atomic transactions that view their own intermediate uncommitted modifications:
@@ -263,7 +272,7 @@ What differs:
 - **`apply_to_connections(|conn, role| ..)`** applies anything else rusqlite sets per connection (a virtual table module of `vtab`, `csvtab`, `array` or `series`, a setting this crate does not wrap) to every connection, as `on_connection_open` does at open. On the writer it runs at once, even inside an open transaction, so it must change settings only. A failure on a reader is that reader's next error.
 - **`writer_connection(|conn| ..)`** runs a closure on the writer outside any transaction but the calling thread's own, for the rest of `&mut Connection`.
 - **Transaction guards** are sessions: they hold the writer until they end, every other write waits for them, and they are rolled back after `idle_transaction_timeout` unused. They start with `BEGIN DEFERRED` as rusqlite's do; the writer is the only connection that writes, so the kinds differ only in when its lock is taken. Their methods are `execute`, `execute_batch`, `execute_insert`, `query_row`, `query_map`, `query_records`, `query_one`, `savepoint`, `commit`, `rollback`, `finish` and the drop behavior. They may be used from any thread.
-- **`last_insert_rowid` and `changes`** are per thread: what the writer connection reported after the calling thread's last synchronous write through `execute`, `execute_batch`, `execute_many`, `transaction` or a session (the `*_async` methods are not counted, nor is a write through `query_*`, which has `RETURNING` for that). `changes` is 0 after a `transaction` closure.
+- **`last_insert_rowid` and `changes`** are per thread: what the writer connection reported after the calling thread's last synchronous write, through `execute`, `execute_batch`, `execute_many`, a `query_*` call that writes (`INSERT ... RETURNING`), a `transaction` closure (its last statement's rows) or a session. The `*_async` methods are not counted.
 
 ### Checklist when adding it to a project
 
@@ -306,12 +315,28 @@ Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`. `open`
 | `busy_timeout` | 5 s | SQLite busy timeout on every connection; also bounds how long queued sessions wait. |
 | `idle_transaction_timeout` | 15 s | A transaction opened with `BEGIN` or `SAVEPOINT`, or a session, unused this long (from the end of its last statement) is rolled back; its thread then gets `TransactionAborted`, and the session's id is no longer valid. Every other write waits for it, so keep it short. More than 0, at most `i32::MAX` ms. |
 | `autocommit_mode` | `true` | Group-commit each drained batch (`false` also puts transaction closures into the batch; a batch ends when the queue is empty, at `max_batch`, or after 5 ms). |
+| `autobatch` | `true` | Whether the writes of different callers may share one transaction. `false` gives every write and `transaction` closure a transaction of its own: no caller's failure, or `COMMIT` inside a closure, decides another's outcome, at the cost of one commit per write. See [Batching](#batching-autobatch). `db.set_autobatch(bool)` changes it at run time. |
 | `writer_queue_size` | 1024 | The writer queue is `GkTreiberChannel` from `adaptif-gatotkaca-utils`: one sender per producing thread (created on its first write), FIFO per producer. The size is a bound **per producing thread** (about 261 KiB of preallocated slab per thread at 1024 messages (`GkSqliteMsg` is 248 bytes); lower it for many producer threads). |
 | `writer_pragmas` | WAL, `synchronous=NORMAL` | `GkSqlitePragmas`: typed `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint`, `journal_size_limit`, `foreign_keys`, `locking_mode`, `query_only`, plus validated `extra` name/value pairs. Values are validated because `PRAGMA` text cannot bind parameters. |
 | `reader_pragmas` | `query_only`, 256 MB mmap, 64 MB cache | `GkSqlitePragmas::reader_low_memory()` for small footprints. |
 | `writer_thread` | `sqlite-writer-0` | `GkThreadOptions`: name prefix, stack size, `on_start`/`on_stop` hooks (pin cores there; the crate has no affinity dependency). |
 | `on_connection_open` | none | Runs on every new writer and reader connection after its pragmas. |
 | `spin` | `GkSpinOptions::ON` | `GkSpinOptions { writer, callers }`: whether the writer thread waits awake for the next write, and a blocked caller for its reply, a few microseconds before sleeping. `GkSpinOptions::OFF` (or `writer_spin(false)`, `caller_spin(false)`) sleeps at once, for battery-powered or CPU-limited hosts. See [Spinning off](#spinning-off). |
+
+### Batching (`autobatch`)
+
+The writer commits the writes waiting in its queue together: one transaction, one `COMMIT`, one sync of the WAL for many writes. That is where most of the write throughput under concurrency comes from (see [Benchmarks](#benchmarks)). `autobatch` (on by default) says whether it may.
+
+**With batching on**, writes in one batch share a fate:
+
+- A failure that ends the transaction fails every write in it: SQLite's own rollback (`INSERT OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk), a commit hook that says no, a `COMMIT` that fails. Each caller gets the error, and none of the batch is kept. A write that fails on its own (a constraint, say) is undone alone, through a savepoint, and the others are kept.
+- Outside autocommit mode (`autocommit_mode = false`), a `transaction` closure joins the batch too. A closure that ends the transaction itself (`COMMIT`, `END`, `ROLLBACK` run on its connection) then fails the other writes of its batch, whether they were kept or not: the writer cannot tell afterwards which statement ended it. Don't end the closure's transaction: return `Ok` or `Err`. In autocommit mode a closure has a transaction of its own, and this cannot happen.
+
+**With batching off** (`GkSqliteConfig::builder().autobatch(false)`, or `db.set_autobatch(false)`), every write and every closure has a transaction of its own, committed before the next one begins:
+
+- What one caller does never decides another's outcome.
+- A closure that ends its own transaction is answered as on a connection of its own: what it did stands, its commit is published (`last_committed`), and the call returns the closure's result.
+- The price is one `COMMIT` per write, and with `synchronous = FULL` one sync per write. A lone writer loses little: with nothing else queued, its write never shared a transaction anyway. Under many concurrent writers, expect throughput to fall toward that of writes run one after the other, which can be several times lower; measure with your own workload before turning it off in a write-heavy service.
 
 ### Pragmas
 
@@ -361,10 +386,11 @@ Reader connections are thread-local and opened on a thread's first read, so ever
 | `WriterDead` | the writer thread stopped |
 | `UseTransactionApi` | transaction control (`BEGIN`, `COMMIT`, ...) through a method that can't run it |
 | `TransactionAborted` | this thread's transaction was rolled back without its asking: idle longer than `idle_transaction_timeout`, or by SQLite |
-| `Panic(GkPanicError)` | something panicked or would have; the one-byte code says what (transaction closure, connection hook, future polled again, thread exiting) |
+| `Panic(GkPanicError)` | something panicked or would have; the one-byte code says what (transaction closure, connection hook, future polled again, thread exiting, writer start) |
 | `Timeout` | a wait exceeded its limit |
 | `NotAutocommit` | a `read` closure left its reader inside a transaction |
 | `InvalidInput(&str)` | bad input, such as an invalid config |
+| `JournalModeRefused { kept, requested }` | SQLite would not set the asked journal mode at open and kept `kept`: WAL on an in-memory database or a filesystem without shared memory. The message says why and what to set; see [In-memory databases cannot use WAL](#in-memory-databases-cannot-use-wal) |
 
 A write error is final for that statement: the crate does not retry it, and neither should your code. The reader path never retries on its own either. Reads have no side effects, so you can retry them yourself if you want.
 
@@ -374,6 +400,7 @@ A write error is final for that statement: the crate does not retry it, and neit
 
 `GkSqliteDb` exposes runtime controls:
 - `db.set_autocommit_mode(bool)`: Toggle between Autocommit batching and Non-autocommit batching.
+- `db.set_autobatch(bool)`: Let the writes of different callers share a transaction, or give each its own. See [Batching](#batching-autobatch).
 - `db.checkpoint()`: Triggers a passive WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE);`). It waits, up to `busy_timeout`, for an open transaction or session to end; from the thread that holds the transaction it is `InvalidInput`.
 - `GkSqliteDb::close(&mut db)`: closes the calling thread's reader connection and, when this is the only remaining handle, runs the queued writes and stops the writer thread (`WriterDead` if it had panicked). Dropping the last handle does the same without the result. With a session open, it is rolled back and the writes behind it fail. Other threads' readers close when their threads exit.
 

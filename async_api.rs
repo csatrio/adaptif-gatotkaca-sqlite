@@ -6,7 +6,7 @@
 // ============================================================================
 
 use crate::{
-    GkCallerId, GkPanicError, GkParams, GkSqlText, GkSqliteDb, GkSqliteRowRecord,
+    GkPanicError, GkParams, GkSqlText, GkSqliteDb, GkSqliteRowRecord, GkSqliteRows,
     GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
     reader,
@@ -30,6 +30,11 @@ enum GkFutureState<T> {
     Ready(Option<Result<T, GkSqliteErrorEnum>>),
     /// Waiting for the writer thread.
     Pending(GkReplyReceiver<Result<T, GkSqliteErrorEnum>>),
+    /// Waiting for rows from the writer thread, which become the result.
+    Rows(
+        GkReplyReceiver<Result<GkSqliteRows, GkSqliteErrorEnum>>,
+        fn(GkSqliteRows) -> T,
+    ),
 }
 
 /// Result of an `*_async` call: a plain `std::future::Future` driven by `std::task::Waker`, so any executor that
@@ -61,6 +66,19 @@ impl<T: Send> GkSqliteFuture<T> {
             Err(e) => Self::ready(Err(e)),
         }
     }
+
+    /// The future of a statement sent to the writer thread, whose rows `rows` makes the result.
+    fn from_rows(
+        sent: Result<GkReplyReceiver<Result<GkSqliteRows, GkSqliteErrorEnum>>, GkSqliteErrorEnum>,
+        rows: fn(GkSqliteRows) -> T,
+    ) -> Self {
+        match sent {
+            Ok(rx) => Self {
+                state: GkFutureState::Rows(rx, rows),
+            },
+            Err(e) => Self::ready(Err(e)),
+        }
+    }
 }
 
 impl<T: Send> Future for GkSqliteFuture<T> {
@@ -77,6 +95,16 @@ impl<T: Send> Future for GkSqliteFuture<T> {
                 let reply = std::task::ready!(Pin::new(rx).poll(cx));
                 *state = GkFutureState::Ready(None);
                 Poll::Ready(reply.unwrap_or(Err(GkSqliteErrorEnum::WriterDead)))
+            }
+            GkFutureState::Rows(rx, rows) => {
+                let rows = *rows;
+                let reply = std::task::ready!(Pin::new(rx).poll(cx));
+                *state = GkFutureState::Ready(None);
+                Poll::Ready(
+                    reply
+                        .unwrap_or(Err(GkSqliteErrorEnum::WriterDead))
+                        .map(rows),
+                )
             }
         }
     }
@@ -125,7 +153,7 @@ impl GkSqliteDb {
             return GkSqliteFuture::ready(self.execute_on_reader(&sql, &params));
         }
         let cmd = GkSqliteWriteCommand::Execute { sql, params };
-        let caller = GkCallerId::current();
+        let caller = self.caller();
         GkSqliteFuture::from_writer(self.writer.submit(|reply| GkSqliteMsg::Write {
             caller,
             cmd,
@@ -205,12 +233,12 @@ impl GkSqliteDb {
             return self.read(|conn| records_from_conn(conn, &sql, &params));
         }
         let cmd = GkSqliteReadCommand::QueryAll { sql, params };
-        let caller = GkCallerId::current();
-        GkSqliteFuture::from_writer(self.writer.submit(|reply| GkSqliteMsg::ReadFallback {
-            caller,
-            cmd,
-            reply,
-        }))
+        let caller = self.caller();
+        GkSqliteFuture::from_rows(
+            self.writer
+                .submit(|reply| GkSqliteMsg::ReadFallback { caller, cmd, reply }),
+            |rows| rows.records,
+        )
     }
 
     fn require_readonly(&self, sql: &str) -> Result<(), GkSqliteErrorEnum> {

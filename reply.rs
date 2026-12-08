@@ -9,7 +9,7 @@
 // ============================================================================
 
 use crate::spin::wait_for_reply;
-use crate::{GkSqliteErrorEnum, GkSqliteRowRecord, GkSqliteWriteOutcome};
+use crate::{GkSqliteErrorEnum, GkSqliteRowRecord, GkSqliteRows, GkSqliteWriteOutcome};
 use adaptif_gatotkaca_utils::{
     GkOneshotPool, GkOneshotReceiver, GkOneshotSender, GkTaskThreadWaiter, GkTreiberChannelError,
     GkTreiberPoolConfig, gk_oneshot,
@@ -258,6 +258,7 @@ macro_rules! pooled_replies {
 pooled_replies!(
     Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>,
     Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum>,
+    Result<GkSqliteRows, GkSqliteErrorEnum>,
     Result<u64, GkSqliteErrorEnum>,
     Result<(), GkSqliteErrorEnum>,
 );
