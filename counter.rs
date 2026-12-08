@@ -71,11 +71,23 @@ macro_rules! integer_values {
 
 integer_values!(bool, i8, i16, i32, i64, isize, u8, u16, u32);
 
-impl From<usize> for GkSqliteValue {
-    fn from(v: usize) -> Self {
-        Self::Integer(v as i64)
-    }
+/// The unsigned integers that may not fit in SQLite's `i64`. One that does not is an error, as rusqlite's
+/// `fallible_uint` feature makes it, instead of a negative number.
+macro_rules! fallible_integer_values {
+    ($($int:ty),+) => {$(
+        impl TryFrom<$int> for GkSqliteValue {
+            type Error = rusqlite::Error;
+
+            fn try_from(v: $int) -> Result<Self, Self::Error> {
+                i64::try_from(v)
+                    .map(Self::Integer)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+            }
+        }
+    )+};
 }
+
+fallible_integer_values!(u64, usize);
 
 impl From<f64> for GkSqliteValue {
     fn from(v: f64) -> Self {

@@ -14,7 +14,7 @@ use crate::{
     queue::{GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx, writer_queue},
     router::{
         GkTxnVerb, batch_may_create_private_schema, changes_by_text, creates_private_schema,
-        is_explicit_transaction_sql, is_pragma, needs_autocommit, transaction_verb,
+        is_explicit_transaction_sql, needs_autocommit, reads_writer_setting, transaction_verb,
     },
     spin::{WRITER_WINDOW, wait_awake},
     sqltext::GkSqlText,
@@ -23,7 +23,7 @@ use crate::{
 use adaptif_gatotkaca_utils::GkRefCounted;
 use rusqlite::{
     Batch, CachedStatement, Connection, OpenFlags, Row, Statement,
-    fallible_iterator::FallibleIterator, types::ValueRef,
+    fallible_iterator::FallibleIterator,
 };
 use smallvec::SmallVec;
 use std::{
@@ -127,6 +127,9 @@ impl GkCallerId {
                 .unwrap_or_else(|_| NEXT.fetch_add(1, Ordering::Relaxed)),
         )
     }
+
+    /// No thread: work that comes from no caller. It never holds a transaction.
+    pub(crate) const NOBODY: Self = Self(0);
 }
 
 /// Who holds the writer while a transaction is open.
@@ -146,6 +149,8 @@ enum GkJob {
     Closure(GkTransactionBody, GkWriteReply),
     /// A statement that returns rows (`INSERT ... RETURNING`, a read inside a transaction, some `PRAGMA`s).
     Rows(GkSqliteReadCommand, GkRowsReply),
+    /// A checkpoint, which cannot run inside a transaction.
+    Checkpoint(Option<GkReplySender<Result<u64, GkSqliteErrorEnum>>>),
 }
 
 impl GkJob {
@@ -158,6 +163,11 @@ impl GkJob {
                 reply.send(Err(error));
             }
             Self::Rows(_, reply) => reply.send(Err(error)),
+            Self::Checkpoint(reply) => {
+                if let Some(reply) = reply {
+                    reply.send(Err(error));
+                }
+            }
         }
     }
 
@@ -211,8 +221,6 @@ fn discard(body: GkTransactionBody) {
     }
 }
 
-/// A session left idle this long is rolled back. A session is a plain id, so nothing else ends one its owner forgot.
-const SESSION_IDLE_LIMIT: Duration = Duration::from_secs(15);
 /// Non-autocommit mode: a batch open this long is committed even though more writes are queued.
 const MAX_BATCH_AGE: Duration = Duration::from_millis(5);
 
@@ -339,6 +347,7 @@ impl GkSqliteWriterHandle {
         committed: GkRefCounted<GkSqliteCommitCounter>,
         options: GkConnectionOptions,
         thread_options: &GkThreadOptions,
+        idle_limit: Duration,
     ) -> Result<Self, GkSqliteErrorEnum> {
         let (sender, receiver) = writer_queue::<GkSqliteMsg>(queue)
             .map_err(|e| GkSqliteErrorEnum::InvalidInput(e.message()))?;
@@ -362,6 +371,7 @@ impl GkSqliteWriterHandle {
                     committed_clone,
                     flags_clone,
                     options,
+                    idle_limit,
                     ready_tx,
                 );
             })
@@ -450,7 +460,14 @@ impl GkSqliteWriterHandle {
         holder != 0 && holder == GkCallerId::current().0
     }
 
+    /// A passive WAL checkpoint. It waits, up to `busy_timeout`, for a transaction another thread holds to end.
     pub fn checkpoint(&self) -> Result<(), GkSqliteErrorEnum> {
+        // BRANCH: it would wait for the end of the caller's own transaction
+        if self.holds_transaction() {
+            return Err(GkSqliteErrorEnum::InvalidInput(
+                "this thread holds a transaction; end it before a checkpoint",
+            ));
+        }
         self.control(CTL_CHECKPOINT, 0)
     }
 
@@ -583,7 +600,7 @@ struct GkWriter {
     /// Jobs that arrived while someone else held the writer, with the time each was queued.
     pending_jobs: VecDeque<(GkCallerId, GkJob, Instant)>,
     pending_sessions: VecDeque<GkPendingSession>,
-    /// Who holds the writer, and when they last used it.
+    /// Who holds the writer, and when their last statement ended.
     lease: Option<(GkHolder, Instant)>,
     /// Writes waiting for the batch's COMMIT.
     acks: Vec<GkSqlitePendingAck>,
@@ -591,6 +608,8 @@ struct GkWriter {
     aborted: Vec<GkCallerId>,
     batch_start: Instant,
     busy_timeout: Duration,
+    /// A transaction or session unused this long is rolled back.
+    idle_limit: Duration,
     committed: GkRefCounted<GkSqliteCommitCounter>,
     /// The last sequence number handed out; ahead of `committed` while a transaction is open.
     seq: u64,
@@ -599,6 +618,9 @@ struct GkWriter {
     /// Writes taken into the open batch, failed ones included. 0: no batch is open.
     batch_len: usize,
     next_session_id: u64,
+    /// A caller has just taken the writer, and jobs it queued before may still wait. Later ones never queue: they run
+    /// at once, in its transaction.
+    holder_may_wait: bool,
 }
 
 impl GkWriter {
@@ -611,7 +633,10 @@ impl GkWriter {
         // BRANCH: the first write of a batch
         if self.batch_len == 0 {
             exec_cached(&self.conn, "BEGIN IMMEDIATE")?;
-            self.batch_start = Instant::now();
+            // Only read outside autocommit mode, whose batches have an age limit.
+            if !self.autocommit_mode() {
+                self.batch_start = Instant::now();
+            }
         }
         self.batch_len += 1;
         Ok(())
@@ -619,23 +644,18 @@ impl GkWriter {
 
     /// Runs the job now, or queues it behind the transaction someone else holds.
     fn dispatch(&mut self, caller: GkCallerId, job: GkJob) {
-        let Some((holder, used)) = &mut self.lease else {
+        let Some((holder, _)) = &self.lease else {
             return self.run_free(caller, job);
         };
         // BRANCH: part of the caller's own transaction
         if matches!(holder, GkHolder::Caller(id) if *id == caller) {
-            *used = Instant::now();
-            return self.run_held(job);
+            self.run_held(job);
+            return self.mark_used();
         }
-        let session = matches!(holder, GkHolder::Session(_));
         match &job {
-            // BRANCH: reading a PRAGMA joins nothing and shows nothing uncommitted. Any other read waits its turn: here
-            // it would see the holder's uncommitted rows.
-            GkJob::Rows(cmd, _) if is_pragma(sql_of(cmd)) && !self.writes(cmd) => {
-                self.run_free(caller, job)
-            }
-            // BRANCH: a closure cannot wait behind a session, which its own thread may be holding
-            GkJob::Closure(..) if session => job.fail(GkSqliteErrorEnum::Timeout),
+            // BRANCH: reading a setting of the connection joins nothing and shows nothing uncommitted. Any other read
+            // waits its turn: here it would see the holder's uncommitted rows.
+            GkJob::Rows(cmd, _) if reads_writer_setting(sql_of(cmd)) => self.run_free(caller, job),
             _ => self.pending_jobs.push_back((caller, job, Instant::now())),
         }
     }
@@ -660,7 +680,18 @@ impl GkWriter {
             GkJob::Rows(cmd, reply) => {
                 // It runs outside a batch, after the writes queued before it are committed.
                 self.flush();
-                reply.send(execute_read_command(&self.conn, cmd));
+                let writes = self.writes(&cmd);
+                let result = execute_read_command(&self.conn, cmd);
+                // BRANCH: a write on its own (`INSERT ... RETURNING`) committed when it finished
+                if writes && result.is_ok() && self.conn.is_autocommit() {
+                    self.seq += 1;
+                    self.committed.store(self.seq, Ordering::Release);
+                }
+                reply.send(result);
+            }
+            GkJob::Checkpoint(reply) => {
+                self.flush();
+                self.control(CTL_CHECKPOINT, 0, reply);
             }
         }
     }
@@ -750,6 +781,8 @@ impl GkWriter {
                 self.end_if_closed(result.is_err());
                 reply.send(result);
             }
+            // Not sent by a holder (`checkpoint` refuses to be): SQLite reports what it makes of it.
+            GkJob::Checkpoint(reply) => self.control(CTL_CHECKPOINT, 0, reply),
         }
     }
 
@@ -927,7 +960,16 @@ impl GkWriter {
             Some(GkHolder::Caller(id)) => id.0,
             _ => 0,
         };
+        self.holder_may_wait = caller != 0;
         self.flags.holder.store(caller, Ordering::Release);
+    }
+
+    /// The held transaction is idle from now on: from the end of its last statement, so that a long one is not
+    /// taken for idleness.
+    fn mark_used(&mut self) {
+        if let Some((_, used)) = &mut self.lease {
+            *used = Instant::now();
+        }
     }
 
     /// Ends the lease, undoing what is still open. `lost`: its holder did not ask for that.
@@ -987,44 +1029,40 @@ impl GkWriter {
         }
     }
 
-    /// The thread holding a transaction, whose own queued jobs belong to it and do not expire.
-    fn holding_caller(&self) -> Option<GkCallerId> {
-        match self.lease {
-            Some((GkHolder::Caller(caller), _)) => Some(caller),
-            _ => None,
-        }
+    /// Whether what was queued at `queued_at` has waited `busy_timeout` by `now`.
+    fn expired(&self, queued_at: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(queued_at) >= self.busy_timeout
     }
 
-    /// Answers what has waited behind the held transaction for `busy_timeout`. Both queues are in arrival order.
-    fn expire_pending(&mut self) {
-        let limit = self.busy_timeout;
-        while let Some((_, reply, _)) = self
-            .pending_sessions
-            .pop_front_if(|(_, _, queued_at)| queued_at.elapsed() >= limit)
-        {
+    /// Answers what has waited behind the held transaction for `busy_timeout` by `now`. Both queues are in arrival
+    /// order, so only their fronts are looked at, and nothing reads the clock.
+    fn expire_pending(&mut self, now: Instant) {
+        while let Some((_, reply, _)) = self.pending_sessions.pop_front_if(|(_, _, queued_at)| {
+            now.saturating_duration_since(*queued_at) >= self.busy_timeout
+        }) {
             reply.send(Err(GkSqliteErrorEnum::Timeout));
         }
-        let holder = self.holding_caller();
-        while let Some((_, job, _)) = self.pending_jobs.pop_front_if(|(caller, _, queued_at)| {
-            Some(*caller) != holder && queued_at.elapsed() >= limit
+        // The holder has no jobs here: `drain_pending` has taken them.
+        while let Some((_, job, _)) = self.pending_jobs.pop_front_if(|(_, _, queued_at)| {
+            now.saturating_duration_since(*queued_at) >= self.busy_timeout
         }) {
             job.fail(GkSqliteErrorEnum::Timeout);
         }
     }
 
-    /// How long the writer may sleep while a transaction last used at `used` is open: until it is idle too long, or
-    /// until the oldest of what waits for it has waited too long.
-    fn sleep_limit(&self, used: Instant) -> Duration {
-        let idle = SESSION_IDLE_LIMIT.saturating_sub(used.elapsed());
-        let holder = self.holding_caller();
+    /// How long the writer may sleep, from `now`, while a transaction last used at `used` is open: until it is idle
+    /// too long, or until the oldest of what waits for it has waited too long.
+    fn sleep_limit(&self, used: Instant, now: Instant) -> Duration {
+        let idle = self
+            .idle_limit
+            .saturating_sub(now.saturating_duration_since(used));
         let session = self.pending_sessions.front().map(|(_, _, at)| *at);
-        let job = self
-            .pending_jobs
-            .iter()
-            .find(|(caller, _, _)| Some(*caller) != holder)
-            .map(|(_, _, at)| *at);
+        let job = self.pending_jobs.front().map(|(_, _, at)| *at);
         session.into_iter().chain(job).min().map_or(idle, |at| {
-            idle.min(self.busy_timeout.saturating_sub(at.elapsed()))
+            idle.min(
+                self.busy_timeout
+                    .saturating_sub(now.saturating_duration_since(at)),
+            )
         })
     }
 
@@ -1036,7 +1074,7 @@ impl GkWriter {
                 && let Some((id, reply, queued_at)) = self.pending_sessions.pop_front()
             {
                 // BRANCH: expired, or started (a session that fails to start leaves the writer free)
-                if queued_at.elapsed() > self.busy_timeout {
+                if self.expired(queued_at, Instant::now()) {
                     reply.send(Err(GkSqliteErrorEnum::Timeout));
                 } else {
                     self.start_session(id, reply);
@@ -1045,10 +1083,17 @@ impl GkWriter {
             }
             let next = match self.lease {
                 None => Some(0),
-                Some((GkHolder::Caller(holder), _)) => self
-                    .pending_jobs
-                    .iter()
-                    .position(|(caller, _, _)| *caller == holder),
+                // BRANCH: only a caller that has just taken the writer can have jobs here; once they are taken, there
+                // is nothing to look for
+                Some((GkHolder::Caller(_), _)) if !self.holder_may_wait => None,
+                Some((GkHolder::Caller(holder), _)) => {
+                    let index = self
+                        .pending_jobs
+                        .iter()
+                        .position(|(caller, _, _)| *caller == holder);
+                    self.holder_may_wait = index.is_some();
+                    index
+                }
                 Some((GkHolder::Session(_), _)) => None,
             };
             let Some((caller, job, queued_at)) =
@@ -1057,7 +1102,7 @@ impl GkWriter {
                 return;
             };
             // A holder's own jobs do not expire: they belong to a transaction that has started.
-            if self.lease.is_none() && queued_at.elapsed() > self.busy_timeout {
+            if self.lease.is_none() && self.expired(queued_at, Instant::now()) {
                 job.fail(GkSqliteErrorEnum::Timeout);
             } else {
                 self.dispatch(caller, job);
@@ -1080,15 +1125,9 @@ impl GkWriter {
             .map_or(true, |statement| !statement.readonly())
     }
 
-    /// Whether session `id` holds the writer; marks it as used if so.
-    fn touch_session(&mut self, id: u64) -> bool {
-        match &mut self.lease {
-            Some((GkHolder::Session(active), used)) if *active == id => {
-                *used = Instant::now();
-                true
-            }
-            _ => false,
-        }
+    /// Whether session `id` holds the writer.
+    fn holds_session(&self, id: u64) -> bool {
+        matches!(self.lease, Some((GkHolder::Session(active), _)) if active == id)
     }
 
     /// Runs a statement of session `id` and replies. If the session's transaction is gone afterwards (it was
@@ -1101,18 +1140,19 @@ impl GkWriter {
         run: impl FnOnce(&mut Self) -> Result<T, GkSqliteErrorEnum>,
     ) {
         // BRANCH: not the active session
-        if !self.touch_session(id) {
+        if !self.holds_session(id) {
             reply.send(Err(invalid_session()));
             return;
         }
         let result = run(self);
         self.end_if_closed(false);
+        self.mark_used();
         reply.send(result);
     }
 
     fn end_session(&mut self, id: u64, commit: bool, reply: Option<GkWriteReply>) {
         // BRANCH: not the active session
-        if !self.touch_session(id) {
+        if !self.holds_session(id) {
             if let Some(r) = reply {
                 r.send(Err(invalid_session()));
             }
@@ -1199,6 +1239,7 @@ fn run_writer_loop(
     committed: GkRefCounted<GkSqliteCommitCounter>,
     flags: GkRefCounted<GkWriterFlags>,
     options: GkConnectionOptions,
+    idle_limit: Duration,
     ready_tx: GkReplySender<Result<(), GkSqliteErrorEnum>>,
 ) {
     let busy_timeout = options.busy_timeout;
@@ -1224,6 +1265,7 @@ fn run_writer_loop(
         committed,
         flags,
         busy_timeout,
+        idle_limit,
         max_batch: 64,
         acks: Vec::with_capacity(64),
         batch_len: 0,
@@ -1231,30 +1273,28 @@ fn run_writer_loop(
         lease: None,
         aborted: Vec::new(),
         next_session_id: 1,
+        holder_may_wait: false,
         pending_sessions: VecDeque::new(),
         pending_jobs: VecDeque::new(),
     };
 
     loop {
-        // BRANCH: what waits behind a transaction is answered in time, however long that stays busy
-        if writer.lease.is_some() {
-            writer.expire_pending();
-        }
-        // BRANCH: an idle transaction is rolled back, however busy the queue is
-        if let Some((holder, used)) = writer.lease
-            && used.elapsed() >= SESSION_IDLE_LIMIT
-        {
-            let who = match holder {
-                GkHolder::Session(_) => "session",
-                GkHolder::Caller(_) => "transaction",
-            };
-            log::warn!(
-                "SQLite {who} was idle for {:?}; rolling back",
-                used.elapsed()
-            );
-            writer.release(true);
-            writer.drain_pending();
-            continue;
+        // BRANCH: a transaction is open: what waits behind it is answered in time, and it is rolled back once idle,
+        // however busy the queue is. One look at the clock serves both; with no transaction, nothing is timed.
+        if let Some((holder, used)) = writer.lease {
+            let now = Instant::now();
+            writer.expire_pending(now);
+            let idle = now.saturating_duration_since(used);
+            if idle >= writer.idle_limit {
+                let who = match holder {
+                    GkHolder::Session(_) => "session",
+                    GkHolder::Caller(_) => "transaction",
+                };
+                log::warn!("SQLite {who} was idle for {idle:?}; rolling back");
+                writer.release(true);
+                writer.drain_pending();
+                continue;
+            }
         }
 
         let msg = match receiver.try_recv() {
@@ -1270,7 +1310,9 @@ fn run_writer_loop(
                 ) {
                     (Some(msg), _) => Ok(msg),
                     // BRANCH: wake up in time to roll an idle transaction back, or to answer what waits behind it
-                    (None, Some((_, used))) => receiver.recv_timeout(writer.sleep_limit(used)),
+                    (None, Some((_, used))) => {
+                        receiver.recv_timeout(writer.sleep_limit(used, Instant::now()))
+                    }
                     (None, None) => receiver.recv(),
                 };
                 match received {
@@ -1337,24 +1379,23 @@ fn run_writer_loop(
                 commit,
                 reply,
             } => writer.end_session(session_id, commit, reply),
-            GkSqliteMsg::Control { cmd, arg, reply } => {
-                // BRANCH: shutdown rolls an open transaction back and exits; other controls wait for it to end
-                if writer.lease.is_some() {
-                    if cmd == CTL_SHUTDOWN {
-                        // What waits behind the transaction fails with it, so there is nothing left to run.
-                        writer.release(false);
-                        writer.control(cmd, arg, reply);
-                        break;
-                    }
-                    if let Some(r) = reply {
-                        r.send(Err(GkSqliteErrorEnum::Timeout));
-                    }
-                    continue;
+            GkSqliteMsg::Control { cmd, arg, reply } => match cmd {
+                // BRANCH: shutdown rolls an open transaction back and exits. What waits behind the transaction fails
+                // with it, so there is nothing left to run.
+                CTL_SHUTDOWN if writer.lease.is_some() => {
+                    writer.release(false);
+                    writer.control(cmd, arg, reply);
+                    break;
                 }
-                // Writes that other threads queued earlier can arrive after this message: run them, then stop.
-                closing |= cmd == CTL_SHUTDOWN;
-                writer.control(cmd, arg, reply);
-            }
+                // BRANCH: a checkpoint waits for an open transaction to end, as a write does. The other controls only
+                // read or set the writer's flags.
+                CTL_CHECKPOINT => writer.dispatch(GkCallerId::NOBODY, GkJob::Checkpoint(reply)),
+                _ => {
+                    // Writes that other threads queued earlier can arrive after this message: run them, then stop.
+                    closing |= cmd == CTL_SHUTDOWN;
+                    writer.control(cmd, arg, reply);
+                }
+            },
         }
 
         writer.drain_pending();
@@ -1402,21 +1443,13 @@ fn run_statement(
         return Ok((rows, conn.last_insert_rowid()));
     }
     let mut rows = stmt.query(bound)?;
-    let mut returned_id = None;
     let mut count = 0usize;
-    while let Some(row) = rows.next()? {
-        if count == 0
-            && let Ok(ValueRef::Integer(i)) = row.get_ref(0)
-        {
-            returned_id = Some(i);
-        }
+    while rows.next()?.is_some() {
         count += 1;
     }
-    // Read after stepping: before it, this is the rowid of an earlier insert.
-    Ok((
-        count,
-        returned_id.unwrap_or_else(|| conn.last_insert_rowid()),
-    ))
+    // Read after stepping: before it, this is the rowid of an earlier insert. What the statement returns is not
+    // looked at: its first column need not be the rowid.
+    Ok((count, conn.last_insert_rowid()))
 }
 
 /// Runs a command inside a transaction the writer opened around it, where transaction control is refused.

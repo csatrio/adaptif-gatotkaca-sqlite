@@ -15,7 +15,12 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
 - The minimum Rust version is 1.93 (was 1.89).
 - `rusqlite`, which the crate re-exports, is `>=0.43` with no upper bound (was `0.42`): the latest release is used.
 - `GkSqliteParams` has a second, private field for parameter names: build it with a conversion or `new`, not `GkSqliteParams(..)`.
-- `execute_insert` and `session_execute_insert` return `StatementChangedRows(0)` when nothing was inserted. Before, they returned the rowid of an earlier insert, possibly another caller's.
+- `execute_insert` and `session_execute_insert` return `StatementChangedRows(n)` unless exactly one row was inserted, as rusqlite's `Statement::insert` does. Before, an insert of no row returned the rowid of an earlier insert, possibly another caller's, and an insert of several rows the last rowid.
+- `usize` and `u64` convert to `GkSqliteValue` with `TryFrom`, which fails with `ToSqlConversionFailure` above `i64::MAX`. `From<usize>` is gone: it stored such a value as a negative number. Write `GkSqliteValue::try_from(n)?` where `gk_params![n]` took a `usize`.
+- A `transaction` closure sent while a session is open waits for it, up to `busy_timeout`, like any write. Before, it failed with `Timeout` at once, without waiting.
+- `checkpoint` waits, up to `busy_timeout`, for a transaction or session another caller holds, instead of failing with `Timeout` at once. From the thread that holds the transaction it is `InvalidInput`. `set_autocommit_mode` takes effect while a transaction is open instead of failing with `Timeout`.
+- `GkSqliteWriterHandle::new` takes the idle transaction timeout as a last argument.
+- `PRAGMA user_version` is read on the calling thread's reader, as other values kept in the database are.
 - `PRAGMA` statements that set or do something, and reads of the writer's own settings (`foreign_keys` among them), run on the writer. `query_row_async` and `query_map_async` refuse them.
 - `open` rejects an empty path and private in-memory URIs: every connection got a database of its own.
 - `GkThreadOptions::on_start` / `on_stop` take the closure itself instead of an `Arc` of it, and `thread_options::GkThreadHook` is gone.
@@ -44,6 +49,7 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
 ### Added
 - Named parameters (`GkSqliteParams::named`, `gk_named_params!`), `gk_params!`, tuples of up to 16 values, and conversions from `bool`, the smaller integers, `f32`, `&[u8]`, `Cow<str>`, `Box<str>` and `rusqlite::types::Value`. `GkSqliteValue::from_to_sql` takes anything rusqlite can bind.
 - `GkOptionalExtension`: `.optional()` on a query result.
+- `GkSqliteConfig::idle_transaction_timeout` (builder: `idle_transaction_timeout`), 15 s by default: how long a transaction opened with `BEGIN` or `SAVEPOINT`, or a session, may go unused before the writer rolls it back. It was a fixed 15 s.
 - `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT` and `RELEASE` work through `execute`, `execute_batch`, `execute_async` and the `session_execute` methods, with SQLite's meaning. A transaction opened this way belongs to the thread that opened it; `GkSqliteDb::in_transaction` tells whether the calling thread holds one.
 - A panic in a `transaction` closure or in the `on_connection_open` hook is caught and returned as `Panic(GkPanicError)`, a one-byte code. A panicking closure no longer stops the writer. (Under `panic = "abort"` the process still ends.)
 - Polling a completed `GkSqliteFuture` returns `Panic(GkPanicError::FUTURE_POLLED_AGAIN)`, and a call from a thread-local destructor returns `Panic(GkPanicError::THREAD_EXITING)`, instead of panicking. A writer thread name with a NUL byte is an error.
@@ -58,6 +64,11 @@ The crate now has one thread of its own, the writer, fed by a `GkTreiberChannel`
 - `execute_many` checks and looks up its statement once instead of once per row.
 
 ### Fixed
+- A transaction or session was rolled back as idle right after a statement in it that ran longer than the idle limit: idle time counted from the start of its last statement instead of the end.
+- The writer no longer scans the queue of waiting writes after every statement of a transaction opened with `BEGIN`, and looks at the clock once per message while a transaction is open (not at all otherwise).
+- The `last_insert_rowid` of a write with `RETURNING` was its first returned column whenever that was an integer: `RETURNING length(name)` reported the length.
+- Another thread reading `PRAGMA user_version` saw a value an open transaction or session had set and not committed.
+- A write through `query_row`, `query_map` or `query_records` (`INSERT ... RETURNING`) left `last_committed` behind.
 - `VACUUM`, `PRAGMA journal_mode`, `PRAGMA synchronous` and `PRAGMA wal_checkpoint` failed, because they ran inside the writer's transaction.
 - `PRAGMA foreign_keys = OFF` did nothing, and `PRAGMA recursive_triggers = ON` and other settings changed a reader instead of the writer. All reported success. Classifying a batch could also turn off a reader's `query_only`.
 - `ATTACH` attached the database to one reader only, and temporary tables could not be written or read.

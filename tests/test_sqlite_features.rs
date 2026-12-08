@@ -395,6 +395,7 @@ fn closures_given_to_the_database_are_freed() {
         .writer_thread(GkThreadOptions::default().on_start(move |_| {
             let _ = &start;
         }))
+        .busy_timeout(Duration::from_millis(200))
         .build()
         .unwrap();
     let (_dir, db) = open_with(config);
@@ -404,7 +405,8 @@ fn closures_given_to_the_database_are_freed() {
         Ok(())
     })
     .unwrap();
-    // The writer refuses a transaction while a session is open, and never runs it.
+    // A transaction waits behind a session like any write. This thread holds the session, so it times out, and the
+    // body never runs.
     let session = db.begin_session().unwrap();
     let outcome = db.transaction(move |_| {
         let _ = &refused;
@@ -802,11 +804,23 @@ fn a_transaction_the_writer_lost_does_not_carry_on_in_autocommit() {
 
 #[test]
 fn an_idle_transaction_is_rolled_back_and_its_thread_is_told() {
-    let (_dir, db) = open_seeded();
+    let config = GkSqliteConfig::builder()
+        .idle_transaction_timeout(Duration::from_millis(300))
+        .build()
+        .unwrap();
+    let (_dir, db) = open_with(config);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
     run(&db, "BEGIN").unwrap();
     run(&db, "INSERT INTO t VALUES (2)").unwrap();
-    // The writer's idle limit is 15 s.
-    thread::sleep(Duration::from_millis(15_500));
+    // In use, it stays: the limit counts from the last statement.
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(150));
+        run(&db, "SELECT 1").unwrap();
+    }
+    assert!(db.in_transaction());
+    thread::sleep(Duration::from_millis(500));
     assert!(!db.in_transaction());
     assert!(matches!(
         run(&db, "INSERT INTO t VALUES (3)"),
@@ -814,6 +828,68 @@ fn an_idle_transaction_is_rolled_back_and_its_thread_is_told() {
     ));
     run(&db, "ROLLBACK").unwrap();
     assert_eq!(ids(&db), [1]);
+}
+
+#[test]
+fn a_long_statement_is_not_idleness() {
+    let idle = Duration::from_millis(200);
+    let config = GkSqliteConfig::builder()
+        .idle_transaction_timeout(idle)
+        .build()
+        .unwrap();
+    let (_dir, db) = open_with(config);
+    let count = |n: i64| {
+        db.query_row(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?1) SELECT count(*) FROM c",
+            (n,),
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    // A statement that runs well past the limit, measured on a reader.
+    let mut n = 100_000;
+    loop {
+        let start = std::time::Instant::now();
+        count(n);
+        if start.elapsed() > idle * 2 {
+            break;
+        }
+        n *= 2;
+    }
+    run(&db, "BEGIN").unwrap();
+    // On the writer, inside the transaction, which is in use all along.
+    assert_eq!(count(n), n);
+    assert!(db.in_transaction());
+    run(&db, "COMMIT").unwrap();
+    let session = db.begin_session().unwrap();
+    db.session_query_row(
+        session,
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?1) SELECT count(*) FROM c",
+        (n,),
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap();
+    db.end_session(session, true).unwrap();
+}
+
+#[test]
+fn writes_queued_behind_a_session_join_the_transaction_queued_before_them() {
+    let (_dir, db) = open_seeded();
+    let session = db.begin_session().unwrap();
+    // All four wait behind the session, in the order sent.
+    let pending = [
+        db.execute_async("BEGIN", ()),
+        db.execute_async("INSERT INTO t VALUES (2)", ()),
+        db.execute_async("INSERT INTO t VALUES (3)", ()),
+        db.execute_async("COMMIT", ()),
+    ];
+    // Once it ends, BEGIN gives this thread the writer, and the rest run in its transaction.
+    db.end_session(session, true).unwrap();
+    for write in pending {
+        block_on(write).unwrap();
+    }
+    assert!(!db.in_transaction());
+    assert_eq!(committed_ids(&db), [1, 2, 3]);
 }
 
 #[test]
@@ -1036,6 +1112,35 @@ fn a_busy_timeout_sqlite_cannot_hold_is_rejected() {
         .busy_timeout(Duration::MAX)
         .build();
     assert!(matches!(built, Err(GkSqliteErrorEnum::InvalidInput(_))));
+}
+
+#[test]
+fn an_idle_transaction_timeout_must_be_usable() {
+    for timeout in [Duration::ZERO, Duration::MAX] {
+        let built = GkSqliteConfig::builder()
+            .idle_transaction_timeout(timeout)
+            .build();
+        assert!(
+            matches!(built, Err(GkSqliteErrorEnum::InvalidInput(_))),
+            "{timeout:?}"
+        );
+    }
+}
+
+#[test]
+fn a_transaction_waits_for_another_threads_session() {
+    let (_dir, db) = open_seeded();
+    let session = db.begin_session().unwrap();
+    db.session_execute(session, "INSERT INTO t VALUES (2)", ())
+        .unwrap();
+    thread::scope(|scope| {
+        let waiting = scope
+            .spawn(|| db.transaction(|conn| Ok(conn.execute("INSERT INTO t VALUES (3)", [])?)));
+        thread::sleep(Duration::from_millis(50));
+        db.end_session(session, true).unwrap();
+        assert_eq!(waiting.join().unwrap().unwrap(), 1);
+    });
+    assert_eq!(ids(&db), [1, 2, 3]);
 }
 
 // ==== Shutdown and memory databases ====

@@ -126,11 +126,11 @@ const ACTION_PRAGMAS: [&str; 4] = [
     "shrink_memory",
 ];
 
-/// PRAGMAs whose value is the writer connection's, so that reading them asks the writer too.
-const WRITER_PRAGMAS: [&str; 9] = [
+/// PRAGMAs whose value is a setting of the writer connection, so that reading them asks the writer too. A value kept in
+/// the database, such as `user_version`, is not one: a reader has the committed value.
+const WRITER_PRAGMAS: [&str; 8] = [
     "journal_mode",
     "synchronous",
-    "user_version",
     "foreign_keys",
     "recursive_triggers",
     "defer_foreign_keys",
@@ -259,9 +259,10 @@ pub(crate) fn changes_by_text(sql: &str) -> Option<bool> {
     starts_with_keyword(sql, &["ATTACH", "DETACH", "VACUUM"]).then_some(true)
 }
 
-/// Whether the statement is a PRAGMA.
-pub(crate) fn is_pragma(sql: &str) -> bool {
-    parse_pragma(sql).is_some()
+/// Whether the statement only reads a setting of the writer connection: it shows nothing of a transaction that is open
+/// on it.
+pub(crate) fn reads_writer_setting(sql: &str) -> bool {
+    parse_pragma(sql).is_some_and(|p| !p.has_value && p.is_one_of(&WRITER_PRAGMAS))
 }
 
 /// Whether the statement gives the writer connection something the readers will not have: an attached database or a
@@ -365,7 +366,11 @@ mod tests {
         assert!(!is_state_modifying_pragma("PRAGMA cache_size"));
         assert!(is_state_modifying_pragma("PRAGMA cache_size=1"));
         assert!(!needs_autocommit("PRAGMA user_version=1"));
-        assert!(!is_pragma("SELECT 'PRAGMA foreign_keys=0'"));
+        assert!(reads_writer_setting("PRAGMA main.synchronous"));
+        assert!(!reads_writer_setting("PRAGMA synchronous=OFF"));
+        // Kept in the database, where a transaction may have changed it.
+        assert!(!reads_writer_setting("PRAGMA user_version"));
+        assert!(!reads_writer_setting("SELECT 'PRAGMA foreign_keys'"));
     }
 
     #[test]

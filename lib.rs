@@ -114,6 +114,7 @@ impl GkSqliteDb {
             committed.clone(),
             config.writer_options(),
             &config.writer_thread,
+            config.idle_transaction_timeout,
         )?;
 
         if !config.autocommit_mode {

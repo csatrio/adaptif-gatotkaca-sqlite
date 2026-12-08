@@ -51,6 +51,17 @@ fn check_busy_timeout(timeout: Duration) -> Result<(), GkSqliteErrorEnum> {
     Ok(())
 }
 
+/// Zero would roll every transaction back before its first statement; the upper bound is `busy_timeout`'s, which keeps
+/// the writer's deadlines far from overflowing an `Instant`.
+fn check_idle_transaction_timeout(timeout: Duration) -> Result<(), GkSqliteErrorEnum> {
+    if timeout.is_zero() || timeout.as_millis() > i32::MAX as u128 {
+        return Err(GkSqliteErrorEnum::InvalidInput(
+            "idle_transaction_timeout must be more than 0 and at most i32::MAX milliseconds",
+        ));
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Connection Options Definition
 // ============================================================================
@@ -88,6 +99,9 @@ impl GkConnectionOptions {
 #[derive(Debug, Clone)]
 pub struct GkSqliteConfig {
     pub busy_timeout: Duration,
+    /// How long a transaction opened with `BEGIN` or `SAVEPOINT`, or a session, may go unused before the writer rolls
+    /// it back (default 15 s). Nothing else ends one whose owner forgot it, and every other write waits for it.
+    pub idle_transaction_timeout: Duration,
     /// Capacity of the writer queue (per producing thread).
     pub writer_queue_size: usize,
     pub autocommit_mode: bool,
@@ -105,6 +119,7 @@ impl Default for GkSqliteConfig {
     fn default() -> Self {
         Self {
             busy_timeout: Duration::from_secs(5),
+            idle_transaction_timeout: Duration::from_secs(15),
             writer_queue_size: 1024,
             autocommit_mode: true,
             writer_pragmas: GkSqlitePragmas::writer_default(),
@@ -156,6 +171,7 @@ impl GkSqliteConfig {
             ));
         }
         check_busy_timeout(self.busy_timeout)?;
+        check_idle_transaction_timeout(self.idle_transaction_timeout)?;
         self.writer_pragmas
             .validate()
             .map_err(|e| GkSqliteErrorEnum::InvalidInput(e.message()))?;
@@ -201,6 +217,11 @@ impl GkSqliteConfigBuilder {
 
     pub fn busy_timeout(mut self, v: Duration) -> Self {
         self.config.busy_timeout = v;
+        self
+    }
+
+    pub fn idle_transaction_timeout(mut self, v: Duration) -> Self {
+        self.config.idle_transaction_timeout = v;
         self
     }
 

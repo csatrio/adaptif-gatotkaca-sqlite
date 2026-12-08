@@ -459,4 +459,106 @@ fn an_insert_that_inserts_nothing_has_no_rowid() {
     let session = db.begin_session().unwrap();
     assert!(nothing(db.session_execute_insert(session, ignored, (1,))));
     db.end_session(session, true).unwrap();
+    // Nor does one of several rows: the rowid would name only the last.
+    assert!(matches!(
+        db.execute_insert("INSERT INTO other VALUES (1), (2)", ()),
+        Err(GkSqliteErrorEnum::SqliteError(
+            rusqlite::Error::StatementChangedRows(2)
+        ))
+    ));
+}
+
+#[test]
+fn a_returning_insert_reports_its_rowid_whatever_it_returns() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)");
+    let out = db
+        .execute(
+            "INSERT INTO t(name) VALUES ('seven') RETURNING length(name)",
+            (),
+        )
+        .unwrap();
+    assert_eq!((out.rows, out.last_insert_rowid), (1, 1));
+    let id = db
+        .execute_insert("INSERT INTO t(name) VALUES ('b') RETURNING 42", ())
+        .unwrap();
+    assert_eq!(id, 2);
+}
+
+#[test]
+fn a_write_on_the_read_path_is_counted_as_committed() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)");
+    let before = db.last_committed();
+    let rows = db
+        .query_records("INSERT INTO t(name) VALUES ('c') RETURNING id", ())
+        .unwrap();
+    assert_eq!(rows[0].values[0], GkSqliteValue::Integer(1));
+    assert!(db.last_committed() > before);
+}
+
+#[test]
+fn an_uncommitted_user_version_stays_in_its_transaction() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    let session = db.begin_session().unwrap();
+    db.session_execute(session, "PRAGMA user_version=7", ())
+        .unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| assert_eq!(int(db, "PRAGMA user_version"), 0));
+    });
+    db.end_session(session, true).unwrap();
+    assert_eq!(int(db, "PRAGMA user_version"), 7);
+    // The thread that holds a transaction reads its own value.
+    run(db, "BEGIN");
+    run(db, "PRAGMA user_version=8");
+    assert_eq!(int(db, "PRAGMA user_version"), 8);
+    run(db, "ROLLBACK");
+    assert_eq!(int(db, "PRAGMA user_version"), 7);
+}
+
+#[test]
+fn a_checkpoint_waits_for_another_transaction_to_end() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "CREATE TABLE t(a)");
+    let session = db.begin_session().unwrap();
+    db.session_execute(session, "INSERT INTO t VALUES (1)", ())
+        .unwrap();
+    // Setting a flag of the writer needs no wait.
+    db.set_autocommit_mode(true).unwrap();
+    thread::scope(|scope| {
+        let checkpoint = scope.spawn(|| db.checkpoint());
+        thread::sleep(Duration::from_millis(50));
+        db.end_session(session, true).unwrap();
+        checkpoint.join().unwrap().unwrap();
+    });
+    // The thread holding a transaction would wait for itself.
+    run(db, "BEGIN");
+    assert!(matches!(
+        db.checkpoint(),
+        Err(GkSqliteErrorEnum::InvalidInput(_))
+    ));
+    run(db, "COMMIT");
+    db.checkpoint().unwrap();
+}
+
+#[test]
+fn an_unsigned_value_beyond_i64_is_an_error_not_a_negative_number() {
+    let largest = u64::try_from(i64::MAX).unwrap();
+    assert_eq!(
+        GkSqliteValue::try_from(largest).unwrap(),
+        GkSqliteValue::Integer(i64::MAX)
+    );
+    assert!(matches!(
+        GkSqliteValue::try_from(largest + 1),
+        Err(rusqlite::Error::ToSqlConversionFailure(_))
+    ));
+    // A `usize` does not fit only where it is 64 bits wide.
+    assert_eq!(
+        GkSqliteValue::try_from(usize::MAX).is_err(),
+        usize::BITS == 64
+    );
 }

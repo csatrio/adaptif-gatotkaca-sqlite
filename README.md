@@ -110,7 +110,7 @@ Parameters accept:
 - `gk_named_params! { ":id": 1, ":name": "ann" }` to bind by name, as rusqlite's `named_params!`,
 - arrays, slices, `Vec<GkSqliteValue>` or anything collected into `GkSqliteParams`.
 
-Values convert from `bool`, the integer types up to `i64` and `u32` (and `isize`, `usize`), `f32`, `f64`, text (`&str`, `String`, `Cow<str>`, `Box<str>`), bytes (`Vec<u8>`, `&[u8]`, `&[u8; N]`), `rusqlite::types::Value` and `Option<T>` for a nullable one. For anything else rusqlite can bind, such as the types of its `chrono` or `uuid` features, use `GkSqliteValue::from_to_sql(&value)?`.
+Values convert from `bool`, the integer types up to `i64` and `u32` (and `isize`), `f32`, `f64`, text (`&str`, `String`, `Cow<str>`, `Box<str>`), bytes (`Vec<u8>`, `&[u8]`, `&[u8; N]`), `rusqlite::types::Value` and `Option<T>` for a nullable one. `u64` and `usize` convert with `GkSqliteValue::try_from(n)?`, which fails above `i64::MAX` instead of storing a negative number. For anything else rusqlite can bind, such as the types of its `chrono` or `uuid` features, use `GkSqliteValue::from_to_sql(&value)?`.
 
 ### Sync API
 
@@ -147,7 +147,7 @@ use adaptif_gatotkaca_sqlite::GkOptionalExtension;
 let id: Option<i64> = db.query_row("SELECT id FROM users WHERE name = ?1", ("zoe",), |r| r.get(0)).optional()?;
 ```
 
-`execute_insert` returns the new rowid. A statement that inserts nothing, such as `INSERT OR IGNORE` on a duplicate, is `StatementChangedRows(0)`.
+`execute_insert` returns the new rowid, as rusqlite's `Statement::insert` does: a statement that inserts no row (such as `INSERT OR IGNORE` on a duplicate) or several is `StatementChangedRows(n)`. With `RETURNING`, the rowid is still the connection's last one, whatever the statement returns.
 
 A row callback must not read from the database again on the same thread: it gets an `InvalidInput` error. Collect the rows first, then query.
 
@@ -198,10 +198,10 @@ db.execute_batch("BEGIN; UPDATE users SET name = upper(name); COMMIT;")?;
 The transaction belongs to **the thread that opened it**, as it would to a connection of its own (`db.in_transaction()` tells whether it holds one):
 
 - That thread's statements and `query_*` calls run in the transaction, on the writer. `transaction` and `execute_many` nest in it.
-- Writes from other threads wait until it ends, and fail with `Timeout` if that takes longer than `busy_timeout`. Their `set_autocommit_mode` and `checkpoint` fail with `Timeout` at once. Their reads go on, and see only committed data.
+- Writes from other threads wait until it ends, and fail with `Timeout` if that takes longer than `busy_timeout`. So does their `checkpoint`; `set_autocommit_mode` takes effect at once. Their reads go on, and see only committed data.
 - `read` never sees it, and `query_row_async` and `query_map_async` return an error while it is open. Use `query_records_async`.
 - A batch that fails part-way leaves its transaction open: send `ROLLBACK`. A batch without transaction control stays atomic.
-- It is rolled back when idle for 15 s, or when the database is closed. If it ends without the thread asking (idle, or SQLite's own rollback as in `INSERT OR ROLLBACK`), that thread's writes return `TransactionAborted` until it sends `ROLLBACK`, `COMMIT`, `RELEASE` or `BEGIN`, so that nothing meant for the transaction commits on its own.
+- It is rolled back when unused for longer than `idle_transaction_timeout` (15 s by default), or when the database is closed. If it ends without the thread asking (idle, or SQLite's own rollback as in `INSERT OR ROLLBACK`), that thread's writes return `TransactionAborted` until it sends `ROLLBACK`, `COMMIT`, `RELEASE` or `BEGIN`, so that nothing meant for the transaction commits on its own.
 - **Async:** ownership follows the thread, not the task. Tasks that share a thread share the transaction, and a task that moves to another thread leaves it behind. Use a session there. `await` the `BEGIN` before relying on it.
 - `query_*`, `session_query_*` and `execute_many` can't run these statements (`UseTransactionApi`).
 
@@ -217,7 +217,7 @@ let outcome = db.end_session(session, true)?;   // true = commit, false = roll b
 
 A session is a transaction held by an id instead of a thread: any thread, or any async task, that has the id may use it. `COMMIT` or `ROLLBACK` sent through `session_execute` ends it.
 
-Writes that arrive while a session is open queue behind it, including `INSERT ... RETURNING` through `query_*`, and fail with `Timeout` after `busy_timeout`. A `transaction`, `set_autocommit_mode` or `checkpoint` does not queue: it fails with `Timeout` at once. So use the `session_*` methods for the session's own statements: a plain write from the thread that holds the session waits for it, and times out. Keep sessions short. Plain `query_*` calls do not see a session's uncommitted writes; use `session_query_*`. A session ends by itself, with a rollback, when it is idle for 15 s, when SQLite rolls its transaction back (for example `INSERT OR ROLLBACK`), or when the database is dropped or closed.
+Writes that arrive while a session is open queue behind it, including `INSERT ... RETURNING` through `query_*`, and fail with `Timeout` after `busy_timeout`. So do a `transaction` and a `checkpoint`; `set_autocommit_mode` takes effect at once. So use the `session_*` methods for the session's own statements: a plain write from the thread that holds the session waits for it, and times out. Keep sessions short. Plain `query_*` calls do not see a session's uncommitted writes; use `session_query_*`. A session ends by itself, with a rollback, when it is unused for longer than `idle_transaction_timeout` (15 s by default), when SQLite rolls its transaction back (for example `INSERT OR ROLLBACK`), or when the database is dropped or closed.
 
 ### Coming from rusqlite
 
@@ -266,6 +266,7 @@ Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`. `open`
 | Option | Default | Notes |
 |---|---|---|
 | `busy_timeout` | 5 s | SQLite busy timeout on every connection; also bounds how long queued sessions wait. |
+| `idle_transaction_timeout` | 15 s | A transaction opened with `BEGIN` or `SAVEPOINT`, or a session, unused this long (from the end of its last statement) is rolled back; its thread then gets `TransactionAborted`, and the session's id is no longer valid. Every other write waits for it, so keep it short. More than 0, at most `i32::MAX` ms. |
 | `autocommit_mode` | `true` | Group-commit each drained batch (`false` also puts transaction closures into the batch; a batch ends when the queue is empty, at `max_batch`, or after 5 ms). |
 | `writer_queue_size` | 1024 | The writer queue is `GkTreiberChannel` from `adaptif-gatotkaca-utils`: one sender per producing thread (created on its first write), FIFO per producer. The size is a bound **per producing thread** (about 253 KiB of preallocated slab per thread at 1024 messages (`GkSqliteMsg` is 240 bytes); lower it for many producer threads). |
 | `writer_pragmas` | WAL, `synchronous=NORMAL` | `GkSqlitePragmas`: typed `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint`, `journal_size_limit`, `foreign_keys`, `locking_mode`, `query_only`, plus validated `extra` name/value pairs. Values are validated because `PRAGMA` text cannot bind parameters. |
@@ -320,7 +321,7 @@ Reader connections are thread-local and opened on a thread's first read, so ever
 | `SqliteError(rusqlite::Error)` | the statement failed in SQLite |
 | `WriterDead` | the writer thread stopped |
 | `UseTransactionApi` | transaction control (`BEGIN`, `COMMIT`, ...) through a method that can't run it |
-| `TransactionAborted` | this thread's transaction was rolled back without its asking |
+| `TransactionAborted` | this thread's transaction was rolled back without its asking: idle longer than `idle_transaction_timeout`, or by SQLite |
 | `Panic(GkPanicError)` | something panicked or would have; the one-byte code says what (transaction closure, connection hook, future polled again, thread exiting) |
 | `Timeout` | a wait exceeded its limit |
 | `NotAutocommit` | a `read` closure left its reader inside a transaction |
@@ -334,7 +335,7 @@ A write error is final for that statement: the crate does not retry it, and neit
 
 `GkSqliteDb` exposes runtime controls:
 - `db.set_autocommit_mode(bool)`: Toggle between Autocommit batching and Non-autocommit batching.
-- `db.checkpoint()`: Triggers a passive WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE);`).
+- `db.checkpoint()`: Triggers a passive WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE);`). It waits, up to `busy_timeout`, for an open transaction or session to end; from the thread that holds the transaction it is `InvalidInput`.
 - `GkSqliteDb::close(&mut db)`: closes the calling thread's reader connection and, when this is the only remaining handle, runs the queued writes and stops the writer thread (`WriterDead` if it had panicked). Dropping the last handle does the same without the result. With a session open, it is rolled back and the writes behind it fail. Other threads' readers close when their threads exit.
 
 ---

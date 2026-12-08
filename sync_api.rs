@@ -92,8 +92,8 @@ impl GkSqliteDb {
         }
     }
 
-    /// Runs an `INSERT` and returns the new rowid. A statement that inserts nothing (`INSERT OR IGNORE` on a
-    /// duplicate) is `StatementChangedRows(0)`, as rusqlite's `Statement::insert` has it.
+    /// Runs an `INSERT` of one row and returns its rowid. A statement that inserts no row (`INSERT OR IGNORE` on a
+    /// duplicate) or several is `StatementChangedRows(n)`, as rusqlite's `Statement::insert` has it.
     pub fn execute_insert(
         &self,
         sql: &str,
@@ -238,12 +238,12 @@ impl GkSqliteDb {
     }
 }
 
-/// The rowid of an insert. With nothing inserted, the connection still holds an earlier one, perhaps of another
-/// caller.
+/// The rowid of an insert of one row. With nothing inserted, the connection still holds an earlier one, perhaps of
+/// another caller; with several, it names only the last.
 fn inserted_rowid(outcome: GkSqliteWriteOutcome) -> Result<i64, GkSqliteErrorEnum> {
-    if outcome.rows == 0 {
+    if outcome.rows != 1 {
         return Err(GkSqliteErrorEnum::SqliteError(
-            rusqlite::Error::StatementChangedRows(0),
+            rusqlite::Error::StatementChangedRows(outcome.rows),
         ));
     }
     Ok(outcome.last_insert_rowid)
