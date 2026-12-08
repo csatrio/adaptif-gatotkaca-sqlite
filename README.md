@@ -318,10 +318,42 @@ Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`. `open`
 | `autobatch` | `true` | Whether the writes of different callers may share one transaction. `false` gives every write and `transaction` closure a transaction of its own: no caller's failure, or `COMMIT` inside a closure, decides another's outcome, at the cost of one commit per write. See [Batching](#batching-autobatch). `db.set_autobatch(bool)` changes it at run time. |
 | `writer_queue_size` | 1024 | The writer queue is `GkTreiberChannel` from `adaptif-gatotkaca-utils`: one sender per producing thread (created on its first write), FIFO per producer. The size is a bound **per producing thread** (about 261 KiB of preallocated slab per thread at 1024 messages (`GkSqliteMsg` is 248 bytes); lower it for many producer threads). |
 | `writer_pragmas` | WAL, `synchronous=NORMAL` | `GkSqlitePragmas`: typed `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint`, `journal_size_limit`, `foreign_keys`, `locking_mode`, `query_only`, plus validated `extra` name/value pairs. Values are validated because `PRAGMA` text cannot bind parameters. |
-| `reader_pragmas` | `query_only`, 256 MB mmap, 64 MB cache | `GkSqlitePragmas::reader_low_memory()` for small footprints. |
+| `reader_pragmas` | `query_only` | `GkSqlitePragmas::reader_low_memory()` for small footprints. |
+| `reader_memory`, `writer_memory` | `GkMemorySizing::Auto` | The memory map and page cache: sized from the database file (mmap the file's size rounded up to a power of two MB, cache a quarter of it, at most `max_auto_cache_kib`, 64 MB by default), or 8 MB / 2 MB with no file; or a fixed `GkMemoryBudget`. Builder: `memory`, `reader_memory`, `writer_memory`. See [Memory](#memory-mmap-and-page-cache). |
 | `writer_thread` | `sqlite-writer-0` | `GkThreadOptions`: name prefix, stack size, `on_start`/`on_stop` hooks (pin cores there; the crate has no affinity dependency). |
 | `on_connection_open` | none | Runs on every new writer and reader connection after its pragmas. |
 | `spin` | `GkSpinOptions::ON` | `GkSpinOptions { writer, callers }`: whether the writer thread waits awake for the next write, and a blocked caller for its reply, a few microseconds before sleeping. `GkSpinOptions::OFF` (or `writer_spin(false)`, `caller_spin(false)`) sleeps at once, for battery-powered or CPU-limited hosts. See [Spinning off](#spinning-off). |
+
+### Memory: mmap and page cache
+
+Every connection has its own memory map and page cache: the writer, and one reader per thread that reads. A `GkMemoryBudget { mmap_size, cache_size_kib }` holds both (bytes of mmap, 0 for none; KiB of cache, at least 1). The builder sets them explicitly, for every connection or for the readers and the writer apart:
+
+```rust
+use adaptif_gatotkaca_sqlite::{GkMemoryBudget, GkMemorySizing, GkSqliteConfig};
+
+let config = GkSqliteConfig::builder()
+    .memory(GkMemorySizing::Auto)                       // the default: sized from the database
+    .reader_memory(GkMemoryBudget::new(16 << 20, 4096)) // or fixed: 16 MB of mmap, 4 MB of cache per reader
+    .writer_memory(GkMemoryBudget::SMALL)               // no mmap, 2 MB of cache
+    .build()?;
+```
+
+**The default, `GkMemorySizing::Auto`, sizes them from the database when it opens**, so that a small database does not reserve memory it cannot use:
+
+- A database with a file: the memory map is the file's size rounded up to a power of two of whole MB (at least 1 MB), and the page cache a quarter of that, at most 64 MB (the cap is `max_auto_cache_kib` in the builder: lower it for a small system with a large database, or set `i32::MAX` to take it away). A 4 MB database gets 4 MB of mmap and 1 MB of cache; a 5 MB one, 8 MB and 2 MB; a new, empty one, 1 MB and 256 KB. The size is read once, at open: a database that grows a lot keeps its budget until it is opened again or `set_memory` changes it.
+- A database with no file (`:memory:`, an in-memory URI): 8 MB of mmap and 2 MB of cache. (An in-memory database has nothing to map, so in effect only the cache applies.)
+- An `mmap_size` or `cache_size_kib` set in `reader_pragmas` or `writer_pragmas` stays; `Auto` sizes only what is left unset. A fixed budget goes over the pragmas.
+
+`GkMemoryBudget::sized_for(file_len, max_cache_kib)` gives the rule's result for a size, to check it. Presets: `GkMemoryBudget::SMALL` (no mmap, 2 MB of cache: SQLite's own defaults, which plain rusqlite has), `IN_MEMORY` (8 MB, 2 MB), `LARGE` (256 MB, 64 MB: for a server with a large database). `GkSqliteConfig::low_memory()` gives every connection `SMALL`.
+
+At run time:
+
+| Where | How |
+|---|---|
+| Every connection, every reader, or the writer | `db.set_memory(budget)`, `db.set_reader_memory(budget)`, `db.set_writer_memory(budget)`: the open readers take it at their next read, and those opened later too |
+| One thread's reader | `db.set_thread_reader_memory(Some(budget))` on that thread: over the database's setting, also when its reader is opened again; `None` goes back |
+
+Less cache means more reads from the file, or from the operating system's own cache, which every connection shares; no mmap means every page read is copied into the cache. A thread that reads rarely can be given a small budget while busy readers keep a large one.
 
 ### Batching (`autobatch`)
 

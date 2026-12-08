@@ -77,4 +77,11 @@ fn batching_rows_and_journal_mode_paths_resolve() {
     assert!(refused.to_string().contains("in-memory database"));
     let set: fn(&GkSqliteDb, bool) -> Result<(), GkSqliteErrorEnum> = GkSqliteDb::set_autobatch;
     let _ = set;
+    let budget = adaptif_gatotkaca_sqlite::GkMemoryBudget::SMALL;
+    assert!(budget.validate().is_ok());
+    let set_memory: fn(
+        &GkSqliteDb,
+        adaptif_gatotkaca_sqlite::GkMemoryBudget,
+    ) -> Result<(), GkSqliteErrorEnum> = GkSqliteDb::set_memory;
+    let _ = set_memory;
 }

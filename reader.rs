@@ -3,7 +3,7 @@
 // ============================================================================
 
 use crate::SqliteFastU64Map;
-use crate::config::GkConnectionOptions;
+use crate::config::{GkConnectionOptions, GkMemoryBudget};
 use crate::counter::GkSqliteParams;
 use crate::error::{GkPanicError, GkSqliteErrorEnum};
 use crate::refcount::intrusive_refcount;
@@ -46,6 +46,8 @@ impl GkReaderConn {
 pub(crate) struct GkSlotOwned {
     /// The reader, opened at its first use.
     reader: Option<GkReaderConn>,
+    /// This thread's own memory map and page cache for its reader, over the database's.
+    pub(crate) memory: Option<GkMemoryBudget>,
     /// What the writer reported after this thread's last synchronous write: the rowid.
     pub(crate) last_insert_rowid: i64,
     /// And the rows it changed.
@@ -348,6 +350,29 @@ pub(crate) fn with_slot<R>(
         .flatten()
 }
 
+/// Sets this thread's own memory budget for its reader of database `id`, and applies it to the reader if one is open.
+/// `None` goes back to the database's: the reader closes, and the next read opens one with the database's settings.
+pub(crate) fn set_thread_memory(
+    id: u64,
+    registry: &GkRefCounted<GkSlotRegistry>,
+    budget: Option<GkMemoryBudget>,
+) -> Result<(), GkSqliteErrorEnum> {
+    let applied = with_slot(id, registry, |owned, _| {
+        owned.memory = budget;
+        match (budget, &owned.reader) {
+            (Some(budget), Some(reader)) => budget.pragmas().apply(&reader.conn),
+            (None, Some(_)) => {
+                owned.reader = None;
+                Ok(())
+            }
+            (_, None) => Ok(()),
+        }
+    });
+    applied.unwrap_or(Err(GkSqliteErrorEnum::InvalidInput(
+        "a read callback must not change its own reader's memory",
+    )))
+}
+
 /// What this thread's slot of database `id` holds, without making one. `None`: it has none.
 pub(crate) fn peek_slot<R>(id: u64, f: impl FnOnce(&GkSlotOwned) -> R) -> Option<R> {
     SLOTS
@@ -403,6 +428,7 @@ fn new_slot(registry: &GkRefCounted<GkSlotRegistry>) -> GkSlotHandle {
     let slot = GkThreadSlot {
         owned: UnsafeCell::new(GkSlotOwned {
             reader: None,
+            memory: None,
             last_insert_rowid: 0,
             changes: 0,
         }),
@@ -447,6 +473,9 @@ impl GkSqliteReader {
             let (mut slot, made) = slot_in(&mut map, target.id, target.registry);
             *created = made;
             let owned = slot.owned();
+            let memory = owned.memory;
+            // Set when the reader is new, or a registration may have set its memory: this thread's own goes over.
+            let mut fresh = owned.reader.is_none();
             let reader = match &mut owned.reader {
                 Some(reader) => reader,
                 slot @ None => slot.insert(GkReaderConn::open(target.path, target.options)?),
@@ -454,9 +483,11 @@ impl GkSqliteReader {
             // BRANCH: a callback that panicked left a transaction open
             if !reader.conn.is_autocommit() {
                 *reader = GkReaderConn::open(target.path, target.options)?;
+                fresh = true;
             }
             // BRANCH: registrations made since this reader's last use
             if reader.applied < target.setup.len() {
+                fresh = true;
                 let GkReaderConn {
                     conn,
                     done,
@@ -466,6 +497,10 @@ impl GkSqliteReader {
                     target.setup.catch_up(conn, applied, done)
                 }))
                 .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::CONNECTION_HOOK))??;
+            }
+            // BRANCH: this thread's own memory budget, over the database's
+            if fresh && let Some(budget) = memory {
+                budget.pragmas().apply(&reader.conn)?;
             }
             let conn = &mut reader.conn;
 

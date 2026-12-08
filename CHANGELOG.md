@@ -25,6 +25,7 @@
 ### Added
 - `GkSqliteConfig::autobatch` (builder `autobatch`, run time `set_autobatch` and `is_autobatch`): off, every write and `transaction` closure has a transaction of its own, so no caller's failure, or `COMMIT` inside a closure, decides another's outcome, at the cost of a commit per write. README, "Batching".
 - `apply_to_connections_keyed`: a registration that a later one of the same key replaces.
+- Memory budgets: `GkMemoryBudget { mmap_size, cache_size_kib }` (presets `SMALL`, `IN_MEMORY`, `LARGE`), and `GkMemorySizing::{Auto, Fixed}`, set explicitly when opening with the builder's `memory`, `reader_memory` and `writer_memory` (config fields `reader_memory`, `writer_memory`), at run time with `set_memory`, `set_reader_memory` and `set_writer_memory`, and for one thread's reader with `set_thread_reader_memory`, which goes over the database's setting. README, "Memory: mmap and page cache".
 - `GkJournalMode` is re-exported at the crate root.
 
 ### Fixed
@@ -62,6 +63,8 @@
 - A panic while the writer thread starts (in its `on_start` hook, for one) fails `open` with `Panic(GkPanicError::WRITER_START)`, not `WriterDead`.
 
 ### Changed
+- The memory map and page cache are sized from the database by default (`GkMemorySizing::Auto`), on the writer and every reader, instead of 256 MB of mmap and 64 MB of cache per reader (and SQLite's 2 MB, no mmap, on the writer). With a file: the mmap is the file's size rounded up to a power of two of whole MB (at least 1 MB), the cache a quarter of it, at most `max_auto_cache_kib` (builder `max_auto_cache_kib`, 64 MB by default). With no file: 8 MB of mmap, 2 MB of cache. It is read when the database opens. `GkSqlitePragmas::reader_default()` no longer sets either; set them there, or use `GkMemoryBudget::LARGE`, to keep the old values.
+- `GkSqliteConfig::low_memory()` gives the writer no mmap and a 2 MB page cache too, not only the readers.
 - `just check` runs clippy with no features, with all of them, and with each feature that gates code on its own; `just test` runs with all of them.
 - `GkSqliteConfig` has a new public field, `spin`: a struct literal without `..Default::default()` must add it. `GkSqliteWriterHandle::new` takes the spin options as its last argument.
 

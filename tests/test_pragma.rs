@@ -54,19 +54,13 @@ fn defaults_match_literal_legacy_values() {
 
     let r = GkSqlitePragmas::reader_default();
     assert_eq!(r.query_only, Some(true));
-    assert_eq!(r.mmap_size, Some(268_435_456));
-    assert_eq!(r.cache_size_kib, Some(64_000));
+    // Sized from the database when it opens (`GkSqliteConfig::reader_memory`), not here.
+    assert_eq!(r.mmap_size, None);
+    assert_eq!(r.cache_size_kib, None);
     assert_eq!(r.journal_mode, None);
     assert_eq!(r.synchronous, None);
     assert!(r.extra.is_empty());
-    assert_eq!(
-        r.to_sql_statements().unwrap(),
-        [
-            "PRAGMA cache_size=-64000",
-            "PRAGMA mmap_size=268435456",
-            "PRAGMA query_only=1"
-        ]
-    );
+    assert_eq!(r.to_sql_statements().unwrap(), ["PRAGMA query_only=1"]);
     assert_eq!(GkJournalMode::default(), GkJournalMode::Wal);
     assert_eq!(GkSqlitePragmas::default(), GkSqlitePragmas::none());
 }
@@ -88,8 +82,6 @@ fn reader_default_on_read_only_connection() {
     let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     GkSqlitePragmas::reader_default().apply(&ro).unwrap();
     assert_eq!(int(&ro, "query_only"), 1);
-    assert_eq!(int(&ro, "cache_size"), -64000);
-    assert_eq!(int(&ro, "mmap_size"), 268_435_456);
     assert!(ro.execute("INSERT INTO t VALUES (2)", []).is_err());
 }
 

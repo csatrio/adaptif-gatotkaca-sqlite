@@ -46,6 +46,24 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 static DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// The size of the database file `path` names, 0 if it does not exist yet, or `None` for a database with no file (in
+/// memory). A `file:` URI is read as SQLite reads it: the path before `?`, with `//` after the scheme taken as an empty
+/// authority.
+fn database_file_len(path: &str) -> Option<u64> {
+    let file = match path.strip_prefix("file:") {
+        Some(uri) => {
+            let (name, query) = uri.split_once('?').unwrap_or((uri, ""));
+            if name == ":memory:" || query.contains("mode=memory") || query.contains("vfs=memdb") {
+                return None;
+            }
+            name.strip_prefix("//").unwrap_or(name)
+        }
+        None if path == ":memory:" || path.is_empty() => return None,
+        None => path,
+    };
+    Some(std::fs::metadata(file).map_or(0, |meta| meta.len()))
+}
+
 /// Whether SQLite opens `path` as a database private to each connection: the empty path, an in-memory URI without a
 /// shared cache, or a `memdb` name that does not start with `/` (only those are shared between connections).
 fn gives_each_connection_its_own(path: &str) -> bool {
@@ -162,6 +180,17 @@ impl GkSqliteDb {
         if path == ":memory:" && config.writer_pragmas.journal_mode == Some(GkJournalMode::Wal) {
             config.writer_pragmas.journal_mode = Some(GkJournalMode::Memory);
         }
+        // Memory map and page cache, from the database's size unless set: before any connection opens, so that a new
+        // file counts as empty.
+        let file_len = database_file_len(path);
+        let GkSqliteConfig {
+            reader_memory,
+            writer_memory,
+            max_auto_cache_kib,
+            ..
+        } = config;
+        reader_memory.resolve_on(&mut config.reader_pragmas, file_len, max_auto_cache_kib);
+        writer_memory.resolve_on(&mut config.writer_pragmas, file_len, max_auto_cache_kib);
         let normalized_path: Box<str> = if path == ":memory:" {
             // The `memdb` VFS shares one database between connections, with ordinary locks that wait out
             // `busy_timeout`. A shared cache fails at once while the writer is busy.

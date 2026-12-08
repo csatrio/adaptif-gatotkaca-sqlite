@@ -256,12 +256,10 @@ impl GkSqlitePragmas {
             .with_synchronous(GkSynchronous::Normal)
     }
 
-    /// The reader connection as shipped: `query_only=ON`, `mmap_size=268435456`, `cache_size=-64000` (64000 KiB).
+    /// The reader connection as shipped: `query_only=ON`. Its memory map and page cache come from
+    /// `GkSqliteConfig::reader_memory`, sized from the database by default.
     pub const fn reader_default() -> Self {
-        Self::none()
-            .with_query_only(true)
-            .with_mmap_size(268_435_456)
-            .with_cache_size_kib(64_000)
+        Self::none().with_query_only(true)
     }
 
     /// Writer preset for bulk throughput: WAL, `NORMAL`, `wal_autocheckpoint=4000`, memory temp store, 16384 KiB cache.

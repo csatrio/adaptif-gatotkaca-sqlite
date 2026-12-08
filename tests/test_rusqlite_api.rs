@@ -8,8 +8,8 @@
 // ============================================================================
 
 use adaptif_gatotkaca_sqlite::{
-    GkRefCounted, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, gk_named_params, gk_params,
-    gk_params_from_iter, rusqlite,
+    GkMemoryBudget, GkRefCounted, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, gk_named_params,
+    gk_params, gk_params_from_iter, rusqlite,
 };
 use rusqlite::{DropBehavior, TransactionBehavior};
 #[cfg(any(feature = "trace", feature = "hooks"))]
@@ -945,4 +945,214 @@ fn savepoints_nest_and_roll_back_on_their_own() {
             .unwrap();
     }
     assert_eq!(names(&db), ["kept", "redone", "own"]);
+}
+
+// ============================================================================
+// Memory Budgets
+// ============================================================================
+
+/// `(mmap_size, cache_size)` of this thread's reader. `read` is ready at once: one poll answers it.
+fn reader_memory(db: &GkSqliteDb) -> (i64, i64) {
+    let mut future = std::pin::pin!(db.read(|conn| {
+        let mmap = conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?;
+        let cache = conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+        Ok((mmap, cache))
+    }));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(value) => value.unwrap(),
+        std::task::Poll::Pending => panic!("a read was not ready at once"),
+    }
+}
+
+/// `(mmap_size, cache_size)` of the writer.
+fn writer_memory(db: &GkSqliteDb) -> (i64, i64) {
+    db.writer_connection(|conn| {
+        let mmap = conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?;
+        let cache = conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+        Ok((mmap, cache))
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_small_system_sets_every_connections_memory_when_opening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("small.db");
+    let config = GkSqliteConfig::builder()
+        .memory(GkMemoryBudget::SMALL)
+        .reader_memory(GkMemoryBudget::new(1 << 20, 512))
+        .build()
+        .unwrap();
+    let db = GkSqliteDb::open(path.to_str().unwrap(), config).unwrap();
+    assert_eq!(writer_memory(&db), (0, -2048));
+    assert_eq!(reader_memory(&db), (1 << 20, -512));
+    // The preset shrinks the writer too.
+    let preset = GkSqliteConfig::low_memory();
+    assert_eq!(
+        preset.writer_memory,
+        adaptif_gatotkaca_sqlite::GkMemorySizing::Fixed(GkMemoryBudget::SMALL)
+    );
+    // Values SQLite cannot take are refused before anything opens.
+    let bad = GkSqliteConfig::builder()
+        .reader_memory(GkMemoryBudget::new(-1, 512))
+        .build();
+    assert!(matches!(bad, Err(GkSqliteErrorEnum::InvalidInput(_))));
+}
+
+#[test]
+fn memory_is_changed_at_run_time_for_every_connection_and_for_one_thread() {
+    let (_dir, db) = open();
+    // Sized when it opened, from a new, empty file: 1 MB of mmap, a quarter of it of cache.
+    assert_eq!(reader_memory(&db), (1 << 20, -256), "the default");
+    assert_eq!(writer_memory(&db), (1 << 20, -256));
+    // Every connection: this thread's reader, open already, and a new thread's.
+    db.set_memory(GkMemoryBudget::new(4 << 20, 1024)).unwrap();
+    assert_eq!(writer_memory(&db), (4 << 20, -1024));
+    assert_eq!(reader_memory(&db), (4 << 20, -1024));
+    thread::scope(|scope| {
+        scope.spawn(|| assert_eq!(reader_memory(&db), (4 << 20, -1024)));
+    });
+    // One thread's own, over the database's, kept when its reader is opened again and after later changes.
+    db.set_thread_reader_memory(Some(GkMemoryBudget::SMALL))
+        .unwrap();
+    assert_eq!(reader_memory(&db), (0, -2048));
+    adaptif_gatotkaca_sqlite::GkSqliteReader::close_thread_reader(db.id());
+    assert_eq!(reader_memory(&db), (0, -2048));
+    db.set_reader_memory(GkMemoryBudget::new(8 << 20, 4096))
+        .unwrap();
+    assert_eq!(reader_memory(&db), (0, -2048));
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            assert_eq!(
+                reader_memory(&db),
+                (8 << 20, -4096),
+                "others keep the database's"
+            )
+        });
+    });
+    // Back to the database's.
+    db.set_thread_reader_memory(None).unwrap();
+    assert_eq!(reader_memory(&db), (8 << 20, -4096));
+    assert!(matches!(
+        db.set_memory(GkMemoryBudget::new(0, 0)),
+        Err(GkSqliteErrorEnum::InvalidInput(_))
+    ));
+    assert!(matches!(
+        db.set_thread_reader_memory(Some(GkMemoryBudget::new(-5, 10))),
+        Err(GkSqliteErrorEnum::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn memory_is_sized_from_the_database_by_default() {
+    use adaptif_gatotkaca_sqlite::{GkJournalMode, GkMemorySizing, GkSqlitePragmas};
+    // The rule: the file rounded up to a power of two of MB, a quarter of it of cache, at most 64 MB of cache.
+    let mb = 1i64 << 20;
+    for (len, mmap_mb, cache_kib) in [
+        (0, 1, 256),
+        (1, 1, 256),
+        (4 << 20, 4, 1024),
+        ((4 << 20) + 1, 8, 2048),
+        (300 << 20, 512, 65_536),
+    ] {
+        assert_eq!(
+            GkMemoryBudget::sized_for(Some(len), GkMemoryBudget::MAX_SIZED_CACHE_KIB),
+            GkMemoryBudget::new(mmap_mb * mb, cache_kib),
+            "{len} bytes"
+        );
+    }
+    assert_eq!(
+        GkMemoryBudget::sized_for(None, GkMemoryBudget::MAX_SIZED_CACHE_KIB),
+        GkMemoryBudget::new(8 * mb, 2048)
+    );
+    assert_eq!(
+        GkMemoryBudget::sized_for(None, GkMemoryBudget::MAX_SIZED_CACHE_KIB),
+        GkMemoryBudget::IN_MEMORY
+    );
+
+    // A file of about 3 MB, opened again: 4 MB of mmap and 1 MB of cache, on the writer and every reader.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sized.db");
+    let path = path.to_str().unwrap();
+    {
+        let db = GkSqliteDb::open(path, GkSqliteConfig::default()).unwrap();
+        db.execute_batch("CREATE TABLE b (x BLOB)").unwrap();
+        db.execute_many(
+            "INSERT INTO b VALUES (zeroblob(?1))",
+            (0..3).map(|_| (1_000_000,)),
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+    }
+    let len = std::fs::metadata(path).unwrap().len();
+    assert!((2 << 20..4 << 20).contains(&len), "{len}");
+    let db = GkSqliteDb::open(path, GkSqliteConfig::default()).unwrap();
+    assert_eq!(reader_memory(&db), (4 * mb, -1024));
+    assert_eq!(writer_memory(&db), (4 * mb, -1024));
+    thread::scope(|scope| {
+        scope.spawn(|| assert_eq!(reader_memory(&db), (4 * mb, -1024)));
+    });
+    drop(db);
+
+    // A value set in the pragmas stays; the other is sized.
+    let config = GkSqliteConfig {
+        reader_pragmas: GkSqlitePragmas::reader_default().with_cache_size_kib(300),
+        ..GkSqliteConfig::default()
+    };
+    let db = GkSqliteDb::open(path, config).unwrap();
+    assert_eq!(reader_memory(&db), (4 * mb, -300));
+    drop(db);
+    // A fixed budget goes over the pragmas.
+    let config = GkSqliteConfig::builder()
+        .reader_pragmas(GkSqlitePragmas::reader_default().with_cache_size_kib(300))
+        .reader_memory(GkMemoryBudget::new(2 * mb, 128))
+        .writer_memory(GkMemorySizing::Auto)
+        .build()
+        .unwrap();
+    let db = GkSqliteDb::open(path, config).unwrap();
+    assert_eq!(reader_memory(&db), (2 * mb, -128));
+    assert_eq!(writer_memory(&db), (4 * mb, -1024));
+    drop(db);
+
+    // The cap is the builder's: lower, or taken away.
+    assert_eq!(
+        GkMemoryBudget::sized_for(Some(300 << 20), 1024),
+        GkMemoryBudget::new(512 * mb, 1024)
+    );
+    assert_eq!(
+        GkMemoryBudget::sized_for(Some(300 << 20), i64::from(i32::MAX)),
+        GkMemoryBudget::new(512 * mb, 131_072)
+    );
+    assert_eq!(
+        GkMemoryBudget::sized_for(None, 512),
+        GkMemoryBudget::new(8 * mb, 512)
+    );
+    let capped = GkSqliteConfig::builder()
+        .max_auto_cache_kib(512)
+        .build()
+        .unwrap();
+    let db = GkSqliteDb::open(path, capped).unwrap();
+    assert_eq!(reader_memory(&db), (4 * mb, -512));
+    assert_eq!(writer_memory(&db), (4 * mb, -512));
+    drop(db);
+    for bad in [0, -1, i64::from(i32::MAX) + 1] {
+        assert!(matches!(
+            GkSqliteConfig::builder().max_auto_cache_kib(bad).build(),
+            Err(GkSqliteErrorEnum::InvalidInput(_))
+        ));
+    }
+
+    // No file: 8 MB of mmap and 2 MB of cache. (An in-memory database has no file to map: SQLite reports no mmap
+    // size for it, so the cache is what shows.)
+    let cache = |db: &GkSqliteDb| -> i64 {
+        db.writer_connection(|conn| Ok(conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?))
+            .unwrap()
+    };
+    let memory = GkSqliteDb::open_in_memory().unwrap();
+    assert_eq!(cache(&memory), -2048);
+    let mut shared = GkSqliteConfig::default();
+    shared.writer_pragmas.journal_mode = Some(GkJournalMode::Memory);
+    let shared = GkSqliteDb::open("file:/gk_sized?vfs=memdb", shared).unwrap();
+    assert_eq!(cache(&shared), -2048);
 }

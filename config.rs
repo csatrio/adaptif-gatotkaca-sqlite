@@ -17,6 +17,134 @@ use std::{
 };
 
 // ============================================================================
+// Memory Budget Definition
+// ============================================================================
+
+/// How much memory one connection may use for the database's pages: its memory map and its page cache. Every reader
+/// has its own of each, and so does the writer, so a database with N reading threads uses up to N + 1 of them.
+///
+/// By default ([`GkMemorySizing::Auto`]) both are sized from the database when it opens: see
+/// [`sized_for`](Self::sized_for). Set them yourself with [`GkSqliteConfigBuilder::memory`] (or `reader_memory`,
+/// `writer_memory`) when opening, [`GkSqliteDb::set_memory`](crate::GkSqliteDb::set_memory) and its siblings at run
+/// time, and [`GkSqliteDb::set_thread_reader_memory`](crate::GkSqliteDb::set_thread_reader_memory) for one thread's
+/// reader. Less cache means more reads from the file (or the OS cache); no mmap means every page is copied into the
+/// cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GkMemoryBudget {
+    /// The memory map in bytes (`PRAGMA mmap_size`). 0 turns it off.
+    pub mmap_size: i64,
+    /// The page cache in KiB (`PRAGMA cache_size = -cache_size_kib`). At least 1.
+    pub cache_size_kib: i64,
+}
+
+impl GkMemoryBudget {
+    /// For a server with a large database: 256 MB of mmap, 64 MB of page cache (the defaults before sizing).
+    pub const LARGE: Self = Self::new(268_435_456, 64_000);
+    /// For a small system: no mmap, 2 MB of page cache (SQLite's own defaults, as plain rusqlite has them).
+    pub const SMALL: Self = Self::new(0, 2048);
+    /// What a database with no file gets by default: 8 MB of mmap, 2 MB of page cache.
+    pub const IN_MEMORY: Self = Self::new(8 << 20, 2048);
+    /// The default of the most page cache [`sized_for`](Self::sized_for) gives (`GkSqliteConfig::max_auto_cache_kib`):
+    /// 64 MB. Beyond it the operating system's cache, which every connection shares, serves the pages better than a
+    /// copy per connection.
+    pub const MAX_SIZED_CACHE_KIB: i64 = 65_536;
+
+    pub const fn new(mmap_size: i64, cache_size_kib: i64) -> Self {
+        Self {
+            mmap_size,
+            cache_size_kib,
+        }
+    }
+
+    /// The budget [`GkMemorySizing::Auto`] gives a database whose file is `file_len` bytes long, or that has no file
+    /// (`None`): [`IN_MEMORY`](Self::IN_MEMORY).
+    ///
+    /// For a file, the memory map is the file's size rounded up to a power of two of whole MB (at least 1 MB): a 4 MB
+    /// database gets 4 MB, a 5 MB one 8 MB, so the whole file fits and no more is reserved. The page cache is a quarter
+    /// of the map, at most `max_cache_kib` (by default [`MAX_SIZED_CACHE_KIB`](Self::MAX_SIZED_CACHE_KIB), set with
+    /// [`GkSqliteConfigBuilder::max_auto_cache_kib`]; it also caps the cache of a database with no file). It is sized
+    /// once, when the database
+    /// opens: one that grows much keeps what it had until it is opened again, or until
+    /// [`GkSqliteDb::set_memory`](crate::GkSqliteDb::set_memory). (SQLite caps the map at its own limit, about 2 GB.)
+    pub fn sized_for(file_len: Option<u64>, max_cache_kib: i64) -> Self {
+        const MB: u64 = 1 << 20;
+        let max_cache_kib = max_cache_kib.max(1);
+        let Some(len) = file_len else {
+            return Self::new(
+                Self::IN_MEMORY.mmap_size,
+                Self::IN_MEMORY.cache_size_kib.min(max_cache_kib),
+            );
+        };
+        let mmap = len
+            .div_ceil(MB)
+            .max(1)
+            .checked_next_power_of_two()
+            .and_then(|mb| mb.checked_mul(MB))
+            .map_or(i64::MAX, |bytes| i64::try_from(bytes).unwrap_or(i64::MAX));
+        let cache_kib = (mmap / 4 / 1024).clamp(1, max_cache_kib);
+        Self::new(mmap, cache_kib)
+    }
+
+    /// The two pragmas that set it.
+    pub fn pragmas(self) -> GkSqlitePragmas {
+        GkSqlitePragmas::none()
+            .with_mmap_size(self.mmap_size)
+            .with_cache_size_kib(self.cache_size_kib)
+    }
+
+    /// Checks the values: mmap at least 0, cache from 1 KiB to `i32::MAX` KiB.
+    pub fn validate(self) -> Result<(), GkSqliteErrorEnum> {
+        self.pragmas()
+            .validate()
+            .map_err(|e| GkSqliteErrorEnum::InvalidInput(e.message()))
+    }
+
+    /// Sets it on `pragmas`, keeping the rest.
+    fn set_on(self, pragmas: &mut GkSqlitePragmas) {
+        pragmas.mmap_size = Some(self.mmap_size);
+        pragmas.cache_size_kib = Some(self.cache_size_kib);
+    }
+}
+
+/// How a connection's memory map and page cache are chosen when the database opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GkMemorySizing {
+    /// From the database: [`GkMemoryBudget::sized_for`] its file's size, or [`GkMemoryBudget::IN_MEMORY`] when it
+    /// has none. An `mmap_size` or `cache_size_kib` set in the pragmas goes over it.
+    #[default]
+    Auto,
+    /// These, over what the pragmas say.
+    Fixed(GkMemoryBudget),
+}
+
+impl From<GkMemoryBudget> for GkMemorySizing {
+    fn from(budget: GkMemoryBudget) -> Self {
+        Self::Fixed(budget)
+    }
+}
+
+impl GkMemorySizing {
+    /// Sets on `pragmas` what this gives for a database whose file is `file_len` bytes long, or has none.
+    /// `max_cache_kib` caps the cache `Auto` gives.
+    pub(crate) fn resolve_on(
+        self,
+        pragmas: &mut GkSqlitePragmas,
+        file_len: Option<u64>,
+        max_cache_kib: i64,
+    ) {
+        match self {
+            Self::Fixed(budget) => budget.set_on(pragmas),
+            Self::Auto => {
+                let sized = GkMemoryBudget::sized_for(file_len, max_cache_kib);
+                // An explicit pragma is the caller's choice: it stays.
+                pragmas.mmap_size.get_or_insert(sized.mmap_size);
+                pragmas.cache_size_kib.get_or_insert(sized.cache_size_kib);
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Connection Hook Definition
 // ============================================================================
 
@@ -131,16 +259,24 @@ impl Default for GkSpinOptions {
 pub struct GkSqliteConfig {
     /// Pragmas applied to the writer connection (default: WAL + `synchronous=NORMAL`).
     pub writer_pragmas: GkSqlitePragmas,
-    /// Pragmas applied to every reader connection (default: `query_only`, 256 MB mmap, 64 MB cache).
+    /// Pragmas applied to every reader connection (default: `query_only`; the memory map and page cache come from
+    /// `reader_memory`, unless set here).
     pub reader_pragmas: GkSqlitePragmas,
     /// Name, stack size and start/stop hooks of the writer thread.
     pub writer_thread: GkThreadOptions,
+    /// The memory map and page cache of each reader (default: sized from the database, see [`GkMemorySizing`]).
+    pub reader_memory: GkMemorySizing,
+    /// The memory map and page cache of the writer (default: sized from the database).
+    pub writer_memory: GkMemorySizing,
     pub busy_timeout: Duration,
     /// How long a transaction opened with `BEGIN` or `SAVEPOINT`, or a session, may go unused before the writer rolls
     /// it back (default 15 s). Nothing else ends one whose owner forgot it, and every other write waits for it.
     pub idle_transaction_timeout: Duration,
     /// Capacity of the writer queue (per producing thread).
     pub writer_queue_size: usize,
+    /// The most page cache, in KiB, [`GkMemorySizing::Auto`] gives one connection (default: 65 536, 64 MB). From 1 to
+    /// `i32::MAX`; `i32::MAX` leaves the cache a quarter of the map however large. A fixed budget is not capped.
+    pub max_auto_cache_kib: i64,
     /// Runs on every new connection after its pragmas.
     pub on_connection_open: Option<GkRefCounted<GkConnectionHook>>,
     /// Whether the writer thread and blocked callers wait awake a few microseconds before they sleep (default: both
@@ -178,6 +314,9 @@ impl Default for GkSqliteConfig {
             autobatch: true,
             writer_pragmas: GkSqlitePragmas::writer_default(),
             reader_pragmas: GkSqlitePragmas::reader_default(),
+            reader_memory: GkMemorySizing::Auto,
+            writer_memory: GkMemorySizing::Auto,
+            max_auto_cache_kib: GkMemoryBudget::MAX_SIZED_CACHE_KIB,
             on_connection_open: None,
             writer_thread: GkThreadOptions::default().named("sqlite-writer"),
             spin: GkSpinOptions::ON,
@@ -209,10 +348,13 @@ impl GkSqliteConfig {
         }
     }
 
-    /// Favours a small footprint: 2 MB reader caches and no mmap.
+    /// Favours a small footprint: no mmap and a 2 MB page cache on every connection, the writer's included
+    /// ([`GkMemoryBudget::SMALL`]).
     pub fn low_memory() -> Self {
         Self {
             reader_pragmas: GkSqlitePragmas::reader_low_memory(),
+            reader_memory: GkMemorySizing::Fixed(GkMemoryBudget::SMALL),
+            writer_memory: GkMemorySizing::Fixed(GkMemoryBudget::SMALL),
             ..Self::default()
         }
     }
@@ -227,6 +369,17 @@ impl GkSqliteConfig {
         }
         check_busy_timeout(self.busy_timeout)?;
         check_idle_transaction_timeout(self.idle_transaction_timeout)?;
+        // BRANCH: a cap SQLite's cache_size cannot take
+        if !(1..=i64::from(i32::MAX)).contains(&self.max_auto_cache_kib) {
+            return Err(GkSqliteErrorEnum::InvalidInput(
+                "max_auto_cache_kib must be from 1 to i32::MAX",
+            ));
+        }
+        for sizing in [self.reader_memory, self.writer_memory] {
+            if let GkMemorySizing::Fixed(budget) = sizing {
+                budget.validate()?;
+            }
+        }
         self.writer_pragmas
             .validate()
             .map_err(|e| GkSqliteErrorEnum::InvalidInput(e.message()))?;
@@ -315,6 +468,33 @@ impl GkSqliteConfigBuilder {
 
     pub fn reader_pragmas(mut self, v: GkSqlitePragmas) -> Self {
         self.config.reader_pragmas = v;
+        self
+    }
+
+    /// The memory map and page cache of every connection, the writer's and each reader's: [`GkMemorySizing::Auto`]
+    /// (the default: sized from the database) or a [`GkMemoryBudget`], which goes over the pragmas' values.
+    pub fn memory(self, sizing: impl Into<GkMemorySizing>) -> Self {
+        let sizing = sizing.into();
+        self.writer_memory(sizing).reader_memory(sizing)
+    }
+
+    /// The memory map and page cache of each reader: [`GkMemorySizing::Auto`] (the default) or a
+    /// [`GkMemoryBudget`].
+    pub fn reader_memory(mut self, sizing: impl Into<GkMemorySizing>) -> Self {
+        self.config.reader_memory = sizing.into();
+        self
+    }
+
+    /// The memory map and page cache of the writer: [`GkMemorySizing::Auto`] (the default) or a [`GkMemoryBudget`].
+    pub fn writer_memory(mut self, sizing: impl Into<GkMemorySizing>) -> Self {
+        self.config.writer_memory = sizing.into();
+        self
+    }
+
+    /// The most page cache, in KiB, [`GkMemorySizing::Auto`] gives one connection (default 65 536, 64 MB). Lower it
+    /// for a small system with a large database; `i32::MAX` takes the cap away.
+    pub fn max_auto_cache_kib(mut self, kib: i64) -> Self {
+        self.config.max_auto_cache_kib = kib;
         self
     }
 

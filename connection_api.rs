@@ -26,6 +26,17 @@ use adaptif_gatotkaca_utils::GkRefCounted;
 use rusqlite::{Connection, InterruptHandle, Row, config::DbConfig};
 use std::time::Duration;
 
+/// Applies a memory budget's pragmas to a reader, as a registration does: rusqlite's error, for the reader's next use.
+fn apply_memory(pragmas: &crate::GkSqlitePragmas, conn: &Connection) -> rusqlite::Result<()> {
+    if let Some(mmap) = pragmas.mmap_size {
+        conn.pragma_update(None, "mmap_size", mmap)?;
+    }
+    if let Some(kib) = pragmas.cache_size_kib {
+        conn.pragma_update(None, "cache_size", -kib)?;
+    }
+    Ok(())
+}
+
 /// The key of a function's registrations: SQLite matches the name in any case.
 #[cfg(feature = "functions")]
 fn function_key(name: &str, n_arg: std::ffi::c_int) -> GkCompactStr {
@@ -487,6 +498,52 @@ impl GkSqliteDb {
     pub fn release_memory(&self) -> Result<(), GkSqliteErrorEnum> {
         self.writer_setting(|conn| Ok(conn.release_memory()?))?;
         self.with_reader(|conn| Ok(conn.release_memory()?))
+    }
+
+    /// Sets the memory map and page cache of every connection, the writer's and every reader's, now and for the
+    /// readers opened later: see [`GkMemoryBudget`](crate::GkMemoryBudget). A thread's own
+    /// ([`set_thread_reader_memory`](Self::set_thread_reader_memory)) still goes over it for that thread's reader.
+    pub fn set_memory(&self, budget: crate::GkMemoryBudget) -> Result<(), GkSqliteErrorEnum> {
+        self.set_writer_memory(budget)?;
+        self.set_reader_memory(budget)
+    }
+
+    /// Sets the memory map and page cache of every reader, now and for those opened later.
+    pub fn set_reader_memory(
+        &self,
+        budget: crate::GkMemoryBudget,
+    ) -> Result<(), GkSqliteErrorEnum> {
+        budget.validate()?;
+        let pragmas = budget.pragmas();
+        self.apply_keyed(GkCompactStr::new("memory:reader"), move |conn, role| {
+            if role == GkConnectionRole::Reader {
+                apply_memory(&pragmas, conn)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Sets the memory map and page cache of the writer.
+    pub fn set_writer_memory(
+        &self,
+        budget: crate::GkMemoryBudget,
+    ) -> Result<(), GkSqliteErrorEnum> {
+        budget.validate()?;
+        let pragmas = budget.pragmas();
+        self.writer_setting(move |conn| pragmas.apply(conn))
+    }
+
+    /// Sets the memory map and page cache of the calling thread's reader alone, over the database's: a thread that
+    /// reads little, or reads a lot, can have less, or more, than the others. It holds for this thread's reader until
+    /// changed, also when the reader is opened again. `None` goes back to the database's settings.
+    pub fn set_thread_reader_memory(
+        &self,
+        budget: Option<crate::GkMemoryBudget>,
+    ) -> Result<(), GkSqliteErrorEnum> {
+        if let Some(budget) = budget {
+            budget.validate()?;
+        }
+        reader::set_thread_memory(self.id, &self.slots, budget)
     }
 
     /// Sets the busy timeout of every connection, as rusqlite's `busy_timeout`. It replaces a busy handler.
