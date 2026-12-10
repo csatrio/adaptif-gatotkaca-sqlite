@@ -4,6 +4,28 @@ These instructions are for changing this repository. What the crate does, and ho
 API, transactions, sessions, async, errors), is in [README.md](README.md). Usage recipes belong in the
 README; rules for working on the code belong here.
 
+## ULTIMATE DESIGN GOALS (NON-NEGOTIABLE)
+
+1. **NO CALLER SHALL SEE `SQLITE_BUSY` ("DATABASE IS LOCKED"), IN ANY CONDITION. THIS IS WHY THERE IS A WRITER THREAD.**
+2. **THROUGHPUT OF READS AND WRITES UNDER MULTITHREADING SHALL BE SIGNIFICANTLY BETTER, BECAUSE THE WRITES ARE
+   SERIALIZED.**
+
+**THESE TWO OUTRANK RUSQLITE PARITY AND EVERY OTHER DESIGN CHOICE. A CHANGE THAT BREAKS EITHER IS NOT FINISHED.** The
+leak rule below stays as hard as it is.
+
+What that asks of a change:
+
+- No new way for a caller to be handed `SQLITE_BUSY`. Waiting belongs in the writer's queue, and a wait that has to end
+  does not end with SQLite's busy error. A transaction of the writer's that may write begins `IMMEDIATE`, so that it
+  waits for a lock at its start and cannot fail to upgrade later.
+- Every write goes through the writer. Don't add a second writing connection.
+- Writes share commits. A change that gives writes a commit of their own, or commits the batch early, costs throughput:
+  justify it with a measurement, or don't make it.
+- Measure before and after any change to the read or write path (`sqlite_bench_vs_rusqlite`, `sqlite_bench_read_pool`),
+  on a quiet machine, and report both. "Should be faster" is not a result.
+- The code does not meet either goal everywhere today. The gaps are listed in `RUSQLITE_PARITY.md`, "Where the code
+  misses the goals today": don't widen them, and take a gap off the list only with a test that shows it closed.
+
 ## Gate and commands
 
 - `just verify` is the done gate: format check, clippy with `-D warnings` (with no features, with all of them, and
@@ -72,9 +94,9 @@ README; rules for working on the code belong here.
   runtime, not even as a dev-dependency, or a blocking wait to the async API.
 - A closure passed to `transaction`, `read` or the `*_async` methods must not call back into the same
   `GkSqliteDb`, and a row callback must not read from it again. Writer-side closures use the `conn` they receive.
-- Transactions and commits behave as rusqlite's do. Don't invent a rule of the crate's own: check what rusqlite does
-  with a case in `tests/test_transaction_parity.rs`, and list a difference that has to stay, with its reason, in
-  `RUSQLITE_PARITY.md`. The `hooks` feature only adds the methods that register hooks; it changes no behaviour.
+- Transactions and commits behave as rusqlite's do, wherever that costs neither of the ultimate design goals. Don't
+  invent a rule of the crate's own: check what rusqlite does with a case in `tests/test_transaction_parity.rs`. Where
+  parity and a goal conflict, the goal wins: list the difference, with the goal it serves, in `RUSQLITE_PARITY.md`. The `hooks` feature only adds the methods that register hooks; it changes no behaviour.
 - A write's own error is final: don't add retries to the write path, and the crate never retries reads. The one
   re-run: when a shared commit is lost, the writes that did not cause it run again, each alone (`run_again` in
   `writer.rs`), and only when they are certainly not committed.
@@ -154,6 +176,7 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 
 - `README.md`: the usage recipe, configuration, benchmarks and tests. Update it when the public API or its behaviour
   changes.
-- `RUSQLITE_PARITY.md`: how transactions and commits compare with rusqlite. Update it with any change to them.
+- `RUSQLITE_PARITY.md`: how transactions and commits compare with rusqlite, and where the code misses the design goals.
+  Update it with any change to either.
 - `CHANGELOG.md`: add user-visible changes to the `Unreleased` section.
 - This file holds rules for agents. Don't put usage recipes here.
