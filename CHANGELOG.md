@@ -9,6 +9,7 @@
 - `GkReadPool` has no bound of its own and no strategy for a full pool: `GkWhenFull` (`Wait`, `RunHere`), `try_spawn` and `spawn_waiting` are removed. `spawn_read` (from `GkDbAsyncRead`) is the one way in, and never waits: a read waits in the thread pool's queue for a free thread, never handed back or run on the calling thread. `GkReadPool::new(threads, queue_capacity)` / `with_options(threads, queue_capacity, options)`: the second argument is now the thread pool's `queue_capacity` (the room each spawning thread's queue starts with), not a bound per thread. The crate has no sleep or backoff loop of its own in the pool: waiting for work is the thread pool's, and construction waits on a channel for the threads' start hooks.
 
 ### Changed
+- Breaking: `GkThreadOptions` has no `on_start` / `on_stop` hooks any more, only the name prefix and the stack size; `GkReadPool::with_options` takes the same two settings. The crate no longer calls application code on its own threads' start and stop, and keeps no thread index.
 - `adaptif-gatotkaca-threadpool` 0.2.0, whose `GkThreadPool` is `Send + Sync`: `GkReadPool` holds one pool handle and spawns on it from any thread, with no per-thread handle cache. The public API is unchanged.
 
 ### Fixed

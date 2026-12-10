@@ -320,7 +320,7 @@ Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`. `open`
 | `writer_pragmas` | WAL, `synchronous=NORMAL` | `GkSqlitePragmas`: typed `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint`, `journal_size_limit`, `foreign_keys`, `locking_mode`, `query_only`, plus validated `extra` name/value pairs. Values are validated because `PRAGMA` text cannot bind parameters. |
 | `reader_pragmas` | `query_only` | `GkSqlitePragmas::reader_low_memory()` for small footprints. |
 | `reader_memory`, `writer_memory` | `GkMemorySizing::Auto` | The memory map and page cache: sized from the database file (mmap the file's size rounded up to a power of two MB, cache a quarter of it, at most `max_auto_cache_kib`, 64 MB by default), or 8 MB / 2 MB with no file; or a fixed `GkMemoryBudget`. Builder: `memory`, `reader_memory`, `writer_memory`. See [Memory](#memory-mmap-and-page-cache). |
-| `writer_thread` | `sqlite-writer-0` | `GkThreadOptions`: name prefix, stack size, `on_start`/`on_stop` hooks (pin cores there; the crate has no affinity dependency). |
+| `writer_thread` | `sqlite-writer-0` | `GkThreadOptions`: name prefix and stack size. |
 | `on_connection_open` | none | Runs on every new writer and reader connection after its pragmas. |
 | `spin` | `GkSpinOptions::ON` | `GkSpinOptions { writer, callers }`: whether the writer thread waits awake for the next write, and a blocked caller for its reply, a few microseconds before sleeping. `GkSpinOptions::OFF` (or `writer_spin(false)`, `caller_spin(false)`) sleeps at once, for battery-powered or CPU-limited hosts. See [Spinning off](#spinning-off). |
 
@@ -427,7 +427,7 @@ let n: i64 = db.query_row_on(&reads, "SELECT COUNT(*) FROM users", (), |r| r.get
 - While the calling thread holds a transaction (`BEGIN`), it is refused with `InvalidInput`: the pool's thread could not see it. As `read`, it does not wait for earlier writes: `await` them first.
 - A statement that writes (`INSERT ... RETURNING`) goes to the writer from the pool's thread, and does not change the calling thread's `last_insert_rowid` or `changes`.
 - A panic in the read becomes `Panic(GkPanicError::POOLED_READ)`; the thread goes on.
-- Dropping a `GkReadPool` runs every read it took, then waits for its threads to exit. `GkReadPool::with_options` takes `GkThreadOptions` (name prefix, stack size, hooks; threads are named `{prefix}-{n}`, and the hooks get an index `0..threads`); an `on_start` hook that panics fails it.
+- Dropping a `GkReadPool` runs every read it took, then waits for its threads to exit. `GkReadPool::with_options` takes `GkThreadOptions` (name prefix and stack size; threads are named `{prefix}-{n}`).
 - Inside a task wrapped by `adaptif_gatotkaca_utils::gk_forbid_blocking`, `GkReplyReceiver::wait` panics instead of blocking when its value is not there yet; handing a read to a `GkReadPool` never blocks.
 
 ### Transactions in async code

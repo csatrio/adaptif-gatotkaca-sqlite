@@ -111,7 +111,7 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
   throughput and CPU use before changing them (the last section of `bench_vs_rusqlite` prints both). `GkSpinOptions`
   (`config.rs`) turns either side off; keep the spinning-off test in `tests/test_sqlite_features.rs` passing.
 - `counter.rs`: values, parameters, the write outcome and the commit counter.
-- `thread_options.rs`: `GkThreadOptions`, for the writer thread.
+- `thread_options.rs`: `GkThreadOptions` (name prefix, stack size), for the writer thread and the read pool.
 - `erased.rs`: `erased_closure!`, which stores a closure without a trait object.
 - `sync_api.rs`: the synchronous methods of `GkSqliteDb`.
 - `connection_api.rs`: the methods of rusqlite's `Connection` that `GkSqliteDb` mirrors (queries, pragmas, state,

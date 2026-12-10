@@ -352,18 +352,10 @@ fn many_writes_in_flight_all_complete_by_polling() {
 // ==== Writer thread options ====
 
 #[test]
-fn writer_thread_options_name_the_thread_and_run_the_hooks() {
-    static STARTED: AtomicUsize = AtomicUsize::new(0);
-    static STOPPED: AtomicUsize = AtomicUsize::new(0);
+fn writer_thread_options_name_the_thread() {
     let options = GkThreadOptions::default()
         .named("my-writer")
-        .stack_size(512 * 1024)
-        .on_start(move |_| {
-            STARTED.fetch_add(1, Ordering::SeqCst);
-        })
-        .on_stop(move |_| {
-            STOPPED.fetch_add(1, Ordering::SeqCst);
-        });
+        .stack_size(512 * 1024);
     let (_dir, db) = open_with(
         GkSqliteConfig::builder()
             .writer_thread(options)
@@ -374,23 +366,6 @@ fn writer_thread_options_name_the_thread_and_run_the_hooks() {
         .transaction(|_| Ok(thread::current().name().map(str::to_owned)))
         .unwrap();
     assert_eq!(name.as_deref(), Some("my-writer-0"));
-    assert_eq!(STARTED.load(Ordering::SeqCst), 1);
-    // Dropping the database joins the writer, so the stop hook has run.
-    drop(db);
-    assert_eq!(STOPPED.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn the_stop_hook_runs_when_the_thread_panics() {
-    static STOPPED: AtomicUsize = AtomicUsize::new(0);
-    let options = GkThreadOptions::default().on_stop(move |_| {
-        STOPPED.fetch_add(1, Ordering::SeqCst);
-    });
-    let handle = options
-        .spawn_thread(0, || panic!("expected by the test"))
-        .unwrap();
-    assert!(handle.join().is_err());
-    assert_eq!(STOPPED.load(Ordering::SeqCst), 1);
 }
 
 /// Counts its drops, to show when a closure's captures are freed.
@@ -403,31 +378,14 @@ impl Drop for GkProbe {
 }
 
 #[test]
-fn a_panicking_writer_start_hook_fails_open_as_a_panic() {
-    let config = GkSqliteConfig::builder()
-        .writer_thread(GkThreadOptions::default().on_start(|_| panic!("start hook")))
-        .build()
-        .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("start_panic.db");
-    assert!(matches!(
-        GkSqliteDb::open(path.to_str().unwrap(), config),
-        Err(GkSqliteErrorEnum::Panic(GkPanicError::WRITER_START))
-    ));
-}
-
-#[test]
 fn closures_given_to_the_database_are_freed() {
     static FREED: AtomicUsize = AtomicUsize::new(0);
-    let [hook, start, run, refused] = std::array::from_fn(|_| GkProbe(&FREED));
+    let [hook, run, refused] = std::array::from_fn(|_| GkProbe(&FREED));
     let config = GkSqliteConfig::builder()
         .on_connection_open(move |_, _| {
             let _ = &hook;
             Ok(())
         })
-        .writer_thread(GkThreadOptions::default().on_start(move |_| {
-            let _ = &start;
-        }))
         .busy_timeout(Duration::from_millis(200))
         .build()
         .unwrap();
@@ -451,11 +409,11 @@ fn closures_given_to_the_database_are_freed() {
     assert_eq!(
         FREED.load(Ordering::SeqCst),
         2,
-        "only the two hooks are still held"
+        "only the hook is still held"
     );
 
     drop(db);
-    assert_eq!(FREED.load(Ordering::SeqCst), 4);
+    assert_eq!(FREED.load(Ordering::SeqCst), 3);
 }
 
 // ==== Writer regressions ====
@@ -1898,15 +1856,6 @@ mod pooled_reads {
     }
 
     #[test]
-    fn a_pool_whose_thread_cannot_start_is_an_error() {
-        let options = GkThreadOptions::default().on_start(|index| {
-            assert!(index == 0, "expected by the test");
-        });
-        let made = GkReadPool::with_options(NonZeroUsize::new(2).unwrap(), 1, &options);
-        assert!(made.is_err());
-    }
-
-    #[test]
     fn a_pooled_read_is_refused_inside_the_threads_transaction() {
         let (_dir, db) = open_seeded();
         let pool = pool(1, 1);
@@ -1949,18 +1898,13 @@ mod pooled_reads {
     }
 
     #[test]
-    fn dropping_the_pool_runs_what_was_queued_and_joins_its_threads() {
-        static STOPPED: AtomicUsize = AtomicUsize::new(0);
+    fn dropping_the_pool_runs_what_was_queued() {
         let (_dir, db) = open_seeded();
-        let options = GkThreadOptions::default().named("gk-read").on_stop(|_| {
-            STOPPED.fetch_add(1, Ordering::SeqCst);
-        });
-        let pool = GkReadPool::with_options(NonZeroUsize::new(3).unwrap(), 8, &options).unwrap();
+        let pool = self::pool(3, 8);
         let reads: Vec<_> = (0..12)
             .map(|_| db.query_row_on(&pool, "SELECT id FROM t", (), |r| r.get::<_, i64>(0)))
             .collect();
         drop(pool);
-        assert_eq!(STOPPED.load(Ordering::SeqCst), 3, "every thread joined");
         for read in reads {
             assert_eq!(block_on(read).unwrap(), 1);
         }

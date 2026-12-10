@@ -15,18 +15,13 @@
 
 use crate::{
     GkPanicError, GkSqliteDb, erased::erased_closure, error::GkSqliteErrorEnum,
-    refcount::intrusive_refcount, reply::GkReplySender, thread_options::GkThreadOptions,
+    reply::GkReplySender, thread_options::GkThreadOptions,
 };
-use adaptif_gatotkaca_threadpool::{GkArc, GkCount, GkThreadPool};
+use adaptif_gatotkaca_threadpool::{GkArc, GkThreadPool};
 use std::{
-    cell::Cell,
     fmt, io,
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
     time::Duration,
 };
 
@@ -145,20 +140,6 @@ impl<P: GkDbAsyncRead> GkDbAsyncRead for &P {
 // Pool Definition
 // ============================================================================
 
-thread_local! {
-    /// The index a pool thread's hooks are given, set by its start hook.
-    static READ_THREAD_INDEX: Cell<usize> = const { Cell::new(0) };
-}
-
-/// What the pool shares with its start hook.
-struct GkReadPoolLoad {
-    /// The next thread index the start hook hands out.
-    next_index: AtomicUsize,
-    refs: GkCount,
-}
-
-intrusive_refcount!(GkReadPoolLoad);
-
 /// A pool of threads for reads, the default [`GkDbAsyncRead`], on `adaptif-gatotkaca-threadpool`'s `GkThreadPool`: a
 /// fixed set of threads that take reads from per-producer lock-free rings.
 ///
@@ -189,67 +170,31 @@ impl GkReadPool {
         )
     }
 
-    /// [`new`](Self::new), with the threads' name prefix (threads are named `"{prefix}-{n}"`), stack size and hooks
-    /// from `options`. The hooks get the thread's index, `0..threads`, in the order the threads start.
+    /// [`new`](Self::new), with the threads' name prefix (threads are named `"{prefix}-{n}"`) and stack size from
+    /// `options`.
     ///
     /// # Errors
-    /// As [`new`](Self::new), and when the name holds a NUL byte or a start hook panics: the threads are stopped again.
+    /// As [`new`](Self::new), and when the name holds a NUL byte.
     pub fn with_options(
         threads: NonZeroUsize,
         queue_capacity: usize,
         options: &GkThreadOptions,
     ) -> io::Result<Self> {
         let threads = threads.get();
-        let load = GkReadPoolLoad {
-            next_index: AtomicUsize::new(0),
-            refs: GkCount::new(),
-        }
-        .into_counted();
-        // Each thread says, once its start hook has returned, whether the hook went through.
-        let (started, has_started) = mpsc::channel::<bool>();
-        let (start_options, stop_options) = (options.clone(), options.clone());
         let mut builder = GkThreadPool::builder()
             .core_threads(threads)
             .max_threads(threads)
             .keep_alive(None)
             .queue_capacity(queue_capacity)
-            .thread_name(options.prefix())
-            .on_thread_start(move || {
-                let index = load.next_index.fetch_add(1, Ordering::Relaxed);
-                READ_THREAD_INDEX.with(|cell| cell.set(index));
-                let went_through =
-                    catch_unwind(AssertUnwindSafe(|| start_options.run_on_start(index))).is_ok();
-                // BRANCH: the hook panicked: construction fails (the thread pool would only report it and go on)
-                if !went_through {
-                    log::error!("the on_start hook of read pool thread {index} panicked");
-                }
-                // `Err`: construction is over and stopped listening; a thread the pool starts later (after the system
-                // refused one) has nobody to tell, and its hook's panic is in the log above.
-                let _ = started.send(went_through);
-            })
-            .on_thread_stop(move || {
-                let index = READ_THREAD_INDEX.with(Cell::get);
-                // BRANCH: the hook panicked: the thread exits all the same
-                if catch_unwind(AssertUnwindSafe(|| stop_options.run_on_stop(index))).is_err() {
-                    log::error!("the on_stop hook of read pool thread {index} panicked");
-                }
-            });
+            .thread_name(options.prefix());
         // BRANCH: a stack size was configured
         if let Some(bytes) = options.stack_size_bytes() {
             builder = builder.stack_size(bytes);
         }
-        let pool = builder.build()?;
-        // Every thread through its start hook, so a hook's panic fails construction. The channel's `recv` does the
-        // waiting. `Err` cannot come while the pool lives (its hook holds the sender); taken as a failed start.
-        let went_through = (0..threads).all(|_| has_started.recv().unwrap_or(false));
-        // BRANCH: a start hook panicked: stop the threads again
-        if !went_through {
-            pool.shutdown_timeout(Duration::MAX);
-            return Err(io::Error::other(
-                "a read pool thread's on_start hook panicked",
-            ));
-        }
-        Ok(Self { pool, threads })
+        Ok(Self {
+            pool: builder.build()?,
+            threads,
+        })
     }
 
     /// How many threads the pool has.
@@ -283,8 +228,7 @@ impl fmt::Debug for GkReadPool {
 
 impl Drop for GkReadPool {
     fn drop(&mut self) {
-        // Every read was spawned mandatory, so the threads run what is queued, then exit, each after its stop hook;
-        // this waits for all of that. It does not wait when called on one of the pool's own threads (a read held the
+        // Every read was spawned mandatory, so the threads run what is queued, then exit; this waits for all of that. It does not wait when called on one of the pool's own threads (a read held the
         // last owner of the pool), which cannot wait for itself: the threads finish and exit after this returns.
         self.pool.shutdown_timeout(Duration::MAX);
     }
@@ -297,7 +241,10 @@ impl Drop for GkReadPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+    };
 
     #[test]
     fn many_threads_spawn_on_one_pool_at_once() {

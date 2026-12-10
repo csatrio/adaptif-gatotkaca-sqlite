@@ -70,7 +70,7 @@ impl GkPanicError {
     pub const FUTURE_POLLED_AGAIN: Self = Self(3);
     /// The calling thread is exiting and its thread-local readers are gone.
     pub const THREAD_EXITING: Self = Self(4);
-    /// The writer thread panicked before it opened the database: in its `on_start` hook, for one.
+    /// The writer thread panicked before it opened the database.
     pub const WRITER_START: Self = Self(5);
     /// A registration made with `apply_to_connections` (or a function, collation or hook registered at run time)
     /// panicked while a reader applied it.
