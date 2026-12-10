@@ -412,24 +412,14 @@ On an async runtime, a read on the calling thread stalls that worker thread for 
 
 A pool is anything that implements `GkDbAsyncRead`: one method, `spawn_read(&self, job: GkReadJob)`, which runs the job once on a thread of its choosing (`job.run()`), or drops it (the future then ends with `GkSqliteErrorEnum::ReadNotRun`). `GkReadJob` is one concrete `Send + 'static` type whatever read it carries, so the trait needs no generics and no trait objects.
 
-The default is `GkReadPool`, a fixed set of threads of `adaptif-gatotkaca-threadpool`'s `GkThreadPool` (lock-free per-producer rings; any free thread takes the next read). It holds at most `threads * (queue_per_thread + 1)` reads, queued or running; past that, `GkWhenFull` decides: `Wait` blocks the caller until a read ends, `RunHere` runs the read on the calling thread (which then opens a read connection of its own). `try_spawn` gives the read back instead, for a pool that overflows elsewhere:
+The default is `GkReadPool`, a fixed set of threads of `adaptif-gatotkaca-threadpool`'s `GkThreadPool` (lock-free per-producer rings; any free thread takes the next read). It holds at most `threads * (queue_per_thread + 1)` reads, queued or running; past that, `spawn_read` waits until a read ends. It never hands a read back or runs it elsewhere: size `queue_per_thread` for the reads you keep in flight.
 
 ```rust
-use adaptif_gatotkaca_sqlite::{GkDbAsyncRead, GkReadJob, GkReadPool, GkWhenFull};
+use adaptif_gatotkaca_sqlite::GkReadPool;
 use std::num::NonZeroUsize;
 
-// Four reading threads, eight queued reads each; past that, tokio's blocking threads take the overflow.
-struct GkReads(GkReadPool);
-
-impl GkDbAsyncRead for GkReads {
-    fn spawn_read(&self, job: GkReadJob) {
-        if let Err(job) = self.0.try_spawn(job) {
-            tokio::task::spawn_blocking(move || job.run());
-        }
-    }
-}
-
-let reads = GkReads(GkReadPool::new(NonZeroUsize::new(4).unwrap(), 8, GkWhenFull::Wait)?);
+// Four reading threads, eight queued reads each.
+let reads = GkReadPool::new(NonZeroUsize::new(4).unwrap(), 8)?;
 let n: i64 = db.query_row_on(&reads, "SELECT COUNT(*) FROM users", (), |r| r.get(0)).await?;
 ```
 
@@ -439,7 +429,7 @@ let n: i64 = db.query_row_on(&reads, "SELECT COUNT(*) FROM users", (), |r| r.get
 - A panic in the read becomes `Panic(GkPanicError::POOLED_READ)`; the thread goes on.
 - Dropping a `GkReadPool` runs every read it took, then waits for its threads to exit. `GkReadPool::with_options` takes `GkThreadOptions` (name prefix, stack size, hooks; threads are named `{prefix}-{n}`, and the hooks get an index `0..threads`); an `on_start` hook that panics fails it. `in_flight()` says how many reads it holds.
 - A queue of 0 takes a read only while one of its threads is free.
-- Inside a task wrapped by `adaptif_gatotkaca_utils::gk_forbid_blocking`, `GkWhenFull::Wait` panics instead of blocking when the pool is full (the read ends with `ReadNotRun`), as `GkReplyReceiver::wait` does when its value is not there yet: the async API itself never waits there.
+- Inside a task wrapped by `adaptif_gatotkaca_utils::gk_forbid_blocking`, a full `GkReadPool` panics instead of waiting (the read ends with `ReadNotRun`), as `GkReplyReceiver::wait` does when its value is not there yet.
 
 ### Transactions in async code
 

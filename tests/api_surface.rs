@@ -99,7 +99,7 @@ fn batching_rows_and_journal_mode_paths_resolve() {
 fn async_guards_and_pooled_reads_resolve_and_are_send() {
     use adaptif_gatotkaca_sqlite::{
         GkAsyncSavepoint, GkAsyncTransaction, GkBeginFuture, GkDbAsyncRead, GkReadJob, GkReadPool,
-        GkSqliteFuture, GkWhenFull,
+        GkSqliteFuture,
     };
     fn send<T: Send>() {}
     fn send_static<T: Send + 'static>() {}
@@ -142,8 +142,8 @@ fn async_guards_and_pooled_reads_resolve_and_are_send() {
     }
     let begin: fn(&GkSqliteDb) -> GkBeginFuture = GkSqliteDb::transaction_async;
     let _ = begin;
-    let when = GkWhenFull::RunHere;
-    assert_ne!(when, GkWhenFull::Wait);
+    let new: fn(std::num::NonZeroUsize, usize) -> std::io::Result<GkReadPool> = GkReadPool::new;
+    let _ = new;
     let db = GkSqliteDb::open(":memory:", GkSqliteConfig::default()).unwrap();
     let read = db.read_on(&GkInline, |conn| {
         Ok(conn.query_row("SELECT 7", [], |r| r.get::<_, i64>(0))?)

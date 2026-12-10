@@ -56,8 +56,9 @@ README; rules for working on the code belong here.
   count of the reads it holds. A `GkThreadPool` handle is `!Sync` but cheap to clone, each clone with its own
   queue lane: a spawning thread clones its own once per pool (from the pool's root handle, taken with a
   compare-exchange for that clone) and keeps it in a thread-local keyed by pool id, swept when a pool drops
-  (`sweep_closed`, `read_pool.rs`). `GkWhenFull::Wait` is the one blocking wait reachable from the async API, and only when
-  the application picks it. A plain synchronous
+  (`sweep_closed`, `read_pool.rs`). A full `GkReadPool` waits for room, always: it never hands a read back or runs it
+  elsewhere (the owner's decision: callers wait for the executor). That wait is the one blocking wait reachable from
+  the async API. A plain synchronous
   write may run on the calling thread too, through the writer's seat (`GkWriterSeat` in `writer.rs`): only the thread
   holding the seat touches the writer's state; the writer lends it only while it sleeps with no transaction, session,
   batch or queued work, in autocommit mode, and reclaims it before each message; a caller backs off while anything is

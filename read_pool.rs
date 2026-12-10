@@ -122,21 +122,18 @@ impl GkReadJob {
 /// Where reads go to run: a thread pool, an async runtime's blocking pool, or both.
 ///
 /// `spawn_read` must run the job, on some thread, once, or drop it (its future then ends with
-/// [`GkSqliteErrorEnum::ReadNotRun`]). It may run it at once on the calling thread; it should not block for long,
-/// since it is called from the code that asked for the read, which may be an async task. Each thread that runs jobs
-/// gets a read connection of each database it reads, kept until the thread exits or the database drops: long-lived
-/// threads keep them warm.
+/// [`GkSqliteErrorEnum::ReadNotRun`]). It may wait for room, as [`GkReadPool`] does. Each thread that runs jobs gets a
+/// read connection of each database it reads, kept until the thread exits or the database drops: long-lived threads
+/// keep them warm.
 ///
-/// [`GkReadPool`] implements it. To overflow a full pool to tokio's blocking threads instead of waiting:
+/// [`GkReadPool`] implements it. Another pool is one method, as tokio's blocking threads:
 ///
 /// ```ignore
-/// struct GkTokioReads(GkReadPool);
+/// struct GkTokioReads;
 ///
 /// impl GkDbAsyncRead for GkTokioReads {
 ///     fn spawn_read(&self, job: GkReadJob) {
-///         if let Err(job) = self.0.try_spawn(job) {
-///             tokio::task::spawn_blocking(move || job.run());
-///         }
+///         drop(tokio::task::spawn_blocking(move || job.run()));
 ///     }
 /// }
 /// ```
@@ -154,17 +151,6 @@ impl<P: GkDbAsyncRead> GkDbAsyncRead for &P {
 // ============================================================================
 // Pool Definition
 // ============================================================================
-
-/// What a [`GkReadPool`] does with a read when it already holds as many as it may.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum GkWhenFull {
-    /// Blocks the calling thread until a read ends and makes room. On an async runtime that stalls the task's worker
-    /// thread: implement [`GkDbAsyncRead`] yourself to overflow elsewhere.
-    Wait,
-    /// Runs the read on the calling thread, as `read` would, with that thread's own read connection.
-    RunHere,
-}
 
 thread_local! {
     /// The index a pool thread's hooks are given, set by its start hook.
@@ -278,8 +264,8 @@ impl Drop for GkRootRelease<'_> {
 /// `GkThreadPool` (a fixed set of threads that take reads from per-producer lock-free rings).
 ///
 /// The pool holds at most `threads * (queue_per_thread + 1)` reads at once, queued or running: with a queue of 0 it
-/// takes a read only while one of its threads is free. Beyond that, [`GkWhenFull`] says what happens, or
-/// [`try_spawn`](Self::try_spawn) gives the read back. Any free thread takes the oldest read of a producer's lane.
+/// takes a read only while one of its threads is free. Beyond that, [`spawn_read`](GkDbAsyncRead::spawn_read) waits
+/// for a read to end. Any free thread takes the oldest read of a producer's lane.
 ///
 /// The pool does not hold the databases: a read holds its own. Dropping the pool lets its threads finish every read it
 /// took, then waits for them to exit; the threads' read connections close as they do. (Dropped by a read on one of its
@@ -291,7 +277,6 @@ pub struct GkReadPool {
     threads: usize,
     /// Most reads held at once.
     limit: usize,
-    when_full: GkWhenFull,
 }
 
 impl GkReadPool {
@@ -300,15 +285,10 @@ impl GkReadPool {
     ///
     /// # Errors
     /// The operating system would not start a thread: those started are stopped again.
-    pub fn new(
-        threads: NonZeroUsize,
-        queue_per_thread: usize,
-        when_full: GkWhenFull,
-    ) -> io::Result<Self> {
+    pub fn new(threads: NonZeroUsize, queue_per_thread: usize) -> io::Result<Self> {
         Self::with_options(
             threads,
             queue_per_thread,
-            when_full,
             &GkThreadOptions::default().named("gk-read"),
         )
     }
@@ -321,7 +301,6 @@ impl GkReadPool {
     pub fn with_options(
         threads: NonZeroUsize,
         queue_per_thread: usize,
-        when_full: GkWhenFull,
         options: &GkThreadOptions,
     ) -> io::Result<Self> {
         let threads = threads.get();
@@ -395,7 +374,6 @@ impl GkReadPool {
             load,
             threads,
             limit,
-            when_full,
         })
     }
 
@@ -409,42 +387,46 @@ impl GkReadPool {
         self.load.in_flight.load(Ordering::Relaxed)
     }
 
-    /// Takes the read without waiting. `Err(job)`: the pool holds as many reads as it may, and the read is the
-    /// caller's again.
-    pub fn try_spawn(&self, job: GkReadJob) -> Result<(), GkReadJob> {
-        // A compare-exchange loop rather than `fetch_update`, which the MSRV has but the pinned toolchain deprecates.
+    /// Takes a place for one read, waiting while the pool holds as many as it may: it looks again, awake for a
+    /// moment, then sleeping a little longer each time, up to a millisecond.
+    fn reserve(&self) {
+        let backoff = Backoff::new();
+        let mut asleep = Duration::from_micros(20);
         let mut held = self.load.in_flight.load(Ordering::Relaxed);
         loop {
-            // BRANCH: full
-            if held >= self.limit {
-                return Err(job);
-            }
-            // Acquire: pairs with the Release of the read whose place this takes.
-            match self.load.in_flight.compare_exchange_weak(
-                held,
-                held + 1,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(now) => held = now,
-            }
-        }
-        let slot = GkLoadSlot(self.load.clone());
-        self.with_handle(|pool| {
-            // Mandatory: a read the pool took runs even when the pool is dropped before it starts. The handle is
-            // dropped at once, which detaches the task: the read answers its own future.
-            drop(pool.spawn_mandatory(move || {
-                // A read's own panic is caught inside `run`; this one is from dropping what it held (a hook in a
-                // database that closed there). The thread pool would catch it too, into a handle nobody reads.
-                if catch_unwind(AssertUnwindSafe(|| job.run())).is_err() {
-                    log::error!("a read pool thread caught a panic after a read");
+            // BRANCH: room: take it (a compare-exchange loop rather than `fetch_update`, which the MSRV has but the
+            // pinned toolchain deprecates)
+            if held < self.limit {
+                // Acquire: pairs with the Release of the read whose place this takes.
+                match self.load.in_flight.compare_exchange_weak(
+                    held,
+                    held + 1,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return,
+                    Err(now) => {
+                        held = now;
+                        continue;
+                    }
                 }
-                // After the read: its place frees once it has answered and let go of its database.
-                drop(slot);
-            }));
-        });
-        Ok(())
+            }
+            // BRANCH: full, inside a task that must not block
+            if gk_blocking_forbidden() {
+                blocking_forbidden(
+                    "GkReadPool::spawn_read on a full pool",
+                    "a pool with room for every read in flight (queue_per_thread)",
+                );
+            }
+            // BRANCH: full: awake a moment first, then asleep; no lock or condition variable on the read path
+            if backoff.is_completed() {
+                thread::sleep(asleep);
+                asleep = (asleep * 2).min(Duration::from_millis(1));
+            } else {
+                backoff.snooze();
+            }
+            held = self.load.in_flight.load(Ordering::Relaxed);
+        }
     }
 
     /// Runs `f` with the calling thread's own handle of the thread pool, cloned from the root on its first spawn.
@@ -505,52 +487,30 @@ impl GkReadPool {
             backoff.snooze();
         }
     }
-
-    /// Takes the read, waiting while the pool is full: it looks again, awake for a moment, then sleeping a little
-    /// longer each time, up to a millisecond.
-    ///
-    /// # Panics
-    /// When it would wait inside a task wrapped by `adaptif_gatotkaca_utils::gk_forbid_blocking`: the read is dropped
-    /// first, which ends its future with [`GkSqliteErrorEnum::ReadNotRun`]. Use [`try_spawn`](Self::try_spawn) and
-    /// overflow elsewhere there, or [`GkWhenFull::RunHere`].
-    pub fn spawn_waiting(&self, job: GkReadJob) {
-        let backoff = Backoff::new();
-        let mut asleep = Duration::from_micros(20);
-        let mut job = job;
-        loop {
-            match self.try_spawn(job) {
-                Ok(()) => return,
-                Err(back) => job = back,
-            }
-            // BRANCH: full, inside a task that must not block
-            if gk_blocking_forbidden() {
-                drop(job);
-                blocking_forbidden(
-                    "GkReadPool::spawn_waiting (GkWhenFull::Wait)",
-                    "GkWhenFull::RunHere or a GkDbAsyncRead that overflows elsewhere",
-                );
-            }
-            // BRANCH: awake a moment first, then asleep: no lock or condition variable on the read path
-            if backoff.is_completed() {
-                thread::sleep(asleep);
-                asleep = (asleep * 2).min(Duration::from_millis(1));
-            } else {
-                backoff.snooze();
-            }
-        }
-    }
 }
 
 impl GkDbAsyncRead for GkReadPool {
+    /// Queues the read, waiting while the pool is full.
+    ///
+    /// # Panics
+    /// When it would wait inside a task wrapped by `adaptif_gatotkaca_utils::gk_forbid_blocking`. The read is dropped
+    /// as the panic unwinds, which ends its future with [`GkSqliteErrorEnum::ReadNotRun`].
     fn spawn_read(&self, job: GkReadJob) {
-        match self.when_full {
-            GkWhenFull::Wait => self.spawn_waiting(job),
-            GkWhenFull::RunHere => {
-                if let Err(job) = self.try_spawn(job) {
-                    job.run();
+        self.reserve();
+        let slot = GkLoadSlot(self.load.clone());
+        self.with_handle(|pool| {
+            // Mandatory: a read the pool took runs even when the pool is dropped before it starts. The handle is
+            // dropped at once, which detaches the task: the read answers its own future.
+            drop(pool.spawn_mandatory(move || {
+                // A read's own panic is caught inside `run`; this one is from dropping what it held (a hook in a
+                // database that closed there). The thread pool would catch it too, into a handle nobody reads.
+                if catch_unwind(AssertUnwindSafe(|| job.run())).is_err() {
+                    log::error!("a read pool thread caught a panic after a read");
                 }
-            }
-        }
+                // After the read: its place frees once it has answered and let go of its database.
+                drop(slot);
+            }));
+        });
     }
 }
 
@@ -560,7 +520,6 @@ impl fmt::Debug for GkReadPool {
             .field("threads", &self.threads)
             .field("limit", &self.limit)
             .field("in_flight", &self.in_flight())
-            .field("when_full", &self.when_full)
             .finish()
     }
 }
@@ -604,7 +563,7 @@ mod tests {
     }
 
     fn pool() -> GkReadPool {
-        GkReadPool::new(NonZeroUsize::new(1).unwrap(), 0, GkWhenFull::Wait).unwrap()
+        GkReadPool::new(NonZeroUsize::new(1).unwrap(), 0).unwrap()
     }
 
     #[test]
