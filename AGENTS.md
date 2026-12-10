@@ -53,8 +53,9 @@ README; rules for working on the code belong here.
 - The crate starts one `std::thread`, the writer, and no other of its own accord; reads run on the calling thread,
   or on a thread of the `GkDbAsyncRead` the caller hands them to. `GkReadPool` (`read_pool.rs`) is the one pool the
   crate has: on a `GkThreadPool` (`adaptif-gatotkaca-threadpool`), a fixed one it builds or one the application passes
-  in (`from_threadpool`; only a pool it built is shut down when it drops), with no bound of its own: a read waits in the
-  thread pool's queue. A `GkThreadPool` is `Send + Sync` (0.2.0): `GkReadPool` holds one and every thread spawns on it, the library keeping each spawning
+  in (`from_threadpool`). It keeps no ownership flag: the thread pool's owner handle alone can shut it down (0.3.0), so
+  `Drop` just calls `shutdown_timeout`, which does nothing on a clone. It has no bound of its own: a read waits in the
+  thread pool's queue. A `GkThreadPool` is `Send + Sync`: `GkReadPool` holds one and every thread spawns on it, the library keeping each spawning
   thread's queue lane in its own thread-local (freed when the thread exits, or when it spawns on another new pool; the last handle's
   dropper frees its own at once). Don't add a handle cache, a lock or a map of handles around it. A read handed to `GkReadPool` waits for the executor, always: it is never handed back
   or run elsewhere (the owner's decision). Waiting belongs to the channel and the thread pool, tuned through their

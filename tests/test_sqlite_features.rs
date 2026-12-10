@@ -1947,6 +1947,15 @@ mod pooled_reads {
     }
 
     #[test]
+    fn a_read_pool_given_the_owner_shuts_the_threads_down() {
+        let owner = GkThreadPool::new(1);
+        let clone = owner.clone();
+        assert!(owner.is_my_pool() && !clone.is_my_pool());
+        drop(GkReadPool::from_threadpool(owner));
+        assert_eq!(clone.stats().threads, 0);
+    }
+
+    #[test]
     fn dropping_a_read_pool_that_made_its_threads_shuts_them_down() {
         let reads = pool(2, 4);
         assert_eq!(reads.threads(), 2);
