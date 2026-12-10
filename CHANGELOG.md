@@ -31,7 +31,10 @@
 - `backup("temp", ..)` returned `Ok` with an empty copy; `backup` and `serialize` now refuse `temp`. `serialize` of an empty database failed with `out of memory`.
 - `set_reader_memory` under an authorizer that denies pragmas returned `Ok` and then broke every read.
 - A panicking destructor of a replaced registration could stop the writer.
-- A closure that committed its transaction and then returned `Err` did not publish the commit, and outside autocommit mode a closure's `COMMIT` failed the writes batched with it although they were committed.
+- A closure that committed its transaction and then returned `Err` did not publish the commit, and outside autocommit mode a closure's `COMMIT` failed the writes batched with it although they were committed. With `hooks`, a closure now has a transaction of its own also outside autocommit mode, and a failure after its `COMMIT` no longer fails the call or refuses what it runs next.
+- Writes that a thread had queued before it exited holding a transaction could run on their own, committed, while other threads kept the writer busy.
+- Dropping the database could commit writes that waited behind a transaction, which should fail.
+- `execute_many` of a statement that changes no row reported an earlier write's count.
 - `backup` of a WAL database never finished while writes went on: it copies one snapshot now.
 - `serialize` and the schema lookups failed for, or answered stale about, a schema named with an SQL keyword.
 - A batch refused with `TransactionAborted` could still change a flag setting of the writer connection.

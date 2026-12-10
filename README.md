@@ -364,7 +364,7 @@ The writer commits the writes waiting in its queue together: one transaction, on
 **With batching on**, writes in one batch share a fate:
 
 - A failure that ends the transaction fails every write in it: SQLite's own rollback (`INSERT OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk), a commit hook that says no, a `COMMIT` that fails. Each caller gets the error, and none of the batch is kept. A write that fails on its own (a constraint, say) is undone alone, through a savepoint, and the others are kept.
-- Outside autocommit mode (`autocommit_mode = false`), a `transaction` closure joins the batch too. A closure that rolls the transaction back (or has SQLite do it) then fails the other writes of its batch, and so does one that tries to commit it without the `hooks` feature; with the feature, its `COMMIT` commits theirs too, and they succeed (see [Hooks](#hooks)). Don't end the closure's transaction: return `Ok` or `Err`. In autocommit mode a closure has a transaction of its own, and this cannot happen.
+- Outside autocommit mode (`autocommit_mode = false`), a `transaction` closure joins the batch too, unless the `hooks` feature is on. A closure that rolls the transaction back, has SQLite do it, or tries to commit it then fails the other writes of its batch. Don't end the closure's transaction: return `Ok` or `Err`. In autocommit mode, and with `hooks` (see [Hooks](#hooks)), a closure has a transaction of its own, and this cannot happen.
 
 **With batching off** (`GkSqliteConfig::builder().autobatch(false)`, or `db.set_autobatch(false)`), every write and every closure has a transaction of its own, committed before the next one begins:
 
@@ -410,7 +410,7 @@ adaptif-gatotkaca-sqlite = { version = "0.4", features = ["hooks"] }
 | SQLite rolls back (`INSERT OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk), even if the closure ignores the error | the call fails | the call fails |
 | Statements run after the transaction is gone | refused: nothing of them is committed | refused after a rollback; after a commit they commit on their own |
 
-"The call fails" means `GkSqliteErrorEnum::TransactionAborted`, or the closure's own error if it returned one. It never returns `Ok` for writes that were not kept.
+"The call fails" means `GkSqliteErrorEnum::TransactionAborted`, or the closure's own error if it returned one. It does not return `Ok` for writes that were not kept (with `hooks`, see below for a `COMMIT` of the closure's own that fails).
 
 **Without `hooks`**, only the crate ends a closure's transaction, so one call is one transaction, whatever the closure runs:
 
@@ -430,12 +430,16 @@ Code that commits inside a closure has three ways out:
 
 If a closure must manage transactions itself (a migration tool that runs its own `BEGIN` and `COMMIT`), run it with `writer_connection` outside any transaction of your thread: the connection is the closure's own there, in autocommit mode, in both configurations.
 
-**With `hooks`**, a closure may commit its transaction (`COMMIT`, `END`), as it could on a plain connection. What it ran before is then durable even if it later returns `Err`; what it runs afterwards commits statement by statement. Outside autocommit mode with `autobatch` on, that commit also commits the writes of other callers batched ahead of the closure, and they are answered as committed.
+**With `hooks`**, a closure may commit its transaction (`COMMIT`, `END`), as it could on a plain connection. What it ran before is then durable even if it later returns `Err`. What it runs afterwards is as on a plain connection in autocommit mode: statement by statement, or in transactions it begins itself, and a failure there does not fail the call unless the closure returns it. A transaction it began and left open is committed if it returns `Ok` and rolled back if it returns `Err`.
+
+Handle the error of your own `COMMIT` (`?`). A `COMMIT` can fail, on a full disk for one; a closure that ignores that and returns `Ok` is told `Ok`.
+
+Because such a closure decides when its transaction commits, with `hooks` every closure has a transaction of its own, also outside autocommit mode: it does not share a commit with other callers' writes.
 
 ### What this does not cover
 
 - Statements sent as SQL (`execute`, `execute_batch`, `execute_async`) may use `BEGIN`, `COMMIT` and `ROLLBACK` in both configurations: see [BEGIN, COMMIT and savepoints in SQL](#begin-commit-and-savepoints-in-sql). Transaction guards and sessions are unaffected too.
-- With `autobatch` on and outside autocommit mode, a closure shares a transaction with other callers' writes. A closure that loses that transaction fails their writes as well: see [Batching](#batching-autobatch).
+- Without `hooks`, with `autobatch` on and outside autocommit mode, a closure shares a transaction with other callers' writes. A closure that loses that transaction fails their writes as well: see [Batching](#batching-autobatch).
 - `ROLLBACK TO` a savepoint you opened before calling the closure undoes your own earlier writes, as on a plain connection.
 
 ### Registering your own hooks (`hooks` on)

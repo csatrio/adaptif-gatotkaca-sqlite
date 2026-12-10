@@ -463,12 +463,6 @@ pub struct GkWriterRx<T: Send + 'static> {
 }
 
 impl<T: Send + 'static> GkWriterRx<T> {
-    /// [`GkWriterTx::queued`], seen from the consumer.
-    #[inline]
-    pub(crate) fn queued(&self) -> usize {
-        self.shared.queued.load(Ordering::Acquire)
-    }
-
     /// Tells the queue that the consumer has started on one message it received: [`GkWriterTx::queued`] counts it no
     /// longer. A consumer that never calls this leaves the count high, which only ever says "busy".
     #[inline]

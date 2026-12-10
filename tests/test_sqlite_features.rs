@@ -2959,3 +2959,133 @@ fn without_hooks_a_closure_cannot_commit_the_callers_transaction() {
         .unwrap();
     assert_eq!(ids(&db), [5]);
 }
+
+/// The queue keeps order per producer only: messages other threads send after a thread exited can be taken before what
+/// that thread sent before it did, which must still not run on its own.
+#[test]
+fn what_an_exited_thread_queued_never_runs_outside_its_transaction() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute_batch("CREATE TABLE t(v); CREATE TABLE u(v); CREATE TABLE s(v)")
+        .unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut leaked = 0i64;
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    for _ in 0..64 {
+                        drop(db.execute_async("INSERT INTO u VALUES (1)", ()));
+                    }
+                    db.execute("INSERT INTO u VALUES (1)", ()).ok();
+                }
+            });
+        }
+        for _ in 0..40 {
+            thread::scope(|exiting| {
+                exiting.spawn(|| {
+                    db.execute("BEGIN", ()).unwrap();
+                    drop(db.execute_async(
+                        "INSERT INTO s WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<20000) \
+                         SELECT sum(x) FROM c",
+                        (),
+                    ));
+                    for _ in 0..200 {
+                        drop(db.execute_async("INSERT INTO t VALUES (1)", ()));
+                    }
+                });
+            });
+            thread::sleep(Duration::from_millis(15));
+            leaked = db
+                .query_row("SELECT count(*) FROM t", (), |r| r.get(0))
+                .unwrap();
+            if leaked > 0 {
+                break;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(
+        leaked, 0,
+        "rows of a rolled back transaction were committed"
+    );
+}
+
+#[test]
+fn dropping_the_database_does_not_run_what_waits_behind_a_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drop.db");
+    let path = path.to_str().unwrap();
+    let db = GkSqliteDb::open(path, GkSqliteConfig::default()).unwrap();
+    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    db.execute_batch("BEGIN; INSERT INTO t VALUES (1)").unwrap();
+    let waiting = thread::scope(|scope| {
+        scope
+            .spawn(|| db.execute_async("INSERT INTO t VALUES (2)", ()))
+            .join()
+            .unwrap()
+    });
+    drop(db);
+    assert!(block_on(waiting).is_err());
+    let db = GkSqliteDb::open(path, GkSqliteConfig::default()).unwrap();
+    assert!(ids(&db).is_empty());
+}
+
+#[test]
+fn execute_many_counts_only_the_rows_it_changed() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute_batch("CREATE TABLE t(a)").unwrap();
+    db.execute("INSERT INTO t VALUES (1), (2), (3)", ())
+        .unwrap();
+    let outcome = db
+        .execute_many("DROP TABLE IF EXISTS absent", vec![(), ()])
+        .unwrap();
+    assert_eq!(outcome.rows, 0);
+}
+
+/// With the `hooks` feature a closure may commit. What it runs afterwards is plain autocommit: a failure there loses
+/// nothing of the committed transaction.
+#[cfg(feature = "hooks")]
+#[test]
+fn what_a_closure_runs_after_its_commit_is_its_own() {
+    for autocommit in [true, false] {
+        let config = GkSqliteConfig {
+            autocommit_mode: autocommit,
+            ..GkSqliteConfig::default()
+        };
+        let (_dir, db) = open_with(config);
+        db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        db.transaction(|conn| {
+            conn.execute("INSERT INTO t VALUES (1)", [])?;
+            conn.execute_batch("COMMIT")?;
+            conn.execute("INSERT INTO t VALUES (1)", []).unwrap_err();
+            conn.execute("INSERT INTO t VALUES (2)", [])?;
+            // A dry run.
+            conn.execute_batch("BEGIN; INSERT INTO t VALUES (9); ROLLBACK")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ids(&db), [1, 2], "autocommit = {autocommit}");
+        // A transaction begun after the commit is kept only if the closure succeeds.
+        let failed: Result<(), _> = db.transaction(|conn| {
+            conn.execute_batch(
+                "INSERT INTO t VALUES (3); COMMIT; BEGIN; INSERT INTO t VALUES (4)",
+            )?;
+            Err(GkSqliteErrorEnum::InvalidInput("after the commit"))
+        });
+        assert!(matches!(failed, Err(GkSqliteErrorEnum::InvalidInput(_))));
+        db.execute("INSERT INTO t VALUES (5)", ()).unwrap();
+        assert_eq!(ids(&db), [1, 2, 3, 5], "autocommit = {autocommit}");
+        // The same inside the thread's own transaction.
+        db.execute_batch("BEGIN").unwrap();
+        db.writer_connection(|conn| {
+            conn.execute_batch("INSERT INTO t VALUES (6); COMMIT")?;
+            conn.execute("INSERT INTO t VALUES (6)", []).unwrap_err();
+            Ok(())
+        })
+        .unwrap();
+        db.execute("INSERT INTO t VALUES (7)", ()).unwrap();
+        assert_eq!(ids(&db), [1, 2, 3, 5, 6, 7], "autocommit = {autocommit}");
+    }
+}

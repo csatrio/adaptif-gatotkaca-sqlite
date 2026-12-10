@@ -326,8 +326,8 @@ impl GkSqliteDb {
     /// the failure, and nothing it runs afterwards is committed.
     ///
     /// Without the `hooks` feature (the default) a `COMMIT` or `END` is refused too, and rolls the transaction back.
-    /// With it, what the closure commits stands, with the writes of other callers that share the transaction (outside
-    /// autocommit mode, with `autobatch` on), and this call returns the closure's result.
+    /// With it, what the closure commits stands and this call returns the closure's result; every closure then has a
+    /// transaction of its own, whatever `autocommit_mode` says. Handle the error of your own `COMMIT`.
     pub fn transaction<F, R>(&self, f: F) -> Result<R, GkSqliteErrorEnum>
     where
         F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteErrorEnum> + Send + 'static,
