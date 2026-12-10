@@ -142,6 +142,9 @@ test-rust:
     {{ watch }}
     cargo test -q --all-features --no-run
     watch test-rust {{ full_deadline }} 0 cargo test -q --all-features
+    # Without the features too: closures are held to stricter rules without `hooks`.
+    cargo test -q --no-run
+    watch test-rust-default {{ full_deadline }} 0 cargo test -q
 
 # The tests a filter selects, watched: one big test while it is being written or debugged.
 test-watch *filter:

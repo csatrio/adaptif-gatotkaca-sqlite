@@ -326,7 +326,18 @@ fn the_writer_connection_runs_a_closure_outside_any_transaction() {
     db.execute("INSERT INTO t (id, name) VALUES (3, 'y')", ())
         .unwrap();
     assert_eq!(names(&db), ["w", "y"]);
-    // Inside this thread's transaction, a closure that commits it publishes the commit, and ends the transaction.
+}
+
+/// Inside this thread's transaction, a closure that commits it publishes the commit, and ends the transaction. Without
+/// the `hooks` feature it cannot commit it.
+#[cfg(feature = "hooks")]
+#[test]
+fn a_connection_closure_commits_the_threads_transaction() {
+    let (_dir, db) = open();
+    db.execute("INSERT INTO t (id, name) VALUES (1, 'w')", ())
+        .unwrap();
+    db.execute("INSERT INTO t (id, name) VALUES (3, 'y')", ())
+        .unwrap();
     db.execute_batch("BEGIN; INSERT INTO t (id, name) VALUES (4, 'z')")
         .unwrap();
     let before = db.last_committed();

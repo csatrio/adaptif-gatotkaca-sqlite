@@ -23,7 +23,8 @@ pub enum GkSqliteErrorEnum {
     /// The transaction this thread opened was rolled back without its asking: it went unused for longer than
     /// `idle_transaction_timeout`, or SQLite rolled it back. Send `ROLLBACK` (or `BEGIN`) to go on.
     ///
-    /// Also the answer to a closure whose transaction was rolled back while it ran, by SQLite or by itself.
+    /// Also the answer to a closure that lost its transaction while it ran: rolled back by SQLite or by itself, or,
+    /// without the `hooks` feature, ended by it in any way.
     TransactionAborted,
     /// SQLite would not set the journal mode the pragmas ask for (the writer's, or the readers' if they set one), and
     /// kept another: `WAL` on an in-memory database, which has no file to keep a log beside, or on a filesystem

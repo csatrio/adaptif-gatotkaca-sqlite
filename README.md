@@ -190,7 +190,7 @@ let total: i64 = db.transaction(|conn| {
 
 - A panic in the closure is caught: its writes are rolled back, the call returns `Panic(GkPanicError::TRANSACTION_BODY)` and the writer goes on. This needs unwinding: with `panic = "abort"` in your profile the process ends instead.
 - Inside the closure, `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` nest as usual. Don't `COMMIT` or `ROLLBACK` the closure's transaction: return `Ok` or `Err`.
-- If the transaction is rolled back while the closure runs, by SQLite (`INSERT OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk) or by a `ROLLBACK` of its own, the call fails with `TransactionAborted` even if the closure ignored the error and returned `Ok`, and nothing the closure runs afterwards is committed. Inside your own `BEGIN` the transaction is lost as after any other rollback (below). The same holds for `writer_connection` inside a transaction you hold. The writer notices through its own `rollback_hook` and `commit_hook`: register yours with `GkSqliteDb::rollback_hook` and `commit_hook`, which are called as well; one set on the connection itself in `on_connection_open` is replaced by the writer's, and one set there later takes the writer's away, and with it this check.
+- If the transaction is lost while the closure runs (SQLite rolls it back, or the closure ends it), the call fails with `TransactionAborted`, even if the closure ignored the error. What a closure may do to its transaction depends on the `hooks` feature: see [Hooks](#hooks).
 
 ### BEGIN, COMMIT and savepoints in SQL
 
@@ -364,12 +364,12 @@ The writer commits the writes waiting in its queue together: one transaction, on
 **With batching on**, writes in one batch share a fate:
 
 - A failure that ends the transaction fails every write in it: SQLite's own rollback (`INSERT OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk), a commit hook that says no, a `COMMIT` that fails. Each caller gets the error, and none of the batch is kept. A write that fails on its own (a constraint, say) is undone alone, through a savepoint, and the others are kept.
-- Outside autocommit mode (`autocommit_mode = false`), a `transaction` closure joins the batch too. A closure that rolls the transaction back (or has SQLite do it) then fails the other writes of its batch; one that commits it (`COMMIT`, `END`) commits theirs too, and they succeed. Don't end the closure's transaction: return `Ok` or `Err`. In autocommit mode a closure has a transaction of its own, and this cannot happen.
+- Outside autocommit mode (`autocommit_mode = false`), a `transaction` closure joins the batch too. A closure that rolls the transaction back (or has SQLite do it) then fails the other writes of its batch, and so does one that tries to commit it without the `hooks` feature; with the feature, its `COMMIT` commits theirs too, and they succeed (see [Hooks](#hooks)). Don't end the closure's transaction: return `Ok` or `Err`. In autocommit mode a closure has a transaction of its own, and this cannot happen.
 
 **With batching off** (`GkSqliteConfig::builder().autobatch(false)`, or `db.set_autobatch(false)`), every write and every closure has a transaction of its own, committed before the next one begins:
 
 - What one caller does never decides another's outcome.
-- A closure that commits its own transaction is answered as on a connection of its own: what it did stands, its commit is published (`last_committed`), and the call returns the closure's result. One that rolls it back gets `TransactionAborted`, or the error it returned.
+- A closure that loses its transaction gets `TransactionAborted`, or the error it returned. With the `hooks` feature, one that commits it is answered as on a connection of its own: what it did stands, its commit is published (`last_committed`), and the call returns the closure's result.
 - The price is one `COMMIT` per write, and with `synchronous = FULL` one sync per write. A lone writer loses little: with nothing else queued, its write never shared a transaction anyway. Under many concurrent writers, expect throughput to fall toward that of writes run one after the other, which can be several times lower; measure with your own workload before turning it off in a write-heavy service.
 
 ### Pragmas
@@ -382,6 +382,72 @@ use adaptif_gatotkaca_sqlite::GkSqlitePragmas;
 let pragmas = GkSqlitePragmas::writer_default();
 pragmas.validate().expect("valid pragmas");
 ```
+
+## Hooks
+
+The cargo feature `hooks` is a compile-time switch, **off by default**. It does two things: it adds the methods that register hooks of your own, and it decides what a closure may do to the transaction it runs in.
+
+```toml
+# Off (default): strict closures, no hook methods.
+adaptif-gatotkaca-sqlite = "0.4"
+# On: hook methods, and a closure may commit.
+adaptif-gatotkaca-sqlite = { version = "0.4", features = ["hooks"] }
+```
+
+`preupdate_hook`, `session` and `modern-full` turn `hooks` on too. Cargo features add up across a dependency tree: if any crate in your build turns `hooks` on, it is on for all of them. Turning it on only permits more (a closure that succeeds without it behaves the same with it), but code that relies on a `COMMIT` being refused should not.
+
+### Closures and their transaction
+
+`transaction(|conn| ..)` is one atomic unit: what the closure did is committed as a whole when it returns `Ok`, and not at all when it returns `Err` or panics. The same holds for `writer_connection(|conn| ..)` called while your thread holds a transaction (`BEGIN`), and for everything built on these (`blob_write`).
+
+| What happens inside the closure | `hooks` off (default) | `hooks` on |
+|---|---|---|
+| Returns `Ok` | committed | committed |
+| Returns `Err`, or panics | rolled back | rolled back |
+| `SAVEPOINT`, `RELEASE`, `ROLLBACK TO` | work as usual | work as usual |
+| `COMMIT` or `END` | **refused and rolled back**; the call fails | the commit stands, and the call returns the closure's result |
+| `ROLLBACK` | the call fails | the call fails |
+| SQLite rolls back (`INSERT OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk), even if the closure ignores the error | the call fails | the call fails |
+| Statements run after the transaction is gone | refused: nothing of them is committed | refused after a rollback; after a commit they commit on their own |
+
+"The call fails" means `GkSqliteErrorEnum::TransactionAborted`, or the closure's own error if it returned one. It never returns `Ok` for writes that were not kept.
+
+**Without `hooks`**, only the crate ends a closure's transaction, so one call is one transaction, whatever the closure runs:
+
+```rust
+db.transaction(|conn| {
+    conn.execute("INSERT INTO t VALUES (1)", [])?;
+    conn.execute_batch("COMMIT")?; // refused: `COMMIT` becomes a rollback
+    Ok(())
+}); // Err(TransactionAborted), and row 1 is not there
+```
+
+Code that commits inside a closure has three ways out:
+
+- **Commit by returning.** Most closures need only drop the `COMMIT`.
+- **Two commits, two calls.** Split the work into two `transaction` calls.
+- **Partial rollback** inside one transaction: use a savepoint (`conn.savepoint()`), which may be released or rolled back as often as needed.
+
+If a closure must manage transactions itself (a migration tool that runs its own `BEGIN` and `COMMIT`), run it with `writer_connection` outside any transaction of your thread: the connection is the closure's own there, in autocommit mode, in both configurations.
+
+**With `hooks`**, a closure may commit its transaction (`COMMIT`, `END`), as it could on a plain connection. What it ran before is then durable even if it later returns `Err`; what it runs afterwards commits statement by statement. Outside autocommit mode with `autobatch` on, that commit also commits the writes of other callers batched ahead of the closure, and they are answered as committed.
+
+### What this does not cover
+
+- Statements sent as SQL (`execute`, `execute_batch`, `execute_async`) may use `BEGIN`, `COMMIT` and `ROLLBACK` in both configurations: see [BEGIN, COMMIT and savepoints in SQL](#begin-commit-and-savepoints-in-sql). Transaction guards and sessions are unaffected too.
+- With `autobatch` on and outside autocommit mode, a closure shares a transaction with other callers' writes. A closure that loses that transaction fails their writes as well: see [Batching](#batching-autobatch).
+- `ROLLBACK TO` a savepoint you opened before calling the closure undoes your own earlier writes, as on a plain connection.
+
+### Registering your own hooks (`hooks` on)
+
+`db.commit_hook`, `db.rollback_hook`, `db.update_hook` and `db.wal_hook` register on the writer connection, and `db.authorizer` on every connection; `None` removes a hook.
+
+The writer enforces the rules above with a commit hook and a rollback hook of its own, in both configurations, and calls yours from them. Register commit and rollback hooks through `GkSqliteDb`, not on a `Connection`:
+
+- one set on the connection inside `on_connection_open` is replaced by the writer's;
+- one set on it later (in `writer_connection` or `apply_to_connections`) takes the writer's away, and with it the protection: a closure whose transaction was rolled back can then be answered `Ok`.
+
+Your commit hook is asked once for each commit, which may carry the writes of many callers; returning `true` rolls all of them back.
 
 ## Async API
 

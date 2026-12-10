@@ -20,7 +20,9 @@ adaptif-gatotkaca-threadpool = "0.2.0"
 compact_str = "0.10.0"
 log = "0.4.35"
 # Not pinned on purpose: always the latest rusqlite. (crates.io refuses "*", so this is a floor with no ceiling.)
-# `hooks`: the writer's rollback and commit hooks, which keep a closure from reporting writes that were rolled back.
+# rusqlite's `hooks` is always built: the writer's own rollback and commit hooks keep a closure's transaction atomic.
+# This crate's `hooks` feature adds the methods that register an application's, and lets a closure commit (see
+# README, "Hooks").
 rusqlite = { version = ">=0.43", features = ["bundled", "fallible_uint", "hooks"] }
 smallvec = "1.16.5"
 simdutf8 = "0.1.5"

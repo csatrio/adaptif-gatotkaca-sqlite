@@ -544,6 +544,10 @@ const GUARD_OFF: u8 = 0;
 const GUARD_ON: u8 = 1;
 const GUARD_ROLLED_BACK: u8 = 2;
 
+/// Without the `hooks` feature a closure may not end the transaction it runs in at all: its commit is refused as well.
+/// With it, a commit stands. Enabling the feature only permits more, as a cargo feature should.
+const STRICT_CLOSURES: bool = !cfg!(feature = "hooks");
+
 /// Registers the writer's rollback hook: it notes that the transaction of a running closure was rolled back, then
 /// calls the application's `hook`.
 pub(crate) fn set_rollback_hook<F>(
@@ -569,7 +573,8 @@ where
 }
 
 /// Registers the writer's commit hook: it refuses what a closure runs after its transaction was rolled back, which
-/// would commit on its own, and otherwise asks the application's `hook`.
+/// would commit on its own, and without the `hooks` feature whatever a closure commits. Otherwise it asks the
+/// application's `hook`.
 pub(crate) fn set_commit_hook<F>(
     conn: &mut Connection,
     flags: GkArc<GkWriterFlags>,
@@ -579,8 +584,12 @@ where
     F: FnMut() -> bool + Send + 'static,
 {
     conn.commit_hook(Some(move || {
-        flags.guard.load(Ordering::Relaxed) == GUARD_ROLLED_BACK
-            || hook.as_mut().is_some_and(|hook| hook())
+        let refused = match flags.guard.load(Ordering::Relaxed) {
+            GUARD_ROLLED_BACK => true,
+            GUARD_ON => STRICT_CLOSURES,
+            _ => false,
+        };
+        refused || hook.as_mut().is_some_and(|hook| hook())
     }))
 }
 
@@ -1291,9 +1300,10 @@ impl GkWriter {
         reply.send(result.map(|()| self.committed.load(Ordering::Acquire)));
     }
 
-    /// [`run_body`] for a closure that runs inside a transaction. `true`: that transaction was rolled back while it
-    /// ran, by SQLite (`OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk) or by the closure; it never succeeds then, and
-    /// the commit hook has kept anything it ran afterwards from being committed.
+    /// [`run_body`] for a closure that runs inside a transaction. `true`: the closure lost that transaction: it was
+    /// rolled back while it ran, by SQLite (`OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk) or by the closure, or,
+    /// without the `hooks` feature, the closure ended it in any way. It never succeeds then, and the commit hook has
+    /// kept anything it ran afterwards from being committed.
     fn run_guarded(
         &mut self,
         body: GkTransactionBody,
@@ -1302,16 +1312,24 @@ impl GkWriter {
         self.flags.guard.store(GUARD_ON, Ordering::Relaxed);
         let result = run_body(body, &mut self.conn, on_panic);
         let rolled_back = self.flags.guard.swap(GUARD_OFF, Ordering::Relaxed) == GUARD_ROLLED_BACK;
+        // SQLite asks no hook about a `COMMIT` of a transaction that wrote nothing: the connection tells.
+        let lost = rolled_back || (STRICT_CLOSURES && self.conn.is_autocommit());
         match result {
-            Ok(()) if rolled_back => (Err(GkSqliteErrorEnum::TransactionAborted), true),
-            result => (result, rolled_back),
+            Ok(()) if lost => (Err(GkSqliteErrorEnum::TransactionAborted), true),
+            // The refusal itself, passed on by the closure: it means the same.
+            Err(GkSqliteErrorEnum::SqliteError(rusqlite::Error::SqliteFailure(failure, _)))
+                if lost && failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_COMMITHOOK =>
+            {
+                (Err(GkSqliteErrorEnum::TransactionAborted), true)
+            }
+            result => (result, lost),
         }
     }
 
     /// Runs a closure on the connection and answers with the commit counter.
     fn on_connection(&mut self, body: GkTransactionBody, reply: GkCounterReply) {
         // Only inside the holder's transaction is there one to lose: on its own, what the closure does is its own.
-        let (mut result, rolled_back) = if self.lease.is_some() {
+        let (mut result, lost) = if self.lease.is_some() {
             self.run_guarded(body, GkPanicError::CONNECTION_CLOSURE)
         } else {
             let result = run_body(body, &mut self.conn, GkPanicError::CONNECTION_CLOSURE);
@@ -1329,7 +1347,7 @@ impl GkWriter {
             // Whatever it wrote is committed: published, so that a read after the reply sees it.
             self.seq += 1;
             self.committed.store(self.seq, Ordering::Release);
-        } else if rolled_back {
+        } else if lost {
             self.release(true);
         } else {
             // BRANCH: the closure committed the holder's transaction itself: published, as a body's commit is
@@ -1410,20 +1428,19 @@ impl GkWriter {
             }
             GkJob::Closure(body, reply) => {
                 let before = self.conn.total_changes();
-                let (result, rolled_back) = match sp_begin(&self.conn) {
+                let (result, lost) = match sp_begin(&self.conn) {
                     Ok(()) => {
-                        let (result, rolled_back) =
-                            self.run_guarded(body, GkPanicError::TRANSACTION_BODY);
+                        let (result, lost) = self.run_guarded(body, GkPanicError::TRANSACTION_BODY);
                         match &result {
                             // Gone with the transaction.
-                            _ if rolled_back => {}
+                            _ if lost => {}
                             // A savepoint left open is committed with the transaction.
                             Ok(()) => {
                                 let _ = sp_release(&self.conn);
                             }
                             Err(_) => sp_rollback(&self.conn),
                         }
-                        (result, rolled_back)
+                        (result, lost)
                     }
                     Err(e) => {
                         discard(body);
@@ -1433,7 +1450,7 @@ impl GkWriter {
                 self.look_for_private_schema();
                 self.seq += 1;
                 // BRANCH: the body committed the transaction itself
-                if !rolled_back && self.conn.is_autocommit() {
+                if !lost && self.conn.is_autocommit() {
                     self.committed.store(self.seq, Ordering::Release);
                 }
                 let outcome = result.map(|()| GkSqliteWriteOutcome {
@@ -1442,7 +1459,7 @@ impl GkWriter {
                     last_insert_rowid: self.conn.last_insert_rowid(),
                 });
                 // BRANCH: the holder's transaction was rolled back under it: it is told, as after any other loss
-                if rolled_back {
+                if lost {
                     self.release(true);
                 } else {
                     self.end_if_closed(false);
@@ -1627,12 +1644,12 @@ impl GkWriter {
             return;
         }
         let before = self.conn.total_changes();
-        let (ran, rolled_back) = self.run_guarded(body, GkPanicError::TRANSACTION_BODY);
+        let (ran, lost) = self.run_guarded(body, GkPanicError::TRANSACTION_BODY);
         self.look_for_private_schema();
         // BRANCH: the closure's writes are gone, and with them the batch's; a transaction it began since goes too
-        if rolled_back {
+        if lost {
             self.fail_batch(rusqlite::ffi::SQLITE_ABORT_ROLLBACK);
-            // `run_guarded` gives no success for a rolled-back transaction.
+            // `run_guarded` gives no success for a lost transaction.
             reply.send(Err(ran
                 .err()
                 .unwrap_or(GkSqliteErrorEnum::TransactionAborted)));

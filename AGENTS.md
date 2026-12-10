@@ -7,7 +7,7 @@ README; rules for working on the code belong here.
 ## Gate and commands
 
 - `just verify` is the done gate: format check, clippy with `-D warnings` (with no features, with all of them, and
-  with each feature that gates code on its own), the shell lint, and the tests (with all features). Run it before you
+  with each feature that gates code on its own), the shell lint, and the tests (with all features, then with none). Run it before you
   report work as finished, and report what it printed. Code behind a feature is built only with it: gate tests of it
   with the same `#[cfg(feature = ..)]`. A feature turns on the crate features its rusqlite feature turns on.
 - While editing: `just check` (format check, clippy, shell lint), `just test`, `just test-watch <filter>` for one
@@ -72,6 +72,8 @@ README; rules for working on the code belong here.
 - A closure passed to `transaction`, `read` or the `*_async` methods must not call back into the same
   `GkSqliteDb`, and a row callback must not read from it again. Writer-side closures use the `conn` they receive.
 - The writer's `rollback_hook` and `commit_hook` are the crate's (`set_rollback_hook` / `set_commit_hook` in `writer.rs`), and chain the application's. Never call rusqlite's on the writer connection directly: a closure whose transaction was rolled back would be answered `Ok`.
+- The `hooks` feature changes what a closure may do (`STRICT_CLOSURES` in `writer.rs`): without it a closure cannot
+  end its transaction, with it a commit stands. Test both: `just test` runs the tests with all features and with none.
 - A write error is final. Don't add retries to the write path. The crate never retries reads itself.
 - `rusqlite` is not pinned, on purpose: the requirement has a floor and no ceiling (`>=`), so the latest release is
   used. Don't add a ceiling or pin it. When a new release breaks the build, fix the code and raise the floor.
