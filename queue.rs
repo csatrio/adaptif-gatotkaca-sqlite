@@ -403,11 +403,7 @@ impl<T: Send + 'static> GkWriterTx<T> {
     pub fn release_thread_sender(&self) {
         let id = self.shared.id;
         let removed = SENDERS
-            .try_with(|cell| {
-                cell.try_borrow_mut()
-                    .ok()
-                    .and_then(|mut map| map.remove(&id))
-            })
+            .try_with(|cell| cell.try_borrow_mut().ok()?.remove(&id))
             .ok()
             .flatten();
         // Dropped after the borrow ended: a message destructor may send on this thread.

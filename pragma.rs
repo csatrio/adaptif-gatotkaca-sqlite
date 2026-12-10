@@ -540,13 +540,10 @@ fn valid_text(text: &str) -> bool {
 /// Whether SQLite knows the pragma `name`. A build without `pragma_list` (`SQLITE_OMIT_INTROSPECTION_PRAGMAS`) cannot
 /// say, and every name passes.
 fn is_known_pragma(conn: &Connection, name: &str) -> bool {
-    conn.query_row(
+    let found = conn.query_row(
         "SELECT 1 FROM pragma_pragma_list WHERE name = lower(?1)",
         [name],
         |_| Ok(()),
-    )
-    .map_or_else(
-        |err| !matches!(err, rusqlite::Error::QueryReturnedNoRows),
-        |()| true,
-    )
+    );
+    !matches!(found, Err(rusqlite::Error::QueryReturnedNoRows))
 }

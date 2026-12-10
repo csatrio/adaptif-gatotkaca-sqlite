@@ -390,12 +390,11 @@ impl GkSqliteDb {
             ));
         }
         // BRANCH: reject statements that must run on the writer
-        if self.classify_statement(sql)? {
-            Ok(())
-        } else {
-            Err(GkSqliteErrorEnum::InvalidInput(
+        if !self.classify_statement(sql)? {
+            return Err(GkSqliteErrorEnum::InvalidInput(
                 "async query needs a read-only statement; use execute_async or query_records_async",
-            ))
+            ));
         }
+        Ok(())
     }
 }

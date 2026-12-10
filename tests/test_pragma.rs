@@ -225,30 +225,23 @@ fn an_extra_pragma_sqlite_does_not_know_is_refused() {
 #[test]
 fn none_changes_nothing() {
     let (_d, _p, conn) = fresh();
-    let before = (
-        text(&conn, "journal_mode"),
-        int(&conn, "synchronous"),
-        int(&conn, "cache_size"),
-        int(&conn, "mmap_size"),
-        int(&conn, "temp_store"),
-        int(&conn, "wal_autocheckpoint"),
-        int(&conn, "foreign_keys"),
-        int(&conn, "query_only"),
-    );
+    let snapshot = || {
+        (
+            text(&conn, "journal_mode"),
+            int(&conn, "synchronous"),
+            int(&conn, "cache_size"),
+            int(&conn, "mmap_size"),
+            int(&conn, "temp_store"),
+            int(&conn, "wal_autocheckpoint"),
+            int(&conn, "foreign_keys"),
+            int(&conn, "query_only"),
+        )
+    };
+    let before = snapshot();
     let none = GkSqlitePragmas::none();
     assert!(none.to_sql_statements().unwrap().is_empty());
     none.apply(&conn).unwrap();
-    let after = (
-        text(&conn, "journal_mode"),
-        int(&conn, "synchronous"),
-        int(&conn, "cache_size"),
-        int(&conn, "mmap_size"),
-        int(&conn, "temp_store"),
-        int(&conn, "wal_autocheckpoint"),
-        int(&conn, "foreign_keys"),
-        int(&conn, "query_only"),
-    );
-    assert_eq!(before, after);
+    assert_eq!(before, snapshot());
 }
 
 #[test]

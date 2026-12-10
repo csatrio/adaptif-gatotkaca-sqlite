@@ -951,28 +951,26 @@ fn savepoints_nest_and_roll_back_on_their_own() {
 // Memory Budgets
 // ============================================================================
 
+/// `(mmap_size, cache_size)` of a connection.
+fn memory_of(conn: &rusqlite::Connection) -> Result<(i64, i64), GkSqliteErrorEnum> {
+    let mmap = conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?;
+    let cache = conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+    Ok((mmap, cache))
+}
+
 /// `(mmap_size, cache_size)` of this thread's reader. `read` is ready at once: one poll answers it.
 fn reader_memory(db: &GkSqliteDb) -> (i64, i64) {
-    let mut future = std::pin::pin!(db.read(|conn| {
-        let mmap = conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?;
-        let cache = conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
-        Ok((mmap, cache))
-    }));
+    let mut future = std::pin::pin!(db.read(memory_of));
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    match future.as_mut().poll(&mut context) {
-        std::task::Poll::Ready(value) => value.unwrap(),
-        std::task::Poll::Pending => panic!("a read was not ready at once"),
-    }
+    let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) else {
+        panic!("a read was not ready at once");
+    };
+    value.unwrap()
 }
 
 /// `(mmap_size, cache_size)` of the writer.
 fn writer_memory(db: &GkSqliteDb) -> (i64, i64) {
-    db.writer_connection(|conn| {
-        let mmap = conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?;
-        let cache = conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
-        Ok((mmap, cache))
-    })
-    .unwrap()
+    db.writer_connection(|conn| memory_of(conn)).unwrap()
 }
 
 #[test]
@@ -1044,6 +1042,18 @@ fn memory_is_changed_at_run_time_for_every_connection_and_for_one_thread() {
     ));
 }
 
+/// Writes about 3 MB into the database at `path`, then closes it.
+fn seed_three_megabytes(path: &str) {
+    let db = GkSqliteDb::open(path, GkSqliteConfig::default()).unwrap();
+    db.execute_batch("CREATE TABLE b (x BLOB)").unwrap();
+    db.execute_many(
+        "INSERT INTO b VALUES (zeroblob(?1))",
+        (0..3).map(|_| (1_000_000,)),
+    )
+    .unwrap();
+    db.checkpoint().unwrap();
+}
+
 #[test]
 fn memory_is_sized_from_the_database_by_default() {
     use adaptif_gatotkaca_sqlite::{GkJournalMode, GkMemorySizing, GkSqlitePragmas};
@@ -1079,16 +1089,7 @@ fn memory_is_sized_from_the_database_by_default() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sized.db");
     let path = path.to_str().unwrap();
-    {
-        let db = GkSqliteDb::open(path, GkSqliteConfig::default()).unwrap();
-        db.execute_batch("CREATE TABLE b (x BLOB)").unwrap();
-        db.execute_many(
-            "INSERT INTO b VALUES (zeroblob(?1))",
-            (0..3).map(|_| (1_000_000,)),
-        )
-        .unwrap();
-        db.checkpoint().unwrap();
-    }
+    seed_three_megabytes(path);
     let len = std::fs::metadata(path).unwrap().len();
     assert!((2 << 20..4 << 20).contains(&len), "{len}");
     let db = GkSqliteDb::open(path, GkSqliteConfig::default()).unwrap();
@@ -1174,16 +1175,7 @@ fn a_new_database_file_gets_the_budget_of_a_database_with_no_file() {
 fn a_config_handed_back_is_sized_again_for_the_next_database() {
     let dir = tempfile::tempdir().unwrap();
     let big = dir.path().join("big.db");
-    {
-        let db = GkSqliteDb::open(big.to_str().unwrap(), GkSqliteConfig::default()).unwrap();
-        db.execute_batch("CREATE TABLE b (x BLOB)").unwrap();
-        db.execute_many(
-            "INSERT INTO b VALUES (zeroblob(?1))",
-            (0..3).map(|_| (1_000_000,)),
-        )
-        .unwrap();
-        db.checkpoint().unwrap();
-    }
+    seed_three_megabytes(big.to_str().unwrap());
     let new = dir.path().join("new.db");
     let first = GkSqliteDb::open(new.to_str().unwrap(), GkSqliteConfig::default()).unwrap();
     // What was asked for, not what the new file was sized to.
@@ -1198,16 +1190,7 @@ fn a_config_handed_back_is_sized_again_for_the_next_database() {
 fn a_uri_is_sized_from_the_file_it_names() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("my db.db");
-    {
-        let db = GkSqliteDb::open(path.to_str().unwrap(), GkSqliteConfig::default()).unwrap();
-        db.execute_batch("CREATE TABLE b (x BLOB)").unwrap();
-        db.execute_many(
-            "INSERT INTO b VALUES (zeroblob(?1))",
-            (0..3).map(|_| (1_000_000,)),
-        )
-        .unwrap();
-        db.checkpoint().unwrap();
-    }
+    seed_three_megabytes(path.to_str().unwrap());
     let escaped = path.to_str().unwrap().replace(' ', "%20");
     for uri in [
         format!("file:{escaped}"),

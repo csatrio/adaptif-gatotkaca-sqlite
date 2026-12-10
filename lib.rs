@@ -116,8 +116,8 @@ fn percent_decode(name: &str) -> Option<String> {
     let bytes = name.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
+    let hex = |at: usize| bytes.get(at).and_then(|b| char::from(*b).to_digit(16));
     while let Some(&byte) = bytes.get(i) {
-        let hex = |at: usize| bytes.get(at).and_then(|b| char::from(*b).to_digit(16));
         match (byte, hex(i + 1), hex(i + 2)) {
             (b'%', Some(high), Some(low)) => {
                 // Two hex digits make one byte: below 256.

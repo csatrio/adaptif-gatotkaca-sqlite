@@ -15,6 +15,7 @@
 use crate::{
     GkCompactStr, GkConnectionRole, GkParam, GkParams, GkSqliteConfig, GkSqliteDb,
     GkSqliteWriteOutcome,
+    config::check_busy_timeout,
     error::GkSqliteErrorEnum,
     reader,
     reply::{GkNoUnwind, GkStackReply},
@@ -152,7 +153,7 @@ impl GkSqliteDb {
         F: Fn(&mut Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
     {
         let key = compact_str::format_compact!("user:{key}");
-        self.register(Some(key), GkConnectionSetup::new(f))
+        self.apply_keyed(key, f)
     }
 
     /// A registration of the crate's own, which replaces the one before it of the same `key`.
@@ -592,11 +593,7 @@ impl GkSqliteDb {
 
     /// Sets the busy timeout of every connection, as rusqlite's `busy_timeout`. It replaces a busy handler.
     pub fn busy_timeout(&self, timeout: Duration) -> Result<(), GkSqliteErrorEnum> {
-        if timeout.as_millis() > i32::MAX as u128 {
-            return Err(GkSqliteErrorEnum::InvalidInput(
-                "busy_timeout must be at most i32::MAX milliseconds",
-            ));
-        }
+        check_busy_timeout(timeout)?;
         self.apply_keyed(GkCompactStr::new("busy"), move |conn, _| {
             conn.busy_timeout(timeout)
         })

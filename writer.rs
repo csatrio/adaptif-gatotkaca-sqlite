@@ -1565,15 +1565,12 @@ impl GkWriter {
     /// Gives the writer to `holder`, or to nobody.
     fn hold(&mut self, holder: Option<GkHolder>) {
         self.lease = holder.map(|holder| (holder, Instant::now()));
-        self.lease_slot = match holder {
+        let (caller, slot) = match holder {
             // SAFETY: the writer thread: the one that unlinks slots.
-            Some(GkHolder::Caller(id)) => unsafe { self.slots.find(id.raw()) },
-            _ => None,
+            Some(GkHolder::Caller(id)) => (id.0, unsafe { self.slots.find(id.raw()) }),
+            _ => (0, None),
         };
-        let caller = match holder {
-            Some(GkHolder::Caller(id)) => id.0,
-            _ => 0,
-        };
+        self.lease_slot = slot;
         self.holder_may_wait = caller != 0;
         self.flags.holder.store(caller, Ordering::Release);
     }
@@ -1589,16 +1586,16 @@ impl GkWriter {
     /// Ends the lease, undoing what is still open. `lost`: its holder did not ask for that.
     fn release(&mut self, lost: bool) {
         self.rollback();
-        // BRANCH: a session lost without its asking: its next message is told so
-        if lost && let Some((GkHolder::Session(id), _)) = self.lease {
-            // Bounded: a session whose guard never sends again (the raw session API) is forgotten in time.
-            if self.lost_sessions.len() >= LOST_SESSIONS {
-                self.lost_sessions.pop_front();
+        match self.lease {
+            // BRANCH: a session lost without its asking: its next message is told so
+            Some((GkHolder::Session(id), _)) if lost => {
+                // Bounded: a session whose guard never sends again (the raw session API) is forgotten in time.
+                if self.lost_sessions.len() >= LOST_SESSIONS {
+                    self.lost_sessions.pop_front();
+                }
+                self.lost_sessions.push_back(id);
             }
-            self.lost_sessions.push_back(id);
-        }
-        if let Some((GkHolder::Caller(caller), _)) = self.lease {
-            match self.lease_slot.take() {
+            Some((GkHolder::Caller(caller), _)) => match self.lease_slot.take() {
                 // BRANCH: the thread is told until it acknowledges, or until it exits
                 Some(slot) if lost && slot.is_open() => self.aborted.push((caller, slot)),
                 // BRANCH: a thread this database has no slot of (a message built by hand): it cannot be followed
@@ -1606,7 +1603,8 @@ impl GkWriter {
                     "SQLite transaction of a thread with no slot was lost; its next writes are not refused"
                 ),
                 _ => {}
-            }
+            },
+            _ => {}
         }
         self.hold(None);
     }

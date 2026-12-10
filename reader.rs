@@ -13,7 +13,6 @@ use rusqlite::{Connection, OpenFlags, Params, Row, Rows};
 use smallvec::SmallVec;
 use std::{
     cell::{Cell, RefCell, UnsafeCell},
-    collections::hash_map::Entry,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering},
@@ -407,10 +406,9 @@ fn slot_in<'m>(
     if !usable {
         map.insert(id, new_slot(registry));
     }
-    let handle = match map.entry(id) {
-        Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(_) => unreachable!("inserted above"),
-    };
+    let handle = map
+        .get_mut(&id)
+        .unwrap_or_else(|| unreachable!("inserted above"));
     // Open, unless it closed since the look above (nothing closes an open slot of a database in use but its own
     // thread): then a new one is made.
     if handle.0.enter().is_none() {

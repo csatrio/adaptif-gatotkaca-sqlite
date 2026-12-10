@@ -336,13 +336,13 @@ impl Drop for GkSavepoint<'_> {
         if self.done {
             return;
         }
-        let behavior = self.drop_behavior;
         // BRANCH: the program is unwinding: roll back, as rusqlite does, rather than panic again
-        let behavior = if matches!(behavior, DropBehavior::Panic) && std::thread::panicking() {
-            DropBehavior::Rollback
-        } else {
-            behavior
-        };
+        let behavior =
+            if matches!(self.drop_behavior, DropBehavior::Panic) && std::thread::panicking() {
+                DropBehavior::Rollback
+            } else {
+                self.drop_behavior
+            };
         on_drop(
             behavior,
             |commit| {

@@ -525,6 +525,21 @@ fn open_seeded() -> (tempfile::TempDir, GkArc<GkSqliteDb>) {
     (dir, db)
 }
 
+/// A database whose child rows are checked against their parent at COMMIT.
+fn open_with_deferred_foreign_keys() -> (tempfile::TempDir, GkArc<GkSqliteDb>) {
+    let config = GkSqliteConfig::builder()
+        .writer_pragmas(GkSqlitePragmas::writer_default().with_foreign_keys(true))
+        .build()
+        .unwrap();
+    let (dir, db) = open_with(config);
+    db.execute_batch(
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE child (p INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
+    )
+    .unwrap();
+    (dir, db)
+}
+
 #[test]
 fn a_statement_whose_text_sqlite_cannot_copy_is_taken_for_transaction_control() {
     // Readers may hold no string longer than 100 bytes, so SQLite cannot give back the text of the `BEGIN` below.
@@ -1217,16 +1232,7 @@ fn a_thread_name_with_a_nul_byte_is_an_error() {
 
 #[test]
 fn a_returning_row_is_not_reported_when_its_commit_fails() {
-    let config = GkSqliteConfig::builder()
-        .writer_pragmas(GkSqlitePragmas::writer_default().with_foreign_keys(true))
-        .build()
-        .unwrap();
-    let (_dir, db) = open_with(config);
-    db.execute_batch(
-        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
-         CREATE TABLE child (p INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
-    )
-    .unwrap();
+    let (_dir, db) = open_with_deferred_foreign_keys();
     // The foreign key is checked at COMMIT, which here is the end of the statement.
     let row = db.query_row("INSERT INTO child VALUES (9) RETURNING p", (), |r| {
         r.get::<_, i64>(0)
@@ -1236,16 +1242,7 @@ fn a_returning_row_is_not_reported_when_its_commit_fails() {
 
 #[test]
 fn a_failed_commit_keeps_its_error_code() {
-    let config = GkSqliteConfig::builder()
-        .writer_pragmas(GkSqlitePragmas::writer_default().with_foreign_keys(true))
-        .build()
-        .unwrap();
-    let (_dir, db) = open_with(config);
-    db.execute_batch(
-        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
-         CREATE TABLE child (p INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
-    )
-    .unwrap();
+    let (_dir, db) = open_with_deferred_foreign_keys();
     let error = db.execute("INSERT INTO child VALUES (9)", ()).unwrap_err();
     // BRANCH: a caller retries on BUSY, which a broken constraint must not claim to be
     let GkSqliteErrorEnum::SqliteError(rusqlite::Error::SqliteFailure(failure, _)) = &error else {
@@ -1503,7 +1500,6 @@ fn a_thread_that_exits_holding_a_transaction_is_rolled_back_at_once() {
 
 #[test]
 fn what_an_exited_thread_left_queued_does_not_commit_on_its_own() {
-    use adaptif_gatotkaca_sqlite::GkConnectionRole;
     static BUSY: AtomicUsize = AtomicUsize::new(0);
     let config = GkSqliteConfig::builder()
         .idle_transaction_timeout(Duration::from_secs(60))
@@ -1803,7 +1799,7 @@ fn a_batch_whose_commit_fails_reports_sqlites_message() {
 
 mod pooled_reads {
     use super::*;
-    use adaptif_gatotkaca_sqlite::{GkDbAsyncRead, GkReadJob, GkReadPool, GkThreadOptions};
+    use adaptif_gatotkaca_sqlite::{GkDbAsyncRead, GkReadJob, GkReadPool};
     use std::num::NonZeroUsize;
 
     fn pool(threads: usize, queue: usize) -> GkReadPool {
@@ -1815,7 +1811,7 @@ mod pooled_reads {
     }
 
     /// Holds the pool's one thread in a read until the returned sender is used or dropped.
-    fn occupy(db: &GkSqliteDb, pool: &GkReadPool) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
+    fn occupy(db: &GkSqliteDb, pool: &GkReadPool) -> mpsc::Sender<()> {
         let (release, wait) = mpsc::channel::<()>();
         let (started, has_started) = mpsc::channel::<()>();
         drop(db.read_on(pool, move |_| {
@@ -1824,7 +1820,7 @@ mod pooled_reads {
             Ok(())
         }));
         has_started.recv().unwrap();
-        (release, has_started)
+        release
     }
 
     #[test]
@@ -1859,7 +1855,7 @@ mod pooled_reads {
     fn a_read_waits_in_the_queue_while_every_thread_is_busy() {
         let (_dir, db) = open_seeded();
         let pool = pool(1, 2);
-        let (release, _) = occupy(&db, &pool);
+        let release = occupy(&db, &pool);
         let db_ref: &GkSqliteDb = &db;
         thread::scope(|scope| {
             scope.spawn(move || {
@@ -1886,8 +1882,8 @@ mod pooled_reads {
     fn a_waiting_read_takes_whichever_thread_frees_first() {
         let (_dir, db) = open_seeded();
         let pool = pool(2, 2);
-        let (release_a, _) = occupy(&db, &pool);
-        let (release_b, _) = occupy(&db, &pool);
+        let release_a = occupy(&db, &pool);
+        let release_b = occupy(&db, &pool);
         let db_ref: &GkSqliteDb = &db;
         thread::scope(|scope| {
             scope.spawn(move || {
@@ -1981,7 +1977,7 @@ mod pooled_reads {
         db.execute_batch("CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (5)")
             .unwrap();
         let pool = pool(1, 4);
-        let (release, _) = occupy(&db, &pool);
+        let release = occupy(&db, &pool);
         let read = db.query_row_on(&pool, "SELECT id FROM t", (), |r| r.get::<_, i64>(0));
         // The caller's handle goes; the queued read still has one.
         drop(db);
@@ -2052,7 +2048,7 @@ mod pooled_reads {
     fn a_busy_pool_does_not_block_a_task_that_forbids_blocking() {
         let (_dir, db) = open_seeded();
         let pool = pool(1, 2);
-        let (release, _) = occupy(&db, &pool);
+        let release = occupy(&db, &pool);
         let db_ref: &GkSqliteDb = &db;
         thread::scope(|scope| {
             scope.spawn(move || {

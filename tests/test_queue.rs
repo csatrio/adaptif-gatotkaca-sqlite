@@ -294,14 +294,7 @@ fn blocked_producer_is_released_when_the_receiver_drops() {
     }
     assert!(sent >= 1);
     drop(rx);
-    let (done_tx, done_rx) = mpsc::channel();
-    let waiter = thread::spawn(move || {
-        let _ = done_tx.send(producer.join().unwrap());
-    });
-    let (total, returned) = done_rx
-        .recv_timeout(LIMIT)
-        .expect("the blocked producer was released");
-    waiter.join().unwrap();
+    let (total, returned) = finish_within(move || producer.join().unwrap());
     assert_eq!(returned, total, "the unsent value comes back");
 }
 
@@ -534,14 +527,7 @@ fn recv_reports_disconnect_after_the_last_handle_drops() {
     });
     thread::sleep(Duration::from_millis(60));
     drop(tx2);
-    let (done_tx, done_rx) = mpsc::channel();
-    let join = thread::spawn(move || {
-        let _ = done_tx.send(waiter.join().unwrap());
-    });
-    let (first, second) = done_rx
-        .recv_timeout(LIMIT)
-        .expect("recv observed the disconnect");
-    join.join().unwrap();
+    let (first, second) = finish_within(move || waiter.join().unwrap());
     assert_eq!(first, Ok(2));
     assert_eq!(second, Err(GkQueueError::DISCONNECTED));
 }

@@ -172,7 +172,7 @@ impl fmt::Debug for GkConnectionHook {
 }
 
 /// SQLite holds the timeout as an `int` of milliseconds, and rusqlite panics on more.
-fn check_busy_timeout(timeout: Duration) -> Result<(), GkSqliteErrorEnum> {
+pub(crate) fn check_busy_timeout(timeout: Duration) -> Result<(), GkSqliteErrorEnum> {
     if timeout.as_millis() > i32::MAX as u128 {
         return Err(GkSqliteErrorEnum::InvalidInput(
             "busy_timeout must be at most i32::MAX milliseconds",

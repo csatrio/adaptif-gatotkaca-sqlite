@@ -60,10 +60,10 @@ fn on_reader(db: &GkSqliteDb, pragma: &'static str) -> i64 {
     let mut future =
         std::pin::pin!(db.read(move |conn| Ok(conn.query_row(pragma, [], |r| r.get(0))?)));
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    match future.as_mut().poll(&mut context) {
-        std::task::Poll::Ready(value) => value.unwrap(),
-        std::task::Poll::Pending => panic!("a read was not ready at once"),
-    }
+    let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) else {
+        panic!("a read was not ready at once");
+    };
+    value.unwrap()
 }
 
 fn orphan(db: &GkSqliteDb) -> Result<usize, GkSqliteErrorEnum> {
@@ -129,7 +129,7 @@ fn a_repeated_pragma_takes_effect_every_time() {
         run(db, &format!("PRAGMA synchronous={set}"));
         assert_eq!(int(db, "PRAGMA synchronous"), value, "{set}");
     }
-    for (size, _) in [(-100, 0), (-200, 0), (-100, 0)] {
+    for size in [-100, -200, -100] {
         run(db, &format!("PRAGMA cache_size={size}"));
         assert_eq!(on_writer(db, "PRAGMA cache_size"), size);
     }

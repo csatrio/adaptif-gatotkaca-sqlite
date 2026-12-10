@@ -239,14 +239,12 @@ impl GkSqliteParams {
         pairs: impl IntoIterator<Item = (N, GkSqliteValue)>,
     ) -> Self {
         let mut values = SmallVec::new();
-        let names = pairs
-            .into_iter()
-            .map(|(name, value)| {
-                values.push(value);
-                name.into()
-            })
-            .collect();
-        Self(values, names)
+        let mut names = Vec::new();
+        for (name, value) in pairs {
+            values.push(value);
+            names.push(name.into());
+        }
+        Self(values, names.into_boxed_slice())
     }
 
     /// Adds a positional value. Named parameters are built all at once with [`named`](Self::named): a value added to
