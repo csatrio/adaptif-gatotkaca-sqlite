@@ -212,8 +212,6 @@ impl GkSqliteDb {
         };
         // A thread that reads but no longer writes gives back the sender slabs of databases that dropped.
         queue::sweep_thread_senders();
-        // And its handles of read pools that dropped.
-        read_pool::sweep_thread_pool_handles();
         let mut created = false;
         let result = GkSqliteReader::with_setup(&target, &mut created, f);
         self.slot_made(created);
