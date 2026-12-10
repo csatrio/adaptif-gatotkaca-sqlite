@@ -59,7 +59,7 @@ adaptif-gatotkaca-sqlite = "0.4"
 
 SQLite is bundled (`rusqlite` with the `bundled` feature), so no system library is needed. The minimum Rust version is 1.93.
 
-The `rusqlite` dependency has no upper bound (`>=0.43`): the crate builds against the latest release, which it re-exports as `adaptif_gatotkaca_sqlite::rusqlite`. A breaking `rusqlite` release can therefore break your build until this crate catches up; your `Cargo.lock` keeps the version you have until you update it.
+The `rusqlite` dependency has no upper bound (`>=0.44`): the crate builds against the latest release, which it re-exports as `adaptif_gatotkaca_sqlite::rusqlite`. A breaking `rusqlite` release can therefore break your build until this crate catches up; your `Cargo.lock` keeps the version you have until you update it.
 
 ### Basic Usage
 
@@ -113,7 +113,15 @@ Parameters are anything that implements `GkParams`, as rusqlite's `Params`:
 - `gk_named_params! { ":id": 1, ":name": "ann" }` to bind by name, as rusqlite's `named_params!`,
 - arrays, slices and `Vec`s of values, `gk_params_from_iter(iter)` as rusqlite's `params_from_iter`, or a built `GkSqliteParams`.
 
-A value is anything rusqlite's `ToSql` covers (`GkParam`): numbers, `bool`, text, bytes, `Option<T>`, `rusqlite::types::Value`, and the types rusqlite's features add (`chrono`, `uuid`, `serde_json`, `time`, `url`, `jiff`, `i128` with `i128_blob`; turn the feature on in this crate, see [rusqlite's API](#rusqlites-api)). `u64` and `usize` fail above `i64::MAX` instead of storing a negative number. A value that does not convert is the error of the call (`ToSqlConversionFailure`). The macros return a `rusqlite::Result<GkSqliteParams>`, which every method takes as it is.
+A value (`GkParam`) is a number, `bool`, text, bytes, an `Option` of these, a `rusqlite::types::Value` or `ValueRef`, a reference to one of them, or `i128` with `i128_blob`. `u64` and `usize` fail above `i64::MAX` instead of storing a negative number. A value that does not convert is the error of the call (`ToSqlConversionFailure`). The macros return a `rusqlite::Result<GkSqliteParams>`, which every method takes as it is.
+
+Any other type with rusqlite's `ToSql`, such as those of the `chrono`, `uuid`, `serde_json`, `time`, `url` and `jiff` features (turn the feature on in this crate, see [rusqlite's API](#rusqlites-api)), binds wrapped in `GkToSql`:
+
+```rust
+db.execute("INSERT INTO events (id, at) VALUES (?1, ?2)", (GkToSql(id), GkToSql(created_at)))?;
+```
+
+The wrapper binds the value to an in-memory connection of the calling thread and reads it back, which costs one statement for each value. The connection is opened at the thread's first use and closed when the thread exits. For a type of your own that is bound often, implement `GkParam` instead: `fn into_value(self)` gives the `GkSqliteValue` directly. A pointer (rusqlite's `pointer` and `array` features) is not a value and is an error.
 
 ### Sync API
 

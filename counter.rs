@@ -6,12 +6,11 @@ pub use compact_str::CompactString;
 pub type GkCompactStr = CompactString;
 use crate::refcount::intrusive_refcount;
 use adaptif_gatotkaca_threadpool::{GkArc, GkCount};
-use rusqlite::types::{
-    FromSql, FromSqlError, FromSqlResult, Null, ToSql, ToSqlOutput, Value, ValueRef,
-};
-use rusqlite::{ParamsFromIter, Statement, params_from_iter};
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, Null, ToSql, Value, ValueRef};
+use rusqlite::{Connection, ParamsFromIter, Statement, params_from_iter};
 use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // ============================================================================
@@ -30,14 +29,14 @@ pub enum GkSqliteValue {
 }
 
 impl ToSql for GkSqliteValue {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        // BRANCH: Match and convert value reference
+    fn to_sql(&self, to: Assign<'_>) -> rusqlite::Result<()> {
+        // BRANCH: Match and assign the value
         match self {
-            Self::Null => Ok(ToSqlOutput::from(Null)),
-            Self::Integer(i) => Ok(ToSqlOutput::from(*i)),
-            Self::Real(f) => Ok(ToSqlOutput::from(*f)),
-            Self::Text(s) => Ok(ToSqlOutput::from(s.as_str())),
-            Self::Blob(b) => Ok(ToSqlOutput::from(b.as_slice())),
+            Self::Null => to.assign_null(),
+            Self::Integer(i) => to.assign_int(*i),
+            Self::Real(f) => to.assign_real(*f),
+            Self::Text(s) => to.assign_transient_text(s.as_str()),
+            Self::Blob(b) => to.assign_transient_blob(b.as_slice()),
         }
     }
 }
@@ -150,18 +149,46 @@ impl From<Value> for GkSqliteValue {
     }
 }
 
+/// What `sqlite3_value_subtype` says of a value bound with `sqlite3_bind_pointer` (`'p'`). SQL reads such a value as
+/// `NULL`.
+const POINTER_SUBTYPE: i64 = b'p' as i64;
+
+thread_local! {
+    /// The connection [`GkSqliteValue::from_to_sql`] binds on, opened at a thread's first use and closed when the
+    /// thread exits. It holds no statement and no value between calls.
+    static SCRATCH: Cell<Option<Connection>> = const { Cell::new(None) };
+}
+
+/// Binds `value` to a statement of `scratch` and reads back what SQLite got.
+fn read_back(scratch: &Connection, value: &impl ToSql) -> rusqlite::Result<GkSqliteValue> {
+    // Prepared anew each time: dropping the statement frees what was bound to it.
+    let mut stmt = scratch.prepare("SELECT ?1, subtype(?1)")?;
+    stmt.raw_bind_parameter(1, value)?;
+    let mut rows = stmt.raw_query();
+    let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if row.get::<_, i64>(1)? == POINTER_SUBTYPE {
+        return Err(rusqlite::Error::ToSqlConversionFailure(
+            "this parameter is a pointer, not a plain SQL value".into(),
+        ));
+    }
+    Ok(GkSqliteValue::column_result(row.get_ref(0)?)?)
+}
+
 impl GkSqliteValue {
     /// A parameter from anything rusqlite can bind, such as the types its `chrono`, `uuid` or `serde_json` features
-    /// add.
+    /// add, or a type of your own. The value is bound to an in-memory connection of the calling thread and read back,
+    /// which costs a statement: a type with a [`GkParam`] implementation converts without it. A pointer
+    /// (rusqlite's `pointer` and `array` features) is an error.
     pub fn from_to_sql(value: &impl ToSql) -> rusqlite::Result<Self> {
-        match value.to_sql()? {
-            ToSqlOutput::Borrowed(borrowed) => Ok(Self::column_result(borrowed)?),
-            ToSqlOutput::Owned(owned) => Ok(Self::from(owned)),
-            // Kinds that rusqlite's features add and that are not a value, such as a zeroed blob.
-            _ => Err(rusqlite::Error::ToSqlConversionFailure(
-                "this parameter is not a plain SQL value".into(),
-            )),
-        }
+        // Taken, not borrowed: a `to_sql` that comes back here gets a connection of its own. `try_with` fails only
+        // while the thread is exiting.
+        let scratch = match SCRATCH.try_with(Cell::take) {
+            Ok(Some(scratch)) => scratch,
+            _ => Connection::open_in_memory()?,
+        };
+        let read = read_back(&scratch, value);
+        let _ = SCRATCH.try_with(|slot| slot.set(Some(scratch)));
+        read
     }
 }
 
@@ -289,18 +316,142 @@ impl GkSqliteParams {
 // Parameter Conversion Definition
 // ============================================================================
 
-/// One value a statement can bind: anything rusqlite's `ToSql` covers, the types its `chrono`, `uuid`, `serde_json`,
-/// `time`, `url` and `jiff` features add included. A conversion that fails comes back as the error of the call.
+/// One value a statement can bind: numbers, `bool`, text, bytes, `Option` of these, `rusqlite`'s `Value`, and
+/// references to them. Any other `ToSql` type, those of rusqlite's `chrono`, `uuid`, `serde_json`, `time`, `url` and
+/// `jiff` features included, binds wrapped in [`GkToSql`]. A type of your own may implement this instead. A conversion
+/// that fails comes back as the error of the call.
 pub trait GkParam {
     fn into_value(self) -> rusqlite::Result<GkSqliteValue>;
 }
 
-impl<T: ToSql> GkParam for T {
+/// Binds anything rusqlite's `ToSql` covers, through [`GkSqliteValue::from_to_sql`]: `(GkToSql(id), "name")`.
+#[derive(Debug, Clone, Copy)]
+pub struct GkToSql<T>(pub T);
+
+impl<T: ToSql> GkParam for GkToSql<T> {
     #[inline]
     fn into_value(self) -> rusqlite::Result<GkSqliteValue> {
-        GkSqliteValue::from_to_sql(&self)
+        GkSqliteValue::from_to_sql(&self.0)
     }
 }
+
+impl<T: GkParam + Clone> GkParam for &T {
+    #[inline]
+    fn into_value(self) -> rusqlite::Result<GkSqliteValue> {
+        self.clone().into_value()
+    }
+}
+
+impl<T: GkParam> GkParam for Option<T> {
+    #[inline]
+    fn into_value(self) -> rusqlite::Result<GkSqliteValue> {
+        self.map_or(Ok(GkSqliteValue::Null), GkParam::into_value)
+    }
+}
+
+/// The types that convert without fail, through `From`.
+macro_rules! plain_params {
+    ($($ty:ty),+) => {$(
+        impl GkParam for $ty {
+            #[inline]
+            fn into_value(self) -> rusqlite::Result<GkSqliteValue> {
+                Ok(GkSqliteValue::from(self))
+            }
+        }
+    )+};
+}
+
+plain_params!(
+    GkSqliteValue,
+    Value,
+    Null,
+    bool,
+    i8,
+    i16,
+    i32,
+    i64,
+    u8,
+    u16,
+    u32,
+    f32,
+    f64
+);
+plain_params!(&str, String, Box<str>, Cow<'_, str>, GkCompactStr);
+plain_params!(&[u8], Vec<u8>, SmallVec<[u8; 24]>);
+
+impl<const N: usize> GkParam for [u8; N] {
+    #[inline]
+    fn into_value(self) -> rusqlite::Result<GkSqliteValue> {
+        Ok(GkSqliteValue::from(&self))
+    }
+}
+
+impl GkParam for Cow<'_, [u8]> {
+    #[inline]
+    fn into_value(self) -> rusqlite::Result<GkSqliteValue> {
+        Ok(GkSqliteValue::from(self.as_ref()))
+    }
+}
+
+impl GkParam for ValueRef<'_> {
+    #[inline]
+    fn into_value(self) -> rusqlite::Result<GkSqliteValue> {
+        Ok(GkSqliteValue::column_result(self)?)
+    }
+}
+
+/// The integers that may not fit in SQLite's `i64`.
+macro_rules! fallible_params {
+    ($($ty:ty),+) => {$(
+        impl GkParam for $ty {
+            #[inline]
+            fn into_value(self) -> rusqlite::Result<GkSqliteValue> {
+                i64::try_from(self)
+                    .map(GkSqliteValue::Integer)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+            }
+        }
+    )+};
+}
+
+fallible_params!(isize, u64, usize);
+
+/// The non-zero integers, as the integers they hold.
+macro_rules! non_zero_params {
+    ($($ty:ident),+) => {$(
+        impl GkParam for std::num::$ty {
+            #[inline]
+            fn into_value(self) -> rusqlite::Result<GkSqliteValue> {
+                self.get().into_value()
+            }
+        }
+    )+};
+}
+
+non_zero_params!(
+    NonZeroI8,
+    NonZeroI16,
+    NonZeroI32,
+    NonZeroI64,
+    NonZeroIsize,
+    NonZeroU8,
+    NonZeroU16,
+    NonZeroU32,
+    NonZeroU64,
+    NonZeroUsize
+);
+
+/// As rusqlite stores it: 16 big-endian bytes with the sign bit flipped, so that the blobs sort as the numbers do.
+#[cfg(feature = "i128_blob")]
+impl GkParam for i128 {
+    #[inline]
+    fn into_value(self) -> rusqlite::Result<GkSqliteValue> {
+        Ok(GkSqliteValue::from(&(self ^ (1_i128 << 127)).to_be_bytes()))
+    }
+}
+
+#[cfg(feature = "i128_blob")]
+non_zero_params!(NonZeroI128);
 
 /// The parameters of a statement, as rusqlite's `Params`: `()`, a tuple of up to 16 values, an array, a slice or a
 /// `Vec` of values, [`gk_params_from_iter`], the [`gk_params!`](crate::gk_params) and
@@ -376,7 +527,7 @@ impl<T: GkParam, const N: usize> GkParams for [T; N] {
     }
 }
 
-impl<T: ToSql> GkParams for &[T] {
+impl<T: GkParam + Clone> GkParams for &[T] {
     fn into_params(self) -> rusqlite::Result<GkSqliteParams> {
         GkSqliteParams::try_from_values(self)
     }

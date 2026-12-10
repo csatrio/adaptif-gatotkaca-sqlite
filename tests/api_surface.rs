@@ -7,7 +7,7 @@ use adaptif_gatotkaca_sqlite::smallvec::SmallVec;
 use adaptif_gatotkaca_sqlite::{
     FastU64Map, GkArc, GkBuildU64Hasher, GkCompactStr, GkCount, GkSavepointAction, GkSqliteConfig,
     GkSqliteDb, GkSqliteErrorEnum, GkSqliteMsg, GkSqliteParams, GkSqliteReader, GkSqliteRowRecord,
-    GkSqliteValue, GkU64Hasher, SqliteFastU64Map, rusqlite,
+    GkSqliteValue, GkToSql, GkU64Hasher, SqliteFastU64Map, rusqlite,
 };
 
 // The paths below are the ones the main repository's Python glue (src/ffi/python/{sqlite,security}) imports from this crate.
@@ -29,6 +29,7 @@ fn public_paths_used_by_the_python_glue_resolve() {
         name_of::<GkSqliteReader>(),
         name_of::<GkSqliteRowRecord>(),
         name_of::<GkSqliteValue>(),
+        name_of::<GkToSql<i64>>(),
         name_of::<SqliteFastU64Map<u8>>(),
         name_of::<FastU64Map<u8>>(),
         name_of::<GkArc<GkSqliteDb>>(),

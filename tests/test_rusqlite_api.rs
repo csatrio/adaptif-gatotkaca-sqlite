@@ -8,10 +8,13 @@
 // ============================================================================
 
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkMemoryBudget, GkPanicError, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
-    gk_named_params, gk_params, gk_params_from_iter, rusqlite,
+    GkArc, GkMemoryBudget, GkPanicError, GkParam, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
+    GkSqliteValue, GkToSql, gk_named_params, gk_params, gk_params_from_iter, rusqlite,
 };
+use rusqlite::types::{Assign, Null, ToSql, Value, ValueRef};
 use rusqlite::{DropBehavior, TransactionBehavior};
+use std::borrow::Cow;
+use std::num::{NonZeroI64, NonZeroU32};
 #[cfg(any(feature = "trace", feature = "hooks"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -90,6 +93,156 @@ fn any_to_sql_value_binds_in_every_parameter_form() {
             ))
         ),
         "{too_big:?}"
+    );
+}
+
+/// Each value converts to what rusqlite itself binds for it.
+macro_rules! same_as_rusqlite {
+    ($($value:expr),+ $(,)?) => {$(
+        assert_eq!(
+            GkParam::into_value($value).unwrap(),
+            GkSqliteValue::from_to_sql(&$value).unwrap(),
+            "{}",
+            stringify!($value),
+        );
+    )+};
+}
+
+#[test]
+fn every_direct_parameter_type_converts_as_rusqlite_binds_it() {
+    let text = String::from("text");
+    let bytes = vec![0_u8, 255];
+    same_as_rusqlite!(
+        true,
+        i8::MIN,
+        i16::MIN,
+        i32::MIN,
+        i64::MIN,
+        isize::MIN,
+        u8::MAX,
+        u16::MAX,
+        u32::MAX,
+        7_u64,
+        8_usize,
+        1.5_f32,
+        -0.25_f64,
+        NonZeroI64::MIN,
+        NonZeroU32::MAX,
+        "",
+        "text",
+        &text,
+        text.clone(),
+        Box::<str>::from("boxed"),
+        Cow::Borrowed("cow"),
+        [0_u8; 0],
+        [1_u8, 2],
+        &[1_u8, 2],
+        &bytes[..],
+        &bytes,
+        bytes.clone(),
+        Cow::<[u8]>::Borrowed(&bytes),
+        None::<i64>,
+        Some("some"),
+        &Some(3),
+        Null,
+        Value::Real(2.0),
+        ValueRef::Text(b"ref"),
+    );
+    #[cfg(feature = "i128_blob")]
+    same_as_rusqlite!(i128::MIN, -1_i128, i128::MAX, std::num::NonZeroI128::MIN);
+    assert!(u64::MAX.into_value().is_err());
+}
+
+/// A type of the application's own: only rusqlite knows how to bind it.
+struct UserId(i64);
+
+impl ToSql for UserId {
+    fn to_sql(&self, to: Assign<'_>) -> rusqlite::Result<()> {
+        to.assign_int(self.0)
+    }
+}
+
+/// Converts another value from inside its own conversion.
+struct Nested;
+
+impl ToSql for Nested {
+    fn to_sql(&self, to: Assign<'_>) -> rusqlite::Result<()> {
+        match GkSqliteValue::from_to_sql(&UserId(5))? {
+            GkSqliteValue::Integer(i) => to.assign_int(i),
+            _ => to.assign_null(),
+        }
+    }
+}
+
+struct Refused;
+
+impl ToSql for Refused {
+    fn to_sql(&self, _: Assign<'_>) -> rusqlite::Result<()> {
+        Err(rusqlite::Error::ToSqlConversionFailure("refused".into()))
+    }
+}
+
+#[test]
+fn any_to_sql_type_binds_through_the_wrapper() {
+    let (_dir, db) = open();
+    db.execute(
+        "INSERT INTO t (id, name) VALUES (?1, ?2)",
+        (GkToSql(UserId(9)), "wrapped"),
+    )
+    .unwrap();
+    assert_eq!(names(&db), ["wrapped"]);
+
+    assert_eq!(
+        GkToSql(Nested).into_value().unwrap(),
+        GkSqliteValue::Integer(5)
+    );
+    assert_eq!(
+        GkToSql(None::<UserId>).into_value().unwrap(),
+        GkSqliteValue::Null
+    );
+    let refused = db.execute("INSERT INTO t (id) VALUES (?1)", (GkToSql(Refused),));
+    assert!(
+        matches!(
+            refused,
+            Err(GkSqliteErrorEnum::SqliteError(
+                rusqlite::Error::ToSqlConversionFailure(_)
+            ))
+        ),
+        "{refused:?}"
+    );
+    // The thread's connection for conversions survives a refusal.
+    assert_eq!(
+        GkToSql(UserId(1)).into_value().unwrap(),
+        GkSqliteValue::Integer(1)
+    );
+}
+
+#[cfg(feature = "blob")]
+#[test]
+fn a_zeroed_blob_binds_as_its_bytes() {
+    assert_eq!(
+        GkToSql(rusqlite::blob::ZeroBlob(3)).into_value().unwrap(),
+        GkSqliteValue::from(&[0_u8; 3])
+    );
+}
+
+/// SQL reads a pointer as `NULL`: storing that instead of failing would lose the value without a word.
+#[cfg(feature = "pointer")]
+#[test]
+fn a_pointer_parameter_is_an_error_not_a_null() {
+    // rusqlite binds this one by reference too, so the crate has to tell it from a `NULL`.
+    let raw = (std::ptr::null_mut::<std::ffi::c_void>(), c"mine");
+    let bound = GkToSql(raw).into_value();
+    assert!(
+        matches!(bound, Err(rusqlite::Error::ToSqlConversionFailure(_))),
+        "{bound:?}"
+    );
+    // rusqlite refuses the owning ones itself.
+    let owned = (std::rc::Rc::new(1_i64), c"mine");
+    let bound = GkToSql(owned).into_value();
+    assert!(
+        matches!(bound, Err(rusqlite::Error::PointerMustBePassedByValue)),
+        "{bound:?}"
     );
 }
 

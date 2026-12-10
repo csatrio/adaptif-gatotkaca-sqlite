@@ -1702,7 +1702,7 @@ impl GkWriter {
                 // running anything again would write it twice, and all are told, as the one writer would be.
                 let (code, message) = match &e {
                     rusqlite::Error::SqliteFailure(failure, message) => {
-                        (failure.extended_code, message.clone())
+                        (failure.extended_code.get(), message.clone())
                     }
                     other => (rusqlite::ffi::SQLITE_ERROR, Some(other.to_string())),
                 };
@@ -2220,7 +2220,7 @@ fn no_transaction(verb: GkTxnVerb) -> GkSqliteErrorEnum {
 /// other may be a `wal_hook`'s, which runs after the commit.
 fn rolls_back(error: &rusqlite::Error) -> bool {
     matches!(error, rusqlite::Error::SqliteFailure(failure, _)
-    if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_COMMITHOOK
+    if failure.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_COMMITHOOK
         || matches!(
             failure.code,
             rusqlite::ErrorCode::DiskFull

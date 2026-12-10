@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Breaking
+- `rusqlite` 0.44 or later. Its new `ToSql` cannot be asked for the value it holds, so `GkParam` is no longer implemented for every `ToSql` type. Numbers, `bool`, text, bytes, `Option`, `rusqlite::types::Value` and references to them bind as before. Wrap any other type, including those of the `chrono`, `uuid`, `serde_json`, `time`, `url` and `jiff` features, in the new `GkToSql`, or implement `GkParam` for it. `GkSqliteValue::from_to_sql` takes any `ToSql` type as before, and a `rusqlite::blob::ZeroBlob` now converts to its bytes. `rusqlite`'s own breaking changes reach the caller too: for one, `ffi::Error::extended_code` is a `NonZero<i32>`.
 - The design goals come first, rusqlite parity second (see `RUSQLITE_PARITY.md`):
   - No panic kills the writer thread. A panicking waker, a panic payload that panics when dropped, or a panic anywhere else on it used to; the writer now catches them and goes on (`GkPanicError::WRITER`).
   - No caller is handed `SQLITE_BUSY`: a wait that lasts longer than `busy_timeout` ends with `GkSqliteErrorEnum::Timeout`. `PRAGMA busy_timeout`, however it is written, sets that wait.
