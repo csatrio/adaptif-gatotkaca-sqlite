@@ -840,3 +840,21 @@ fn a_schema_made_in_a_transaction_closure_can_be_used() {
     assert_eq!(int(db, "SELECT x FROM aux.t"), 1);
     assert_eq!(int(db, "SELECT x FROM tmp"), 2);
 }
+
+#[test]
+fn a_setting_select_run_as_a_batch_first_is_still_the_writers() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "PRAGMA cache_size=-1234");
+    db.execute_batch("SELECT * FROM pragma_cache_size").unwrap();
+    assert_eq!(int(db, "SELECT * FROM pragma_cache_size"), -1234);
+}
+
+#[test]
+fn a_temporary_schema_named_with_its_database_is_read_where_it_lives() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "CREATE TEMP TABLE tmp(a)");
+    assert_eq!(int(db, "SELECT count(*) FROM temp.sqlite_schema"), 1);
+    assert_eq!(int(db, "SELECT count(*) FROM TEMP.sqlite_master"), 1);
+}

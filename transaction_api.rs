@@ -13,6 +13,7 @@ use crate::{
     GkCompactStr, GkParams, GkSavepointAction, GkSqliteDb, GkSqliteRowRecord, GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
 };
+use adaptif_gatotkaca_utils::gk_allow_blocking;
 use rusqlite::{DropBehavior, Row, TransactionBehavior};
 
 // ============================================================================
@@ -137,7 +138,9 @@ fn on_drop(
     end: impl FnOnce(bool) -> Result<(), GkSqliteErrorEnum>,
     what: &str,
 ) {
-    let result = match behavior {
+    // The end is waited for, also in a task that forbids blocking: a destructor that panicked there, during the unwind
+    // of another panic, would abort the process.
+    let result = gk_allow_blocking(|| match behavior {
         DropBehavior::Commit => end(true),
         DropBehavior::Ignore => Ok(()),
         DropBehavior::Panic => {
@@ -151,7 +154,7 @@ fn on_drop(
         }
         // `Rollback`, and any later kind, the safe way.
         _ => end(false),
-    };
+    });
     if let Err(e) = result {
         log::error!("{what} could not be ended when dropped: {e}");
     }

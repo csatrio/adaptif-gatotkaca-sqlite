@@ -15,7 +15,7 @@ use std::{
     cell::{Cell, RefCell, UnsafeCell},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
-    sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 
 // ============================================================================
@@ -127,6 +127,13 @@ impl GkThreadSlot {
         self.registry.closed.fetch_add(1, Ordering::Release);
     }
 
+    /// Closes the thread's reader, unless the slot is in use or closed. The owning thread calls it, with its map of
+    /// slots let go: the connection runs destructors as it closes, and they may use a database.
+    fn close_reader(&self) {
+        let reader = self.enter().and_then(|mut slot| slot.owned().reader.take());
+        drop(reader);
+    }
+
     /// The thread takes its slot for a while. `None`: it is closed, or closing.
     fn enter(&self) -> Option<GkSlotUse<'_>> {
         self.state
@@ -171,6 +178,8 @@ pub(crate) struct GkSlotRegistry {
     refs: GkCount,
     /// Slots closed while linked, which the writer has not unlinked yet.
     closed: AtomicU32,
+    /// A thread is unlinking them in place of a writer that has stopped.
+    pruning: AtomicBool,
 }
 
 intrusive_refcount!(GkSlotRegistry);
@@ -181,6 +190,7 @@ impl GkSlotRegistry {
             head: AtomicPtr::new(ptr::null_mut()),
             refs: GkCount::new(),
             closed: AtomicU32::new(0),
+            pruning: AtomicBool::new(false),
         }
         .into_counted()
     }
@@ -260,6 +270,20 @@ impl GkSlotRegistry {
                 prev = None;
                 node = self.head.load(Ordering::Acquire);
             }
+        }
+    }
+
+    /// [`prune`](Self::prune) by any thread, once the writer has stopped. One at a time: a thread that finds another at
+    /// it leaves what it did not see to the next.
+    ///
+    /// # Safety
+    /// Called only once the writer takes no more messages (it unlinks nothing any more), and never while `close_all`
+    /// runs.
+    pub(crate) unsafe fn prune_orphaned(&self) {
+        if !self.pruning.swap(true, Ordering::Acquire) {
+            // SAFETY: from the contract and the flag, this thread alone unlinks.
+            unsafe { self.prune() };
+            self.pruning.store(false, Ordering::Release);
         }
     }
 
@@ -534,25 +558,29 @@ impl GkSqliteReader {
     /// anyway).
     pub fn close_thread_reader(db_id: u64) {
         // This runs from `Drop`, so neither case may panic.
-        let _ = SLOTS.try_with(|cell| {
-            if let Ok(map) = cell.try_borrow_mut()
-                && let Some(mut slot) = map.get(&db_id).and_then(|handle| handle.0.enter())
-            {
-                drop(slot.owned().reader.take());
-            }
-        });
+        let slot = SLOTS
+            .try_with(|cell| Some(cell.try_borrow().ok()?.get(&db_id)?.0.clone()))
+            .ok()
+            .flatten();
+        if let Some(slot) = slot {
+            slot.close_reader();
+        }
     }
 
     /// Closes every reader of this thread; the next read of each database opens a new one. A reader a read callback is
     /// using stays open; does nothing while the thread is exiting.
     pub fn clear_thread_readers() {
-        let _ = SLOTS.try_with(|cell| {
-            if let Ok(map) = cell.try_borrow_mut() {
-                for mut slot in map.values().filter_map(|handle| handle.0.enter()) {
-                    drop(slot.owned().reader.take());
-                }
-            }
-        });
+        let slots: SmallVec<[GkArc<GkThreadSlot>; 4]> = SLOTS
+            .try_with(|cell| {
+                let Ok(map) = cell.try_borrow() else {
+                    return SmallVec::new();
+                };
+                map.values().map(|handle| handle.0.clone()).collect()
+            })
+            .unwrap_or_default();
+        for slot in slots {
+            slot.close_reader();
+        }
     }
 }
 

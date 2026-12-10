@@ -64,8 +64,8 @@ README; rules for working on the code belong here.
   queued, so that it never overtakes its own earlier writes. Transaction control and connection statements never take
   the seat. Keep `tests/test_sqlite_features.rs`' "calling thread" tests passing when changing it. Don't add another thread
   pool, a pluggable executor or an MPMC queue: the writer's `GkTreiberChannel` (many producers, one consumer) is the
-  writer's only queue, and reads go to a pool only through `GkDbAsyncRead`, which takes one concrete job type
-  (`GkReadJob`, made by `erased_closure!`), never a trait object.
+  writer's only queue, and reads go to a pool only through `GkDbAsyncRead`, whose
+  `spawn_read` is generic over the closure and its result, never a trait object.
 - Two APIs: `sync_api.rs` returns results, `async_api.rs` returns futures driven by `poll` alone. Don't add an async
   runtime, not even as a dev-dependency, or a blocking wait to the async API.
 - A closure passed to `transaction`, `read` or the `*_async` methods must not call back into the same
@@ -124,7 +124,7 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `async_transaction.rs`: `GkAsyncTransaction` and `GkAsyncSavepoint`, the async guards, and `GkBeginFuture`. A
   future dropped before its answer must leave no session holding the writer (`GkBeginTicket` in `writer.rs`), and a
   guard's undo sent from `Drop` must not be overtaken by its next message.
-- `read_pool.rs`: `GkDbAsyncRead`, `GkReadJob` and `GkReadPool` (on `adaptif-gatotkaca-threadpool`'s `GkThreadPool`).
+- `read_pool.rs`: `GkDbAsyncRead` and `GkReadPool` (on `adaptif-gatotkaca-threadpool`'s `GkThreadPool`).
 - `u64map.rs`: `FastU64Map` / `SqliteFastU64Map`, the identity-hashed `u64` map of the thread-local registries.
 - `sqltext.rs`: `GkSqlText`.
 - `sqlscan.rs`: byte-level and SIMD string helpers (blanks and comments, words, whole-word search, UTF-8, quoted

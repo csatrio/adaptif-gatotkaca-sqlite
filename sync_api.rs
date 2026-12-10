@@ -361,6 +361,8 @@ impl GkSqliteDb {
         &self,
         behavior: rusqlite::TransactionBehavior,
     ) -> Result<u64, GkSqliteErrorEnum> {
+        // Before anything is sent: a session begun for a caller that panics in the wait would be nobody's to end.
+        reply::refuse_if_blocking_forbidden("GkSqliteDb::begin_session", "transaction_async");
         let caller = self.caller();
         self.writer.call(|reply| GkSqliteMsg::BeginSession {
             caller,

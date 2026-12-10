@@ -1757,7 +1757,7 @@ fn a_batch_whose_commit_fails_reports_sqlites_message() {
 
 mod pooled_reads {
     use super::*;
-    use adaptif_gatotkaca_sqlite::{GkDbAsyncRead, GkReadJob, GkReadPool};
+    use adaptif_gatotkaca_sqlite::{GkDbAsyncRead, GkReadPool};
     use std::num::NonZeroUsize;
 
     fn pool(threads: usize, queue: usize) -> GkReadPool {
@@ -1875,8 +1875,12 @@ mod pooled_reads {
         let (_dir, db) = open_seeded();
         struct GkRefuse;
         impl GkDbAsyncRead for GkRefuse {
-            fn spawn_read(&self, job: GkReadJob) {
-                drop(job);
+            fn spawn_read<R: Send + 'static>(
+                &self,
+                read: impl FnOnce() -> R + Send + 'static,
+            ) -> impl std::future::Future<Output = Option<R>> + Send + 'static {
+                drop(read);
+                std::future::ready(None)
             }
         }
         let read = block_on(db.read_on(&GkRefuse, |_| Ok(1)));
@@ -2403,4 +2407,135 @@ fn committed_schema_only_leaves_out_what_another_caller_has_not_committed() {
         assert_eq!(seen, !committed_only);
         assert!(db.table_exists(None, "mine").unwrap());
     }
+}
+
+/// Under `gk_forbid_blocking` a guard's statement panics; dropping the guard on the way out must not abort.
+#[test]
+fn a_transaction_guard_dropped_under_gk_forbid_blocking_does_not_abort() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute_batch("CREATE TABLE t(a)").unwrap();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let transaction = db.unchecked_transaction().unwrap();
+        block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async move {
+            for _ in 0..200 {
+                transaction.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+            }
+        }))
+    }));
+    assert!(outcome.is_err(), "a wait was expected to be refused");
+    db.execute("INSERT INTO t VALUES (2)", ()).unwrap();
+}
+
+#[test]
+fn a_refused_begin_session_does_not_leave_the_writer_held() {
+    let (_dir, db) = open_with(
+        GkSqliteConfig::builder()
+            .busy_timeout(Duration::from_millis(300))
+            .build()
+            .unwrap(),
+    );
+    db.execute_batch("CREATE TABLE t(a)").unwrap();
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(2));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
+                db.begin_session().map(|id| drop(db.end_session(id, false)))
+            }))
+        }));
+        db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    }
+}
+
+/// A reader's connection runs destructors as it closes; they may use a database.
+#[cfg(feature = "functions")]
+#[test]
+fn closing_a_reader_may_read_another_database() {
+    thread_local! {
+        static ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    static READ: AtomicUsize = AtomicUsize::new(0);
+    #[derive(Clone)]
+    struct ReadsOnDrop(GkArc<GkSqliteDb>);
+    impl Drop for ReadsOnDrop {
+        fn drop(&mut self) {
+            if ARMED.get()
+                && self
+                    .0
+                    .query_row("SELECT 1", (), |r| r.get::<_, i64>(0))
+                    .is_ok()
+            {
+                READ.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    let (_dir_a, a) = open_with(GkSqliteConfig::default());
+    let (_dir_b, b) = open_with(GkSqliteConfig::default());
+    let probe = ReadsOnDrop(b.clone());
+    a.create_scalar_function(
+        "probe",
+        0,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        move |_| {
+            let _ = &probe;
+            Ok(1_i64)
+        },
+    )
+    .unwrap();
+    // This thread's reader of `a` gets the function.
+    let one: i64 = a.query_row("SELECT probe()", (), |r| r.get(0)).unwrap();
+    assert_eq!(one, 1);
+    ARMED.set(true);
+    adaptif_gatotkaca_sqlite::GkSqliteReader::close_thread_reader(a.id());
+    ARMED.set(false);
+    assert_eq!(READ.load(Ordering::SeqCst), 1);
+}
+
+/// A message refused by a full queue must not be counted as queued, or the writer never lends its seat again.
+#[test]
+fn a_send_refused_by_a_full_queue_leaves_nothing_counted() {
+    let (_dir, db) = open_with(
+        GkSqliteConfig::builder()
+            .writer_queue_size(2)
+            .build()
+            .unwrap(),
+    );
+    db.execute_batch("CREATE TABLE t(a)").unwrap();
+    let transaction = db.unchecked_transaction().unwrap();
+    let mut waiting = Vec::new();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
+            for _ in 0..10_000 {
+                waiting.push(db.execute_async("INSERT INTO t VALUES (1)", ()));
+            }
+        }))
+    }));
+    assert!(outcome.is_err(), "the queue was expected to fill");
+    transaction.commit().unwrap();
+    for write in waiting {
+        block_on(write).unwrap();
+    }
+    thread::sleep(Duration::from_millis(50));
+    // With the writer asleep and nothing queued, this runs on this thread, which waits for nobody.
+    block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
+        db.execute("INSERT INTO t VALUES (2)", ()).unwrap();
+    }));
+}
+
+#[test]
+fn a_temporary_table_made_when_the_writer_opens_can_be_read() {
+    let (_dir, db) = open_with(
+        GkSqliteConfig::builder()
+            .on_connection_open(|conn, role| {
+                if role == GkConnectionRole::Writer {
+                    conn.execute_batch("CREATE TEMP TABLE made(a); INSERT INTO made VALUES (3)")?;
+                }
+                Ok(())
+            })
+            .build()
+            .unwrap(),
+    );
+    let a: i64 = db
+        .query_row("SELECT a FROM made", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(a, 3);
 }

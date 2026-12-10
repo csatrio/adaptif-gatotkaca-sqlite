@@ -37,7 +37,7 @@ pub use crossbeam_utils;
 pub use error::{GkOptionalExtension, GkPanicError, GkSqliteError, GkSqliteErrorEnum};
 pub use pragma::{GkJournalMode, GkSqlitePragmas};
 pub use queue::GkQueueError;
-pub use read_pool::{GkDbAsyncRead, GkReadJob, GkReadPool};
+pub use read_pool::{GkDbAsyncRead, GkReadPool};
 pub use reader::{GkSqliteReader, query_map, query_row};
 pub use router::{is_explicit_transaction_sql, is_readonly_batch, is_readonly_statement};
 pub use rusqlite;
@@ -231,8 +231,10 @@ impl GkSqliteDb {
     /// which a sleeping writer would not do by itself.
     #[inline]
     fn slot_made(&self, created: bool) {
-        if created && self.slots.closed() > 0 {
-            self.writer.prune_threads();
+        if created && self.slots.closed() > 0 && !self.writer.prune_threads() {
+            // SAFETY: the writer takes no more messages, and `close_all` runs only from `Drop`, which has the database
+            // to itself.
+            unsafe { self.slots.prune_orphaned() };
         }
     }
 
@@ -472,6 +474,27 @@ mod slot_tests {
         // Nothing but the slots being made may ask for a prune: a message sent here would prune by itself. The pause
         // lets the writer finish the prunes asked for, so that the list is still while it is counted.
         thread::sleep(std::time::Duration::from_millis(200));
+        assert!(db.slots.linked() < 10, "{}", db.slots.linked());
+    }
+
+    /// With the writer stopped by `close`, the threads that make slots unlink the closed ones themselves.
+    #[test]
+    fn threads_that_read_after_close_leave_no_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("closed.db");
+        let mut db = GkSqliteDb::open(path.to_str().unwrap(), GkSqliteConfig::default()).unwrap();
+        GkSqliteDb::close(&mut db).unwrap();
+        for _ in 0..100 {
+            thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        db.query_row("SELECT 1", (), |r| r.get::<_, i64>(0))
+                            .unwrap()
+                    })
+                    .join()
+                    .unwrap();
+            });
+        }
         assert!(db.slots.linked() < 10, "{}", db.slots.linked());
     }
 }

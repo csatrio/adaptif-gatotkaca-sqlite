@@ -9,14 +9,15 @@ use crate::{
     GkPanicError, GkParams, GkSqlText, GkSqliteDb, GkSqliteRowRecord, GkSqliteRows,
     GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
-    read_pool::{GkDbAsyncRead, GkReadJob},
+    read_pool::GkDbAsyncRead,
     reader,
-    reply::{GkReplyReceiver, reply_channel},
+    reply::GkReplyReceiver,
     writer::{GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, records_from_conn},
 };
 use rusqlite::{Connection, Row};
 use std::{
     future::Future,
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     task::{Context, Poll},
 };
@@ -296,13 +297,19 @@ impl GkSqliteDb {
     /// holds a transaction (`BEGIN`), it is refused, since the pool's thread could not see it. Dropping the future does
     /// not cancel the read. A write through the `*_on` methods (`INSERT ... RETURNING`) does not change the calling
     /// thread's `last_insert_rowid` or `changes`.
-    pub fn read_on<P, T, F>(&self, pool: &P, f: F) -> GkSqliteFuture<T>
+    pub fn read_on<P, T, F>(
+        &self,
+        pool: &P,
+        f: F,
+    ) -> impl Future<Output = Result<T, GkSqliteErrorEnum>> + Send + 'static
     where
         P: GkDbAsyncRead,
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T, GkSqliteErrorEnum> + Send + 'static,
     {
-        self.pooled(pool, move |db| db.with_reader(f))
+        self.pooled(pool, Ok::<_, rusqlite::Error>(()), move |db, ()| {
+            db.with_reader(f)
+        })
     }
 
     /// [`query_row`](Self::query_row) on a thread `pool` chooses, as [`read_on`](Self::read_on). A statement that
@@ -313,15 +320,17 @@ impl GkSqliteDb {
         sql: impl Into<GkSqlText>,
         params: impl GkParams,
         f: F,
-    ) -> GkSqliteFuture<T>
+    ) -> impl Future<Output = Result<T, GkSqliteErrorEnum>> + Send + 'static
     where
         P: GkDbAsyncRead,
         T: Send + 'static,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
     {
         let sql: GkSqlText = sql.into();
-        let params = statement_args!(params);
-        self.pooled(pool, move |db| db.query_row(&sql, params, f))
+        let params = params.into_params();
+        self.pooled(pool, params, move |db, params| {
+            db.query_row(&sql, params, f)
+        })
     }
 
     /// [`query_map`](Self::query_map) on a thread `pool` chooses, as [`query_row_on`](Self::query_row_on).
@@ -331,15 +340,17 @@ impl GkSqliteDb {
         sql: impl Into<GkSqlText>,
         params: impl GkParams,
         f: F,
-    ) -> GkSqliteFuture<Vec<T>>
+    ) -> impl Future<Output = Result<Vec<T>, GkSqliteErrorEnum>> + Send + 'static
     where
         P: GkDbAsyncRead,
         T: Send + 'static,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
     {
         let sql: GkSqlText = sql.into();
-        let params = statement_args!(params);
-        self.pooled(pool, move |db| db.query_map(&sql, params, f))
+        let params = params.into_params();
+        self.pooled(pool, params, move |db, params| {
+            db.query_map(&sql, params, f)
+        })
     }
 
     /// [`query_records`](Self::query_records) on a thread `pool` chooses, as [`query_row_on`](Self::query_row_on).
@@ -348,38 +359,69 @@ impl GkSqliteDb {
         pool: &P,
         sql: impl Into<GkSqlText>,
         params: impl GkParams,
-    ) -> GkSqliteFuture<Vec<GkSqliteRowRecord>>
+    ) -> impl Future<Output = Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum>> + Send + 'static
     where
         P: GkDbAsyncRead,
     {
         let sql: GkSqlText = sql.into();
-        let params = statement_args!(params);
-        self.pooled(pool, move |db| db.query_records(&sql, params))
+        let params = params.into_params();
+        self.pooled(pool, params, move |db, params| {
+            db.query_records(&sql, params)
+        })
     }
 
-    /// Hands `read` to `pool`, and returns the future it answers.
-    fn pooled<P, T, F>(&self, pool: &P, read: F) -> GkSqliteFuture<T>
+    /// Hands `read` to `pool` at once, and returns the future of its answer. `input` is what the read was given, or
+    /// why it could not be converted.
+    fn pooled<P, I, T, F>(
+        &self,
+        pool: &P,
+        input: rusqlite::Result<I>,
+        read: F,
+    ) -> impl Future<Output = Result<T, GkSqliteErrorEnum>> + Send + 'static
     where
         P: GkDbAsyncRead,
+        I: Send + 'static,
         T: Send + 'static,
-        F: FnOnce(&GkSqliteDb) -> Result<T, GkSqliteErrorEnum> + Send + 'static,
+        F: FnOnce(&GkSqliteDb, I) -> Result<T, GkSqliteErrorEnum> + Send + 'static,
     {
-        // BRANCH: the pool's thread could not see the transaction this thread holds, and would read past it
-        if self.in_transaction() {
-            return GkSqliteFuture::ready(Err(GkSqliteErrorEnum::InvalidInput(
+        let started = match (input, self.counted()) {
+            // BRANCH: a parameter could not be converted
+            (Err(e), _) => Err(e.into()),
+            // BRANCH: the pool's thread could not see the transaction this thread holds, and would read past it
+            _ if self.in_transaction() => Err(GkSqliteErrorEnum::InvalidInput(
                 "this thread holds a transaction, which a pooled read cannot see; use query_records_async, which reads \
                  inside it",
-            )));
-        }
-        // BRANCH: taken out of its `GkArc`: a read on another thread cannot hold this database open
-        let Some(db) = self.counted() else {
-            return GkSqliteFuture::ready(Err(GkSqliteErrorEnum::InvalidInput(
+            )),
+            // BRANCH: taken out of its `GkArc`: a read on another thread cannot hold this database open
+            (Ok(_), None) => Err(GkSqliteErrorEnum::InvalidInput(
                 "this database was taken out of its GkArc; a pooled read needs it in one",
-            )));
+            )),
+            (Ok(input), Some(db)) => Ok(pool.spawn_read(move || {
+                let result =
+                    catch_unwind(AssertUnwindSafe(|| read(&db, input))).unwrap_or_else(|panic| {
+                        // The panic hook printed it already; the log keeps it beside the crate's own reports.
+                        let message = panic
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("(not a string)");
+                        log::error!("a pooled read panicked: {message}");
+                        Err(GkSqliteErrorEnum::Panic(GkPanicError::POOLED_READ))
+                    });
+                // If it is the database's last handle, the database closes here. A panic in that (a hook's) does not
+                // cost the read its answer.
+                if catch_unwind(AssertUnwindSafe(|| drop(db))).is_err() {
+                    log::error!("a read pool thread caught a panic after a read");
+                }
+                result
+            })),
         };
-        let (reply, answer) = reply_channel();
-        pool.spawn_read(GkReadJob::new(db, reply, read));
-        GkSqliteFuture::from_writer(Ok(answer))
+        async move {
+            match started {
+                Ok(answer) => answer.await.unwrap_or(Err(GkSqliteErrorEnum::ReadNotRun)),
+                Err(e) => Err(e),
+            }
+        }
     }
 
     fn require_readonly(&self, sql: &str) -> Result<(), GkSqliteErrorEnum> {

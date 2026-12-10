@@ -56,6 +56,7 @@ sql_words!(CONNECTION_WORDS = ["pragma", "attach", "detach", "vacuum"]);
 sql_words!(PRIVATE_SCHEMA_WORDS = ["attach", "temp", "temporary"]);
 sql_words!(TEMPORARY_WORDS = ["temp", "temporary"]);
 sql_words!(JOURNAL_MODE_WORDS = ["journal_mode"]);
+sql_words!(SCHEMA_NAME_WORDS = ["sqlite_schema", "sqlite_master"]);
 // The tables and table-valued pragmas that show a schema.
 sql_words!(
     SCHEMA_TABLE_WORDS = [
@@ -361,7 +362,9 @@ fn calls_a_connection_function(sql: &str) -> bool {
 /// [`belongs_to_writer`] for a batch, judged by the words in it and the connection functions it calls. The second
 /// matters beyond the batch: its answer is cached, and a single statement of the same text trusts the cache.
 pub(crate) fn batch_belongs_to_writer(sql: &str) -> bool {
-    CONNECTION_WORDS.in_text(sql) || calls_a_connection_function(sql)
+    CONNECTION_WORDS.in_text(sql)
+        || calls_a_connection_function(sql)
+        || selects_a_writer_setting(sql)
 }
 
 /// Whether a batch may hold transaction control, or a statement about the connection: only then does the text of each
@@ -422,6 +425,8 @@ pub(crate) fn changes_by_text(sql: &str) -> Option<bool> {
 pub(crate) fn reads_schema(sql: &str) -> bool {
     parse_pragma(sql).is_some_and(|p| p.is_one_of(&SCHEMA_PRAGMAS))
         || SCHEMA_TABLE_WORDS.in_text(sql)
+        // `temp.sqlite_schema` and `temp.sqlite_master`.
+        || (SCHEMA_NAME_WORDS.in_text(sql) && TEMPORARY_WORDS.in_text(sql))
 }
 
 /// Whether the statement only reads a setting of the writer connection: it shows nothing of a transaction that is open

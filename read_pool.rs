@@ -3,106 +3,16 @@
 //!
 //! `read` and the `*_async` reads run on the calling thread, each with its own read connection. On an async runtime
 //! that stalls a worker thread for the length of the read, and opens a connection on every thread that reads. The
-//! `*_on` methods (`read_on`, `query_row_on`, ...) hand the read to a [`GkDbAsyncRead`] instead, as a [`GkReadJob`],
-//! and return a future of its result: only the pool's threads read, so their number bounds the read connections.
-//!
-//! The job is one concrete type, whatever closure it carries (made by `erased_closure!`), so the trait has no generic
-//! method and no trait object is needed anywhere.
+//! `*_on` methods (`read_on`, `query_row_on`, ...) hand the read to a [`GkDbAsyncRead`] instead, and return a future of
+//! its result: only the pool's threads read, so their number bounds the read connections.
 
 // ============================================================================
 // Import Definition
 // ============================================================================
 
-use crate::{
-    GkPanicError, GkSqliteDb, erased::erased_closure, error::GkSqliteErrorEnum,
-    reply::GkReplySender, spin::pool_window, thread_options::GkThreadOptions,
-};
-use adaptif_gatotkaca_threadpool::{GkArc, GkThreadPool};
-use std::{
-    fmt, io,
-    num::NonZeroUsize,
-    panic::{AssertUnwindSafe, catch_unwind},
-    time::Duration,
-};
-
-// ============================================================================
-// Job Definition
-// ============================================================================
-
-erased_closure!(
-    /// The read itself, with the database and the reply it answers.
-    struct GkReadTask: FnOnce()
-);
-
-/// One read waiting for a thread: run it there, once, with [`run`](Self::run). It answers its future itself.
-///
-/// It is `Send` and `'static`, and holds a handle to its database, which stays open until the job is run or dropped.
-/// Dropped without being run, its future ends with [`GkSqliteErrorEnum::ReadNotRun`].
-pub struct GkReadJob(GkReadTask);
-
-impl GkReadJob {
-    /// Runs the read on the calling thread, with that thread's read connection of the database, and answers its
-    /// future. A panic in the read is caught and becomes the future's error
-    /// ([`GkPanicError::POOLED_READ`]): the thread goes on.
-    pub fn run(self) {
-        self.0.call();
-    }
-}
-
-impl fmt::Debug for GkReadJob {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("GkReadJob")
-    }
-}
-
-/// The reply of a read, which answers `ReadNotRun` when dropped unanswered.
-struct GkReadReply<T: Send>(Option<GkReplySender<Result<T, GkSqliteErrorEnum>>>);
-
-impl<T: Send> GkReadReply<T> {
-    fn send(mut self, result: Result<T, GkSqliteErrorEnum>) {
-        if let Some(reply) = self.0.take() {
-            reply.send(result);
-        }
-    }
-}
-
-impl<T: Send> Drop for GkReadReply<T> {
-    fn drop(&mut self) {
-        if let Some(reply) = self.0.take() {
-            reply.send(Err(GkSqliteErrorEnum::ReadNotRun));
-        }
-    }
-}
-
-impl GkReadJob {
-    /// The job that runs `read` on `db` and sends what it returns to `reply`.
-    pub(crate) fn new<T, F>(
-        db: GkArc<GkSqliteDb>,
-        reply: GkReplySender<Result<T, GkSqliteErrorEnum>>,
-        read: F,
-    ) -> Self
-    where
-        T: Send + 'static,
-        F: FnOnce(&GkSqliteDb) -> Result<T, GkSqliteErrorEnum> + Send + 'static,
-    {
-        let reply = GkReadReply(Some(reply));
-        Self(GkReadTask::new(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| read(&db))).unwrap_or_else(|panic| {
-                // The panic hook printed it already; the log keeps it beside the crate's own reports.
-                let message = panic
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("(not a string)");
-                log::error!("a pooled read panicked: {message}");
-                Err(GkSqliteErrorEnum::Panic(GkPanicError::POOLED_READ))
-            });
-            reply.send(result);
-            // The handle goes last: if it is the database's last, the database closes here, after the answer.
-            drop(db);
-        }))
-    }
-}
+use crate::{spin::pool_window, thread_options::GkThreadOptions};
+use adaptif_gatotkaca_threadpool::GkThreadPool;
+use std::{fmt, future::Future, io, num::NonZeroUsize, time::Duration};
 
 // ============================================================================
 // Trait Definition
@@ -110,9 +20,13 @@ impl GkReadJob {
 
 /// Where reads go to run: a thread pool, an async runtime's blocking pool, or both.
 ///
-/// `spawn_read` must run the job, on some thread, once, or drop it (its future then ends with
-/// [`GkSqliteErrorEnum::ReadNotRun`]). Each thread that runs jobs gets a read connection of each database it reads,
-/// kept until the thread exits or the database drops: long-lived threads keep them warm.
+/// `spawn_read` takes `read` when it is called, not when its future is first polled, and runs it once on some thread,
+/// or drops it. The future gives what `read` returned, or `None` if it was not run (the read's future then ends with
+/// [`GkSqliteErrorEnum::ReadNotRun`](crate::GkSqliteErrorEnum::ReadNotRun)). Dropping the future does not take the
+/// read back. `read` catches its own panics.
+///
+/// Each thread that runs reads gets a read connection of each database it reads, kept until the thread exits or the
+/// database drops: long-lived threads keep them warm.
 ///
 /// [`GkReadPool`] implements it. Another pool is one method, as tokio's blocking threads:
 ///
@@ -120,19 +34,29 @@ impl GkReadJob {
 /// struct GkTokioReads;
 ///
 /// impl GkDbAsyncRead for GkTokioReads {
-///     fn spawn_read(&self, job: GkReadJob) {
-///         drop(tokio::task::spawn_blocking(move || job.run()));
+///     fn spawn_read<R: Send + 'static>(
+///         &self,
+///         read: impl FnOnce() -> R + Send + 'static,
+///     ) -> impl Future<Output = Option<R>> + Send + 'static {
+///         let task = tokio::task::spawn_blocking(read);
+///         async move { task.await.ok() }
 ///     }
 /// }
 /// ```
 pub trait GkDbAsyncRead {
     /// Takes the read, to run it once on a thread of its choosing.
-    fn spawn_read(&self, job: GkReadJob);
+    fn spawn_read<R: Send + 'static>(
+        &self,
+        read: impl FnOnce() -> R + Send + 'static,
+    ) -> impl Future<Output = Option<R>> + Send + 'static;
 }
 
 impl<P: GkDbAsyncRead> GkDbAsyncRead for &P {
-    fn spawn_read(&self, job: GkReadJob) {
-        (**self).spawn_read(job);
+    fn spawn_read<R: Send + 'static>(
+        &self,
+        read: impl FnOnce() -> R + Send + 'static,
+    ) -> impl Future<Output = Option<R>> + Send + 'static {
+        (**self).spawn_read(read)
     }
 }
 
@@ -206,16 +130,14 @@ impl GkReadPool {
 
 impl GkDbAsyncRead for GkReadPool {
     /// Queues the read on the calling thread's own lane of the pool, without waiting.
-    fn spawn_read(&self, job: GkReadJob) {
-        // Mandatory: a read the pool took runs even when the pool is dropped before it starts. The join handle is
-        // dropped at once, which detaches the task: the read answers its own future.
-        drop(self.pool.spawn_mandatory(move || {
-            // A read's own panic is caught inside `run`; this one is from dropping what it held (a hook in a database
-            // that closed there). The thread pool would catch it too, into a handle nobody reads.
-            if catch_unwind(AssertUnwindSafe(|| job.run())).is_err() {
-                log::error!("a read pool thread caught a panic after a read");
-            }
-        }));
+    fn spawn_read<R: Send + 'static>(
+        &self,
+        read: impl FnOnce() -> R + Send + 'static,
+    ) -> impl Future<Output = Option<R>> + Send + 'static {
+        // Mandatory: a read the pool took runs even when the pool is dropped before it starts.
+        let task = self.pool.spawn_mandatory(read);
+        // `Err`: cancelled, or a panic, which a read of the crate's catches itself.
+        async move { task.await.ok() }
     }
 }
 
@@ -229,8 +151,9 @@ impl fmt::Debug for GkReadPool {
 
 impl Drop for GkReadPool {
     fn drop(&mut self) {
-        // Every read was spawned mandatory, so the threads run what is queued, then exit; this waits for all of that. It does not wait when called on one of the pool's own threads (a read held the
-        // last owner of the pool), which cannot wait for itself: the threads finish and exit after this returns.
+        // Every read was spawned mandatory, so the threads run what is queued, then exit; this waits for all of that.
+        // It does not wait when called on one of the pool's own threads (a read held the last owner of the pool),
+        // which cannot wait for itself: the threads finish and exit after this returns.
         self.pool.shutdown_timeout(Duration::MAX);
     }
 }

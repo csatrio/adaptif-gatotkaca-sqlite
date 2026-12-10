@@ -375,6 +375,15 @@ fn send_treiber<T: Send + 'static>(tx: &GkWriterTx<T>, value: T) -> Result<(), T
     slot.map_or(Ok(()), Err)
 }
 
+/// Takes a message that was not sent out of the count of queued ones when dropped.
+struct GkUncount<'a>(&'a AtomicUsize);
+
+impl Drop for GkUncount<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 // ============================================================================
 // Producing End Definition
 // ============================================================================
@@ -386,9 +395,9 @@ impl<T: Send + 'static> GkWriterTx<T> {
     pub fn send(&self, value: T) -> Result<(), T> {
         // Counted before it is pushed, so that the count never misses a message the consumer can already see.
         self.shared.queued.fetch_add(1, Ordering::AcqRel);
-        send_treiber(self, value).inspect_err(|_| {
-            self.shared.queued.fetch_sub(1, Ordering::AcqRel);
-        })
+        // Uncounted unless it went: refused, or a panic (a full queue inside `gk_forbid_blocking`).
+        let counted = GkUncount(&self.shared.queued);
+        send_treiber(self, value).map(|()| std::mem::forget(counted))
     }
 
     /// Messages sent to this queue that its consumer has not yet [`taken`](GkWriterRx::taken). A message this thread

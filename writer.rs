@@ -105,8 +105,6 @@ enum GkInternal {
         names: SmallVec<[GkCompactStr; 2]>,
         session_id: u64,
     },
-    /// The new `busy_timeout`, which also bounds the wait behind a held transaction.
-    BusyTimeout(Duration),
 }
 
 impl GkInternalMsg {
@@ -506,10 +504,13 @@ pub enum GkSqliteMsg {
 // Writer Worker Thread
 // ============================================================================
 
-/// What the writer thread publishes for the handle to read.
-struct GkWriterFlags {
+/// What the writer thread publishes for the handle to read, and the one setting the handle publishes for it.
+pub(crate) struct GkWriterFlags {
     /// The [`GkCallerId`] holding a transaction, or 0.
     holder: AtomicU64,
+    /// `busy_timeout` in nanoseconds: how long queued work may wait behind a held transaction. Stored on the writer
+    /// thread alone, by the registration that sets it.
+    busy_timeout: AtomicU64,
     refs: GkCount,
     /// Autocommit mode: 1 on, 0 off.
     autocommit: AtomicU8,
@@ -520,6 +521,18 @@ struct GkWriterFlags {
 }
 
 intrusive_refcount!(GkWriterFlags);
+
+impl GkWriterFlags {
+    pub(crate) fn set_busy_timeout(&self, timeout: Duration) {
+        // Fits: `check_busy_timeout` allows no more than `i32::MAX` milliseconds.
+        let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        self.busy_timeout.store(nanos, Ordering::Relaxed);
+    }
+
+    fn busy_timeout(&self) -> Duration {
+        Duration::from_nanos(self.busy_timeout.load(Ordering::Relaxed))
+    }
+}
 
 // Who holds the writer's state (`GkWriterSeat::owner`).
 /// The writer thread, working or about to.
@@ -726,6 +739,7 @@ impl GkSqliteWriterHandle {
             autobatch: AtomicU8::new(1),
             holder: AtomicU64::new(0),
             private_schema: AtomicU8::new(0),
+            busy_timeout: AtomicU64::new(0),
         }
         .into_counted();
         let flags_clone = flags.clone();
@@ -902,24 +916,20 @@ impl GkSqliteWriterHandle {
         }
     }
 
-    /// Tells the writer how long queued work may wait from now on.
-    pub(crate) fn set_busy_timeout(&self, timeout: Duration) -> Result<(), GkSqliteErrorEnum> {
-        self.sender
-            .send(GkSqliteMsg::Internal(GkInternalMsg(
-                GkInternal::BusyTimeout(timeout),
-            )))
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)
+    /// Where `busy_timeout` is published to the writer: a clone goes into the registration that sets it.
+    pub(crate) fn flags(&self) -> &GkArc<GkWriterFlags> {
+        &self.flags
     }
 
-    /// Asks the writer to forget the threads that exited, without waiting.
-    pub(crate) fn prune_threads(&self) {
-        // `Err`: the writer is gone, and with it what there was to prune.
-        let _ = self
-            .sender
+    /// Asks the writer to forget the threads that exited, without waiting. `false`: the writer has stopped, and takes
+    /// no more messages.
+    pub(crate) fn prune_threads(&self) -> bool {
+        self.sender
             .send(GkSqliteMsg::Internal(GkInternalMsg(GkInternal::Control {
                 reply: None,
                 cmd: CTL_PRUNE,
-            })));
+            })))
+            .is_ok()
     }
 
     /// Whether a statement a reader cannot prepare may still work on the writer.
@@ -1090,7 +1100,6 @@ struct GkWriter {
     /// queued must not run on its own. Forgotten once the queue has been found empty, when nothing of theirs is left.
     departed: Vec<GkCallerId>,
     batch_start: Instant,
-    busy_timeout: Duration,
     /// A transaction or session unused this long is rolled back.
     idle_limit: Duration,
     /// The slot of the thread holding the writer, to roll its transaction back as soon as the thread exits.
@@ -1829,7 +1838,7 @@ impl GkWriter {
 
     /// Whether what was queued at `queued_at` has waited `busy_timeout` by `now`.
     fn expired(&self, queued_at: Instant, now: Instant) -> bool {
-        now.saturating_duration_since(queued_at) >= self.busy_timeout
+        now.saturating_duration_since(queued_at) >= self.flags.busy_timeout()
     }
 
     /// Answers what has waited behind the held transaction for `busy_timeout` by `now`. Both queues are in arrival
@@ -1838,14 +1847,14 @@ impl GkWriter {
         while let Some((_, reply, _, _, _)) =
             self.pending_sessions
                 .pop_front_if(|(_, _, queued_at, _, _)| {
-                    now.saturating_duration_since(*queued_at) >= self.busy_timeout
+                    now.saturating_duration_since(*queued_at) >= self.flags.busy_timeout()
                 })
         {
             reply.send(Err(GkSqliteErrorEnum::Timeout));
         }
         // The holder has no jobs here: `drain_pending` has taken them.
         while let Some((_, job, _)) = self.pending_jobs.pop_front_if(|(_, _, queued_at)| {
-            now.saturating_duration_since(*queued_at) >= self.busy_timeout
+            now.saturating_duration_since(*queued_at) >= self.flags.busy_timeout()
         }) {
             job.fail(GkSqliteErrorEnum::Timeout);
         }
@@ -1861,7 +1870,8 @@ impl GkWriter {
         let job = self.pending_jobs.front().map(|(_, _, at)| *at);
         session.into_iter().chain(job).min().map_or(idle, |at| {
             idle.min(
-                self.busy_timeout
+                self.flags
+                    .busy_timeout()
                     .saturating_sub(now.saturating_duration_since(at)),
             )
         })
@@ -2128,7 +2138,7 @@ fn run_writer_loop(
         flags,
         spin,
     } = setup;
-    let busy_timeout = options.busy_timeout;
+    flags.set_busy_timeout(options.busy_timeout);
     let conn = match open_writer_connection(path, &options) {
         // BRANCH: Successfully opened write connection
         Ok(c) => {
@@ -2152,7 +2162,6 @@ fn run_writer_loop(
         seq: committed.load(Ordering::Acquire),
         committed,
         flags,
-        busy_timeout,
         idle_limit,
         max_batch: 64,
         acks: Vec::with_capacity(64),
@@ -2173,6 +2182,8 @@ fn run_writer_loop(
     // SAFETY: this is the writer thread, and the seat is held from `new` on. The reference lives while this thread
     // holds the seat, and is replaced, not used, after each lend.
     let mut writer = unsafe { seat.install(state).as_mut() };
+    // `on_connection_open` may have given the writer alone a temporary table or an attached database.
+    writer.look_for_private_schema();
     let mut closer = GkSeatCloser { seat, held: true };
 
     loop {
@@ -2334,7 +2345,6 @@ fn run_writer_loop(
             } => writer.end_session(session_id, commit, reply),
             GkSqliteMsg::Internal(GkInternalMsg(internal)) => match internal {
                 GkInternal::Control { reply, cmd } => writer.control(cmd, 0, reply),
-                GkInternal::BusyTimeout(timeout) => writer.busy_timeout = timeout,
                 GkInternal::BeginSession {
                     caller,
                     behavior,

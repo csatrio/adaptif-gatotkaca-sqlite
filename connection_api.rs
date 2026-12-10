@@ -616,10 +616,15 @@ impl GkSqliteDb {
     /// Sets the busy timeout of every connection, as rusqlite's `busy_timeout`. It replaces a busy handler.
     pub fn busy_timeout(&self, timeout: Duration) -> Result<(), GkSqliteErrorEnum> {
         check_busy_timeout(timeout)?;
-        self.apply_keyed(GkCompactStr::new("busy"), move |conn, _| {
-            conn.busy_timeout(timeout)
-        })?;
-        self.writer.set_busy_timeout(timeout)
+        let flags = self.writer.flags().clone();
+        self.apply_keyed(GkCompactStr::new("busy"), move |conn, role| {
+            conn.busy_timeout(timeout)?;
+            // BRANCH: on the writer, which also bounds how long queued work waits
+            if role == GkConnectionRole::Writer {
+                flags.set_busy_timeout(timeout);
+            }
+            Ok(())
+        })
     }
 
     /// Sets the busy handler of every connection, as rusqlite's `busy_handler`; `None` removes it. It replaces the busy

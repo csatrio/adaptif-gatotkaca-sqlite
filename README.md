@@ -411,7 +411,7 @@ Reader connections are thread-local and opened on a thread's first read, so ever
 
 On an async runtime, a read on the calling thread stalls that worker thread for the read's length, and every worker that reads opens a connection. The `*_on` methods hand the read to a pool instead and return a future of its result: `read_on`, `query_row_on`, `query_map_on`, `query_records_on`. Only the pool's threads read, so their number bounds the read connections, and the calling thread opens none.
 
-A pool is anything that implements `GkDbAsyncRead`: one method, `spawn_read(&self, job: GkReadJob)`, which runs the job once on a thread of its choosing (`job.run()`), or drops it (the future then ends with `GkSqliteErrorEnum::ReadNotRun`). `GkReadJob` is one concrete `Send + 'static` type whatever read it carries, so the trait needs no generics and no trait objects.
+A pool is anything that implements `GkDbAsyncRead`: one method, `spawn_read(&self, read)`, which takes a `FnOnce() -> R` when it is called, runs it once on a thread of its choosing (or drops it), and returns a future of `Option<R>`: `None` ends the read with `GkSqliteErrorEnum::ReadNotRun`. With tokio that is `let task = tokio::task::spawn_blocking(read); async move { task.await.ok() }`.
 
 The default is `GkReadPool`, a fixed set of threads of `adaptif-gatotkaca-threadpool`'s `GkThreadPool` (lock-free per-producer rings; any free thread takes the next read). Handing a read over never waits: the read waits in the pool's queue for a free thread, and you await its future. It never hands a read back or runs it elsewhere. The second argument of `new` is the room each spawning thread's queue starts with (the thread pool's `queue_capacity`); a burst beyond it doubles that queue, which keeps its largest size until the pool drops.
 
@@ -426,6 +426,7 @@ let n: i64 = db.query_row_on(&reads, "SELECT COUNT(*) FROM users", (), |r| r.get
 
 - The read's closure, SQL and parameters move to the pool's thread: they are `Send + 'static`. A read keeps its database open until it has run.
 - While the calling thread holds a transaction (`BEGIN`), it is refused with `InvalidInput`: the pool's thread could not see it. As `read`, it does not wait for earlier writes: `await` them first.
+- The `*_on` methods return an `impl Future + Send + 'static`, not a `GkSqliteFuture`: it is not `Unpin` (pin it to poll it by hand), and polling it after it finished panics. Dropping it does not take the read back.
 - A statement that writes (`INSERT ... RETURNING`) goes to the writer from the pool's thread, and does not change the calling thread's `last_insert_rowid` or `changes`.
 - A panic in the read becomes `Panic(GkPanicError::POOLED_READ)`; the thread goes on.
 - Dropping a `GkReadPool` runs every read it took, then waits for its threads to exit. `GkReadPool::with_options` takes `GkThreadOptions` (name prefix and stack size; threads are named `{prefix}-{n}`). An idle pool thread looks for its next read for a moment (20 µs, 5 µs on Apple, not at all on one CPU) before it sleeps; `GkSpinOptions` does not change that.
@@ -486,6 +487,19 @@ A write error is final for that statement: the crate does not retry it, and neit
 - `GkSqliteDb::close(&mut db)`: closes the calling thread's reader connection and, when this is the only remaining handle, runs the queued writes and stops the writer thread (`WriterDead` if it had panicked). Dropping the last handle does the same without the result. With a session open, it is rolled back and the writes behind it fail. Other threads' readers close when their threads exit.
 
 ---
+
+## Known limitations
+
+Small gaps that are noted rather than closed:
+
+- A statement is sent to the writer when it names a `pragma_...` table of a setting, so a column, table or string of your own such as `pragma_value` does that too: `query_row_async` and `query_map_async` then refuse it (use `query_records_async`).
+- `SELECT * FROM pragma_cache_size` waits behind another caller's transaction; `PRAGMA cache_size` does not.
+- `SELECT` from `pragma_integrity_check` or `pragma_quick_check` checks the reader's databases, not the writer's temporary or attached ones. Use the `PRAGMA` form.
+- Extra pragmas are applied after `journal_mode=WAL`, so an extra `page_size` has no effect.
+- Dropping an async statement's or savepoint's future does not take its message back, and it does not count as awaiting it: from another thread, a later `commit` or rollback can overtake it.
+- The writer checks for a temporary or attached schema with a query of its own, which an authorizer or trace hook on the writer sees. An authorizer that refuses it only costs speed.
+- `busy_handler` and `PRAGMA busy_timeout=...` change the connections, not how long queued work waits behind a transaction: use `busy_timeout`.
+- A full writer queue makes a send wait. Inside `gk_forbid_blocking` that is a panic, also for the async methods.
 
 ## Benchmarks
 

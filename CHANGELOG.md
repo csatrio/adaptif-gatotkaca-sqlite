@@ -9,12 +9,19 @@
 - `GkReadPool` has no bound of its own and no strategy for a full pool: `GkWhenFull` (`Wait`, `RunHere`), `try_spawn` and `spawn_waiting` are removed. `spawn_read` (from `GkDbAsyncRead`) is the one way in, and never waits: a read waits in the thread pool's queue for a free thread, never handed back or run on the calling thread. `GkReadPool::new(threads, queue_capacity)` / `with_options(threads, queue_capacity, options)`: the second argument is now the thread pool's `queue_capacity` (the room each spawning thread's queue starts with), not a bound per thread. The crate has no sleep or backoff loop of its own in the pool: waiting for work is the thread pool's, and construction waits on a channel for the threads' start hooks.
 
 ### Changed
+- Breaking: pooled reads use the pool's own join handle. `GkDbAsyncRead::spawn_read` is now `spawn_read<R>(&self, read: impl FnOnce() -> R) -> impl Future<Output = Option<R>>`, and `GkReadJob` is gone. `read_on`, `query_row_on`, `query_map_on` and `query_records_on` return `impl Future` instead of `GkSqliteFuture`: not `Unpin`, and a poll after completion panics instead of returning `FUTURE_POLLED_AGAIN`.
 - New builder option `committed_schema_only` (default off) for `table_exists` / `column_exists`. A new public field of `GkSqliteConfig`: a struct literal without `..Default::default()` must add it.
 - `GkReadPool` threads look for their next read for a moment (20 µs, 5 µs on Apple) before they sleep: about 1.5x the reads/s of a single caller reading one row at a time on Linux.
 - Breaking: `GkThreadOptions` has no `on_start` / `on_stop` hooks any more, only the name prefix and the stack size; `GkReadPool::with_options` takes the same two settings. The crate no longer calls application code on its own threads' start and stop, and keeps no thread index.
 - `adaptif-gatotkaca-threadpool` 0.2.0, whose `GkThreadPool` is `Send + Sync`: `GkReadPool` holds one pool handle and spawns on it from any thread, with no per-thread handle cache. The public API is unchanged.
 
 ### Fixed
+- Inside `gk_forbid_blocking`: dropping a transaction guard could abort the process, a refused `begin_session` left the writer held, and a send refused by a full queue stopped writes from running on the calling thread for good.
+- A function or hook whose captures read a database in their `Drop` aborted the process when a reader closed.
+- `pragma_*` selects run as a batch first, and `temp.sqlite_schema`, were read from the reader.
+- A temporary table made by `on_connection_open` for the writer alone could not be read.
+- Concurrent `busy_timeout` calls could leave the queue's wait different from the connections'.
+- Threads that read after `close` left their slots behind.
 - The writer thread burnt a CPU for as long as a caller ran a statement on its own thread with another write queued behind it; it sleeps now.
 - `SELECT` from a setting's `pragma_*` table (`pragma_cache_size`) reported the reader's value.
 - A database attached, or a temporary table made, inside a `transaction` closure could not be used outside closures.

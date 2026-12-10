@@ -13,17 +13,12 @@
 
 use adaptif_gatotkaca_sqlite::rusqlite::{Connection, OpenFlags, params};
 use adaptif_gatotkaca_sqlite::{GkReadPool, GkSqliteConfig, GkSqliteDb, GkSqlitePragmas};
+use adaptif_gatotkaca_utils::gk_block_on;
 use std::{
-    future::Future,
     num::NonZeroUsize,
-    pin::pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    task::{Context, Poll, Wake, Waker},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const ROWS: i64 = 100_000;
@@ -39,27 +34,6 @@ const SEQUENTIAL: usize = 5_000;
 const PIPELINED: usize = 40_000;
 
 // ==== Helpers ====
-
-/// Unparks the polling thread. `Wake` takes an `Arc`: the exception AGENTS.md allows.
-struct GkThreadWake(thread::Thread);
-
-impl Wake for GkThreadWake {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-fn block_on<F: Future>(future: F) -> F::Output {
-    let mut future = pin!(future);
-    let waker = Waker::from(Arc::new(GkThreadWake(thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
-            return out;
-        }
-        thread::park_timeout(Duration::from_millis(50));
-    }
-}
 
 fn config() -> GkSqliteConfig {
     GkSqliteConfig::builder()
@@ -170,7 +144,7 @@ fn pooled_reads_throughput() {
     let pool = &pool;
     // Warm every connection: the pool's threads, and the callers' own.
     for k in 0..2_000 {
-        block_on(db.query_row_on(pool, POINT_SQL, (key(0, k),), |r| r.get::<_, String>(0)))
+        gk_block_on(db.query_row_on(pool, POINT_SQL, (key(0, k),), |r| r.get::<_, String>(0)))
             .unwrap();
     }
 
@@ -185,7 +159,7 @@ fn pooled_reads_throughput() {
         let pooled = median(|| {
             timed(clients, SEQUENTIAL, |c| {
                 for k in 0..SEQUENTIAL {
-                    let v = block_on(
+                    let v = gk_block_on(
                         db.query_row_on(pool, POINT_SQL, (key(c, k),), |r| r.get::<_, i64>(1)),
                     );
                     assert!(v.unwrap() > 0);
@@ -227,7 +201,7 @@ fn pooled_reads_throughput() {
                         .collect();
                     k += batch.len();
                     for read in batch {
-                        assert!(block_on(read).unwrap() > 0);
+                        assert!(gk_block_on(read).unwrap() > 0);
                     }
                 }
             })

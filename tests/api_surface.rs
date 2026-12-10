@@ -98,7 +98,7 @@ fn batching_rows_and_journal_mode_paths_resolve() {
 #[test]
 fn async_guards_and_pooled_reads_resolve_and_are_send() {
     use adaptif_gatotkaca_sqlite::{
-        GkAsyncSavepoint, GkAsyncTransaction, GkBeginFuture, GkDbAsyncRead, GkReadJob, GkReadPool,
+        GkAsyncSavepoint, GkAsyncTransaction, GkBeginFuture, GkDbAsyncRead, GkReadPool,
         GkSqliteFuture,
     };
     fn send<T: Send>() {}
@@ -107,7 +107,6 @@ fn async_guards_and_pooled_reads_resolve_and_are_send() {
     send_static::<GkAsyncTransaction>();
     send_static::<GkBeginFuture>();
     send::<GkAsyncSavepoint<'static>>();
-    send_static::<GkReadJob>();
     send_sync::<GkReadPool>();
     send_static::<GkSqliteFuture<Vec<i64>>>();
     fn row(
@@ -133,11 +132,14 @@ fn async_guards_and_pooled_reads_resolve_and_are_send() {
     >();
     let _ = row;
 
-    // A pool of the caller's own: the trait takes one concrete job type.
+    // A pool of the caller's own: it runs a closure and gives a future of what it returned.
     struct GkInline;
     impl GkDbAsyncRead for GkInline {
-        fn spawn_read(&self, job: GkReadJob) {
-            job.run();
+        fn spawn_read<R: Send + 'static>(
+            &self,
+            read: impl FnOnce() -> R + Send + 'static,
+        ) -> impl std::future::Future<Output = Option<R>> + Send + 'static {
+            std::future::ready(Some(read()))
         }
     }
     let begin: fn(&GkSqliteDb) -> GkBeginFuture = GkSqliteDb::transaction_async;

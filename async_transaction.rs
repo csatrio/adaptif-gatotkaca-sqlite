@@ -30,6 +30,7 @@ use crate::{
     },
 };
 use adaptif_gatotkaca_threadpool::GkArc;
+use adaptif_gatotkaca_utils::gk_allow_blocking;
 use rusqlite::{Row, TransactionBehavior};
 use smallvec::SmallVec;
 use std::{
@@ -297,9 +298,12 @@ impl std::fmt::Debug for GkAsyncTransaction {
 
 impl Drop for GkAsyncTransaction {
     fn drop(&mut self) {
-        if !self.done {
-            self.session.end_unanswered();
-        }
+        // A full queue makes the send wait: a destructor must not panic over that.
+        gk_allow_blocking(|| {
+            if !self.done {
+                self.session.end_unanswered();
+            }
+        });
     }
 }
 
@@ -394,10 +398,13 @@ impl std::fmt::Debug for GkAsyncSavepoint<'_> {
 
 impl Drop for GkAsyncSavepoint<'_> {
     fn drop(&mut self) {
-        if !self.done {
-            // A savepoint inside it was dropped before it (it borrowed this one), so the innermost comes first.
-            self.session.unwind.push(self.name.clone());
-        }
+        // A full queue makes the send wait: a destructor must not panic over that.
+        gk_allow_blocking(|| {
+            if !self.done {
+                // A savepoint inside it was dropped before it (it borrowed this one), so the innermost comes first.
+                self.session.unwind.push(self.name.clone());
+            }
+        });
     }
 }
 
@@ -576,18 +583,21 @@ impl Future for GkBeginFuture {
 
 impl Drop for GkBeginFuture {
     fn drop(&mut self) {
-        // BRANCH: dropped unanswered, and the writer had already begun the session: it is rolled back
-        if let GkBeginState::Sent(_, ticket) = &self.state
-            && let Some(db) = &self.db
-            && let Some(id) = ticket.abandon()
-        {
-            // `Err`: the writer is gone, and the session with it.
-            let _ = db.writer.sender().send(GkSqliteMsg::EndSession {
-                session_id: id,
-                commit: false,
-                reply: None,
-            });
-        }
+        // A full queue makes the send wait: a destructor must not panic over that.
+        gk_allow_blocking(|| {
+            // BRANCH: dropped unanswered, and the writer had already begun the session: it is rolled back
+            if let GkBeginState::Sent(_, ticket) = &self.state
+                && let Some(db) = &self.db
+                && let Some(id) = ticket.abandon()
+            {
+                // `Err`: the writer is gone, and the session with it.
+                let _ = db.writer.sender().send(GkSqliteMsg::EndSession {
+                    session_id: id,
+                    commit: false,
+                    reply: None,
+                });
+            }
+        });
     }
 }
 
