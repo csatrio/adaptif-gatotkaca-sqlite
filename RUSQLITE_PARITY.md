@@ -9,6 +9,10 @@
    SERIALIZED.**
 3. **NO PANIC, IN ANY CASE, SHALL EVER KILL THE LONE WRITER `std::thread`.**
 
+The owner has decided how they rank against each other: correctness of the data comes before all three; a wait that has
+to end, ends in `Timeout`; an idle transaction is rolled back; goal 1 beats goal 2; and a `transaction` closure has a
+commit of its own.
+
 Within the goals, the crate does what `rusqlite` does, as a program with one connection per caller would see it: what a
 call returns and what ends up in the table. Every difference is listed here, with its reason.
 
@@ -87,7 +91,7 @@ Defects against the goals, not accepted differences.
 | 1 | `Timeout` at once, with no wait, if another connection committed meanwhile: after `SAVEPOINT` sent as SQL, or a `BEGIN` a closure runs on its own connection | Neither takes the write lock until it writes | Take the lock at an outermost `SAVEPOINT` |
 | 1 | `Timeout` when another process holds the file's lock longer than `busy_timeout` | The writer cannot serialize what it does not run | None possible beyond waiting longer |
 | 1 | Behind such a lock, queued writes time out one after another, each after its own wait | Each begins on its own | Fail what is queued together |
-| 2 | A `transaction` closure never shares a commit, also with `autocommit_mode` off | So that a closure's `COMMIT` decides nothing for others | Share again where it cannot have ended the transaction |
+| 2 | A `transaction` closure never shares a commit, also with `autocommit_mode` off | So that a closure's `COMMIT` decides nothing for others | None: accepted by the owner |
 | 2 | Reads are not faster than `rusqlite`: on a Linux desktop, 0.95x to 1.00x for point reads, 0.72x beside a writer | Not investigated | Profile before changing anything |
 
 The read figures, and the write figures in the README (1.20x with 4 clients, 1.52x with 8), were measured before the

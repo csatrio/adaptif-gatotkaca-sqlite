@@ -21,6 +21,15 @@ OR CHANGE ANY CODE. IT IS ABSOLUTE AND NON-NEGOTIABLE.**
 DOUBT ABOUT BEHAVIOUR THE GOALS DO NOT DECIDE, FIND OUT WHAT RUSQLITE DOES, BY RUNNING IT AND NOT FROM MEMORY, AND DO
 THAT. A CHANGE THAT BREAKS ANY GOAL IS NOT FINISHED.** The leak rule below stays as hard as it is.
 
+**DECIDED BY THE OWNER. DO NOT REOPEN THESE IN A CHANGE:**
+
+- **CORRECTNESS OF THE DATA COMES BEFORE EVERY GOAL.** No goal is met by losing a committed write, keeping a write the
+  caller was told failed (beyond what rusqlite itself keeps), or answering with wrong rows.
+- **A WAIT THAT HAS TO END, ENDS IN `Timeout`**, never in `SQLITE_BUSY`.
+- **AN IDLE TRANSACTION IS ROLLED BACK** (`idle_transaction_timeout`, 15 s by default, `None` turns it off).
+- **GOAL 1 BEATS GOAL 2.**
+- **A `transaction` CLOSURE HAS ITS OWN COMMIT.** It does not share one with other writes.
+
 What that asks of a change:
 
 - No way for a caller to be handed `SQLITE_BUSY`. Every SQLite error becomes the crate's through
