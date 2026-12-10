@@ -273,7 +273,7 @@ pub struct GkSqliteConfig {
     pub busy_timeout: Duration,
     /// How long a transaction opened with `BEGIN` or `SAVEPOINT`, or a session, may go unused before the writer rolls
     /// it back (default 15 s). Nothing else ends one whose owner forgot it, and every other write waits for it.
-    pub idle_transaction_timeout: Duration,
+    pub idle_transaction_timeout: Option<Duration>,
     /// Capacity of the writer queue (per producing thread).
     pub writer_queue_size: usize,
     /// The most page cache, in KiB, [`GkMemorySizing::Auto`] gives one connection (default: 65 536, 64 MB). From 1 to
@@ -317,7 +317,7 @@ impl Default for GkSqliteConfig {
     fn default() -> Self {
         Self {
             busy_timeout: Duration::from_secs(5),
-            idle_transaction_timeout: Duration::from_secs(15),
+            idle_transaction_timeout: None,
             writer_queue_size: 1024,
             autocommit_mode: true,
             autobatch: true,
@@ -377,7 +377,9 @@ impl GkSqliteConfig {
             ));
         }
         check_busy_timeout(self.busy_timeout)?;
-        check_idle_transaction_timeout(self.idle_transaction_timeout)?;
+        if let Some(timeout) = self.idle_transaction_timeout {
+            check_idle_transaction_timeout(timeout)?;
+        }
         // BRANCH: a cap SQLite's cache_size cannot take
         if !(1..=i64::from(i32::MAX)).contains(&self.max_auto_cache_kib) {
             return Err(GkSqliteErrorEnum::InvalidInput(
@@ -463,7 +465,7 @@ impl GkSqliteConfigBuilder {
     }
 
     pub fn idle_transaction_timeout(mut self, v: Duration) -> Self {
-        self.config.idle_transaction_timeout = v;
+        self.config.idle_transaction_timeout = Some(v);
         self
     }
 

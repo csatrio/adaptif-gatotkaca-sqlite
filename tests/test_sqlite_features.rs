@@ -64,6 +64,12 @@ fn watchdog() {
     });
 }
 
+/// Whether it is what a caller is told that waited too long behind a transaction: SQLite's `database is locked`.
+fn is_busy<T>(result: &Result<T, GkSqliteErrorEnum>) -> bool {
+    matches!(result, Err(GkSqliteErrorEnum::SqliteError(rusqlite::Error::SqliteFailure(e, _)))
+        if e.code == rusqlite::ffi::ErrorCode::DatabaseBusy)
+}
+
 fn open_with(config: GkSqliteConfig) -> (tempfile::TempDir, GkArc<GkSqliteDb>) {
     watchdog();
     let dir = tempfile::tempdir().unwrap();
@@ -403,7 +409,7 @@ fn closures_given_to_the_database_are_freed() {
         let _ = &refused;
         Ok(())
     });
-    assert!(matches!(outcome, Err(GkSqliteErrorEnum::Timeout)));
+    assert!(is_busy(&outcome));
     // Answered after the refused message has been dealt with.
     db.end_session(session, false).unwrap();
     assert_eq!(
@@ -630,19 +636,11 @@ fn a_write_is_not_reported_failed_after_an_earlier_one_rolled_the_batch_back() {
     release_tx.send(()).unwrap();
     holding.join().unwrap().unwrap();
 
-    // Lost with the batch: SQLite's own code for it, and no message to allocate.
-    let lost = block_on(before).expect_err("rolled back with the batch");
-    assert!(
-        matches!(
-            &lost,
-            GkSqliteErrorEnum::SqliteError(rusqlite::Error::SqliteFailure(e, None))
-                if e.extended_code == rusqlite::ffi::SQLITE_ABORT_ROLLBACK
-        ),
-        "{lost:?}"
-    );
+    // Lost with the batch through no fault of its own: run again, alone.
+    block_on(before).expect("runs again");
     assert!(block_on(rolling_back).is_err());
     assert!(block_on(after).is_ok(), "ran in a new transaction");
-    assert_eq!(ids(&db), [1, 3]);
+    assert_eq!(ids(&db), [1, 2, 3]);
 }
 
 #[test]
@@ -921,42 +919,6 @@ fn transaction_closures_and_execute_many_nest_in_a_transaction() {
     ));
     run(&db, "ROLLBACK").unwrap();
     assert_eq!(ids(&db), [1]);
-}
-
-#[test]
-fn a_transaction_the_writer_lost_does_not_carry_on_in_autocommit() {
-    let (_dir, db) = open_seeded();
-    run(&db, "BEGIN").unwrap();
-    run(&db, "INSERT INTO t VALUES (2)").unwrap();
-    // SQLite rolls the whole transaction back.
-    assert!(run(&db, "INSERT OR ROLLBACK INTO t VALUES (1)").is_err());
-    assert!(!db.in_transaction());
-    for sql in ["INSERT INTO t VALUES (3)", "SAVEPOINT s"] {
-        assert!(
-            matches!(run(&db, sql), Err(GkSqliteErrorEnum::TransactionAborted)),
-            "{sql}"
-        );
-    }
-    assert!(matches!(
-        db.transaction(|_| Ok(())),
-        Err(GkSqliteErrorEnum::TransactionAborted)
-    ));
-    run(&db, "ROLLBACK").unwrap();
-    assert_eq!(ids(&db), [1]);
-    run(&db, "INSERT INTO t VALUES (4)").unwrap();
-    assert_eq!(ids(&db), [1, 4]);
-
-    // COMMIT says that nothing was committed; BEGIN starts afresh.
-    run(&db, "BEGIN").unwrap();
-    assert!(run(&db, "INSERT OR ROLLBACK INTO t VALUES (1)").is_err());
-    assert!(matches!(
-        run(&db, "COMMIT"),
-        Err(GkSqliteErrorEnum::TransactionAborted)
-    ));
-    run(&db, "BEGIN").unwrap();
-    assert!(run(&db, "INSERT OR ROLLBACK INTO t VALUES (1)").is_err());
-    run(&db, "BEGIN").unwrap();
-    run(&db, "COMMIT").unwrap();
 }
 
 #[test]
@@ -2265,7 +2227,7 @@ mod async_guards {
     }
 
     #[test]
-    fn a_dropped_savepoint_that_cannot_be_undone_fails_the_commit() {
+    fn a_dropped_savepoint_that_cannot_be_undone_is_left_in_place() {
         let (_dir, db) = open_strict();
         let mut txn = block_on(db.transaction_async()).unwrap();
         {
@@ -2274,13 +2236,10 @@ mod async_guards {
             // Released behind the guard's back: its undo cannot find it.
             block_on(sp.execute_batch("RELEASE _gk_sp_1")).unwrap();
         }
-        let ended = block_on(txn.commit());
-        assert!(
-            matches!(ended, Err(GkSqliteErrorEnum::TransactionAborted)),
-            "{ended:?}"
-        );
-        assert_eq!(count(&db), 0, "nothing of it was kept");
-        writes_at_once(&db, 1);
+        // As a dropped `Savepoint`: the failure goes unheard, and what it could not undo is committed.
+        block_on(txn.commit()).unwrap();
+        assert_eq!(count(&db), 1);
+        writes_at_once(&db, 2);
     }
 
     #[test]
@@ -2685,7 +2644,7 @@ fn close_reports_a_writer_that_panicked() {
     let (_dir, mut db) = open_with(GkSqliteConfig::default());
     db.execute_batch("CREATE TABLE t(a)").unwrap();
     {
-        let transaction = db.unchecked_transaction().unwrap();
+        let session = db.begin_session().unwrap();
         // Queued behind the transaction, so that the waker is in place when the writer answers.
         let waker = Waker::from(Arc::new(GkPanicWake));
         let mut write = std::pin::pin!(db.execute_async("INSERT INTO t VALUES (1)", ()));
@@ -2695,7 +2654,7 @@ fn close_reports_a_writer_that_panicked() {
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending()
         );
-        transaction.commit().unwrap();
+        db.end_session(session, true).unwrap();
         thread::sleep(Duration::from_millis(200));
     }
     assert!(matches!(
@@ -2744,7 +2703,7 @@ fn a_temporary_table_made_by_execute_many_is_read_back() {
 fn a_write_already_waiting_runs_when_the_transaction_holder_exits() {
     let config = GkSqliteConfig {
         busy_timeout: Duration::from_secs(5),
-        idle_transaction_timeout: Duration::from_secs(60),
+        idle_transaction_timeout: Some(Duration::from_secs(60)),
         ..GkSqliteConfig::default()
     };
     let (_dir, db) = open_with(config);
@@ -2904,27 +2863,6 @@ fn failed() -> GkSqliteErrorEnum {
     GkSqliteErrorEnum::InvalidInput("by the test")
 }
 
-/// Inside the thread's own transaction a connection closure is atomic, as a `transaction` closure is.
-#[test]
-fn a_failing_connection_closure_keeps_nothing_in_the_threads_transaction() {
-    let (_dir, db) = open_with(GkSqliteConfig::default());
-    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
-        .unwrap();
-    db.execute_batch("BEGIN; INSERT INTO t VALUES (1)").unwrap();
-    let outcome: Result<(), _> = db.writer_connection(|conn| {
-        conn.execute("INSERT INTO t VALUES (2)", [])?;
-        Err(failed())
-    });
-    assert!(outcome.is_err());
-    let outcome: Result<(), _> = db.writer_connection(|conn| {
-        conn.execute("INSERT INTO t VALUES (3)", [])?;
-        panic!("expected by the test")
-    });
-    assert!(outcome.is_err());
-    db.execute_batch("COMMIT").unwrap();
-    assert_eq!(ids(&db), [1]);
-}
-
 #[test]
 fn a_closures_savepoint_is_not_the_writers() {
     let (_dir, db) = open_with(GkSqliteConfig::default());
@@ -2943,7 +2881,7 @@ fn a_closures_savepoint_is_not_the_writers() {
 #[test]
 fn a_connection_closure_after_a_lost_transaction_is_refused_until_acknowledged() {
     let config = GkSqliteConfig {
-        idle_transaction_timeout: Duration::from_millis(50),
+        idle_transaction_timeout: Some(Duration::from_millis(50)),
         ..GkSqliteConfig::default()
     };
     let (_dir, db) = open_with(config);
@@ -2962,11 +2900,10 @@ fn a_connection_closure_after_a_lost_transaction_is_refused_until_acknowledged()
     assert_eq!(ids(&db), [3]);
 }
 
-/// A savepoint guard that cannot undo its writes when dropped takes the transaction with it, rather than leave them
-/// for `commit`.
+/// As a dropped `Savepoint` whose rollback fails: the failure goes unheard, and the writes stay in the transaction.
 #[cfg(feature = "hooks")]
 #[test]
-fn a_dropped_savepoint_that_cannot_be_undone_is_never_committed() {
+fn a_dropped_savepoint_guard_that_cannot_be_undone_is_left_in_place() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
     let (_dir, db) = open_with(GkSqliteConfig::default());
     db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
@@ -2984,18 +2921,14 @@ fn a_dropped_savepoint_that_cannot_be_undone_is_never_committed() {
         let savepoint = transaction.savepoint().unwrap();
         savepoint.execute("INSERT INTO t VALUES (1)", ()).unwrap();
     }
-    let committed = transaction.commit();
-    assert!(
-        matches!(committed, Err(GkSqliteErrorEnum::TransactionAborted)),
-        "{committed:?}"
-    );
-    assert!(ids(&db).is_empty());
+    transaction.commit().unwrap();
+    assert_eq!(ids(&db), [1]);
 }
 
-/// A WAL hook runs after the commit: its failure must not report committed writes as lost.
+/// As in rusqlite: a WAL hook runs after the commit, and its error is the write's although the write is made.
 #[cfg(feature = "hooks")]
 #[test]
-fn a_failing_wal_hook_does_not_fail_committed_writes() {
+fn a_failing_wal_hooks_error_is_the_writes() {
     let (_dir, db) = open_with(GkSqliteConfig::default());
     db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
         .unwrap();
@@ -3003,31 +2936,10 @@ fn a_failing_wal_hook_does_not_fail_committed_writes() {
         Err(rusqlite::Error::InvalidQuery)
     }))
     .unwrap();
-    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
-    db.transaction(|conn| Ok(conn.execute("INSERT INTO t VALUES (2)", [])?))
-        .unwrap();
-    assert_eq!(ids(&db), [1, 2]);
-}
-
-/// A rollback by SQLite inside a closure takes the thread's own transaction: it is told, and what it sends next does
-/// not commit on its own (a rule of this crate, as for the statement sent as SQL).
-#[test]
-fn a_rollback_by_sqlite_in_a_closure_aborts_the_threads_transaction() {
-    let (_dir, db) = open_with(GkSqliteConfig::default());
-    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
-        .unwrap();
-    db.execute_batch("BEGIN; INSERT INTO t VALUES (1)").unwrap();
-    let outcome = db.transaction(|conn| {
-        let _ = conn.execute("INSERT OR ROLLBACK INTO t VALUES (1)", []);
-        Ok(())
-    });
+    assert!(db.execute("INSERT INTO t VALUES (1)", ()).is_err());
+    let outcome = db.transaction(|conn| Ok(conn.execute("INSERT INTO t VALUES (2)", [])?));
     assert!(outcome.is_err());
-    assert!(matches!(
-        db.execute("INSERT INTO t VALUES (2)", ()),
-        Err(GkSqliteErrorEnum::TransactionAborted)
-    ));
-    db.execute_batch("ROLLBACK").unwrap();
-    assert!(ids(&db).is_empty());
+    assert_eq!(ids(&db), [1, 2]);
 }
 
 /// As a dropped `rusqlite::Savepoint`: a failed closure that rolled back past its own savepoint leaves the thread's

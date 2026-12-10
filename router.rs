@@ -9,6 +9,7 @@ use crate::{
 };
 use foldhash::fast::RandomState;
 use rusqlite::{Batch, Connection, fallible_iterator::FallibleIterator};
+use std::time::Duration;
 use std::{cell::RefCell, collections::HashMap};
 
 // ============================================================================
@@ -300,6 +301,22 @@ fn parse_pragma(sql: &str) -> Option<GkPragma<'_>> {
     }
 }
 
+/// The wait a `PRAGMA busy_timeout = n` (or `(n)`) asks for, in milliseconds; `None` for any other statement.
+pub(crate) fn busy_timeout_set_by(sql: &str) -> Option<Duration> {
+    let (GkKeyword::Pragma, rest) = head(sql) else {
+        return None;
+    };
+    if !pragma_of(rest).name.eq_ignore_ascii_case("busy_timeout") {
+        return None;
+    }
+    let value = rest.split_once(['=', '('])?.1.trim_start();
+    let digits = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    // A negative value, which SQLite takes for none, has no digits here: zero.
+    Some(Duration::from_millis(value[..digits].parse().unwrap_or(0)))
+}
+
 /// Returns true if the statement is a PRAGMA that belongs to the writer connection: one that sets or does something,
 /// or reads a setting of the writer.
 pub fn is_state_modifying_pragma(sql: &str) -> bool {
@@ -382,12 +399,6 @@ pub(crate) fn batch_belongs_to_writer(sql: &str) -> bool {
         || selects_a_writer_setting(sql)
 }
 
-/// Whether a batch may hold transaction control, or a statement about the connection: only then does the text of each
-/// of its statements need a look.
-pub(crate) fn batch_needs_a_look(sql: &str) -> bool {
-    TRANSACTION_WORDS.in_text(sql) || CONNECTION_WORDS.in_text(sql)
-}
-
 /// Whether a batch may hold transaction control.
 pub(crate) fn batch_may_control_transactions(sql: &str) -> bool {
     TRANSACTION_WORDS.in_text(sql)
@@ -403,19 +414,8 @@ pub(crate) fn may_change_journal_mode(sql: &str) -> bool {
                 .is_some_and(|p| p.name.eq_ignore_ascii_case(JOURNAL_MODE) && !p.has_value))
 }
 
-/// Whether the statement must run outside a transaction to work as it does on a plain connection.
-pub(crate) fn needs_autocommit(sql: &str) -> bool {
-    match head(sql) {
-        (GkKeyword::Pragma, rest) => pragma_of(rest).needs_autocommit(),
-        (keyword, _) => matches!(
-            keyword,
-            GkKeyword::Attach | GkKeyword::Detach | GkKeyword::Vacuum
-        ),
-    }
-}
-
 /// Whether the statement runs with no transaction of the writer's around it: it controls transactions itself, or
-/// [`needs_autocommit`]. One parse for both.
+/// must run outside one to work as on a plain connection. One parse for both.
 pub(crate) fn runs_outside_a_transaction(sql: &str) -> bool {
     match head(sql) {
         (GkKeyword::Pragma, rest) => pragma_of(rest).needs_autocommit(),
@@ -565,7 +565,7 @@ mod tests {
             "PRAGMA \"main\".[foreign_keys] = 0",
         ] {
             assert!(
-                is_state_modifying_pragma(sql) && needs_autocommit(sql),
+                is_state_modifying_pragma(sql) && runs_outside_a_transaction(sql),
                 "{sql}"
             );
         }
@@ -575,7 +575,7 @@ mod tests {
         assert!(reads_writer_setting("PRAGMA query_only"));
         assert!(!is_state_modifying_pragma("PRAGMA page_count"));
         assert!(is_state_modifying_pragma("PRAGMA cache_size=1"));
-        assert!(!needs_autocommit("PRAGMA user_version=1"));
+        assert!(!runs_outside_a_transaction("PRAGMA user_version=1"));
         assert!(reads_writer_setting("PRAGMA main.synchronous"));
         assert!(!reads_writer_setting("PRAGMA synchronous=OFF"));
         // Kept in the database, where a transaction may have changed it.

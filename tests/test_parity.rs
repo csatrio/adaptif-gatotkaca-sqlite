@@ -34,6 +34,12 @@ impl GkScratch {
     }
 }
 
+/// Whether it is what a caller is told that waited too long behind a transaction: SQLite's `database is locked`.
+fn is_busy<T>(result: &Result<T, GkSqliteErrorEnum>) -> bool {
+    matches!(result, Err(GkSqliteErrorEnum::SqliteError(rusqlite::Error::SqliteFailure(e, _)))
+        if e.code == rusqlite::ffi::ErrorCode::DatabaseBusy)
+}
+
 fn impatient() -> GkSqliteConfig {
     GkSqliteConfig::builder()
         .busy_timeout(Duration::from_millis(200))
@@ -149,14 +155,14 @@ fn a_batch_may_hold_statements_that_need_no_transaction_around_them() {
 }
 
 #[test]
-fn a_batch_that_sets_the_user_version_stays_atomic() {
+fn a_failed_batch_keeps_what_ran_before_the_failure() {
     let scratch = GkScratch::new();
     let db = &scratch.db;
     let failed = db
         .execute_batch("PRAGMA user_version=7; CREATE TABLE t(a); INSERT INTO no_such VALUES (1);");
     assert!(failed.is_err());
-    assert_eq!(int(db, "PRAGMA user_version"), 0);
-    assert_eq!(int(db, "SELECT count(*) FROM sqlite_schema"), 0);
+    assert_eq!(int(db, "PRAGMA user_version"), 7);
+    assert_eq!(int(db, "SELECT count(*) FROM sqlite_schema"), 1);
 }
 
 #[test]
@@ -279,7 +285,7 @@ fn a_read_that_needs_the_writer_does_not_see_another_threads_session() {
     thread::scope(|scope| {
         scope.spawn(|| {
             let read = db.query_row("SELECT count(*) FROM side.t", (), |r| r.get::<_, i64>(0));
-            assert!(matches!(read, Err(GkSqliteErrorEnum::Timeout)), "{read:?}");
+            assert!(is_busy(&read), "{read:?}");
         });
     });
     db.end_session(session, false).unwrap();
@@ -423,10 +429,7 @@ fn a_write_behind_a_busy_session_times_out_on_time() {
         let other = scope.spawn(|| {
             let start = Instant::now();
             let write = db.execute("INSERT INTO t VALUES (1)", ());
-            assert!(
-                matches!(write, Err(GkSqliteErrorEnum::Timeout)),
-                "{write:?}"
-            );
+            assert!(is_busy(&write), "{write:?}");
             start.elapsed()
         });
         let other_session = scope.spawn(|| db.begin_session());
@@ -439,10 +442,7 @@ fn a_write_behind_a_busy_session_times_out_on_time() {
         }
         let waited = other.join().unwrap();
         assert!(waited < Duration::from_millis(1500), "{waited:?}");
-        assert!(matches!(
-            other_session.join().unwrap(),
-            Err(GkSqliteErrorEnum::Timeout)
-        ));
+        assert!(is_busy(&other_session.join().unwrap()));
     });
     db.end_session(session, true).unwrap();
 }

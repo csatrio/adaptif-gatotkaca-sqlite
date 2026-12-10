@@ -294,79 +294,223 @@ fn transaction_control_sent_as_sql_behaves_as_on_a_connection() {
             .iter()
             .map(|sql| db.execute_batch(sql).map(drop).map_err(words))
             .collect();
-        // `ROLLBACK` is what a thread whose transaction SQLite rolled back sends to go on: it succeeds here.
-        let mut expected = rusqlite;
-        if name == "ROLLBACK after SQLite rolled back" {
-            expected.0[3] = Ok(());
-        }
-        assert_eq!((told, ids(&db)), expected, "{name}");
+        assert_eq!((told, ids(&db)), rusqlite, "{name}");
     }
 }
 
 // ============================================================================
-// Where the crate differs on purpose
+// One writer, behaving as a connection per caller
 // ============================================================================
 
-/// A connection runs a batch statement by statement; here a batch without transaction control is one transaction.
 #[test]
-fn differs_a_failed_batch_keeps_nothing() {
+fn a_failed_batch_keeps_the_statements_before_the_failure() {
     const BATCH: &str = "INSERT INTO t VALUES (1); INSERT INTO t VALUES (1)";
     let dir = tempfile::tempdir().unwrap();
     let conn = plain(&dir);
-    assert!(conn.execute_batch(BATCH).is_err());
-    assert_eq!(plain_ids(&conn), [1]);
     let db = open(&dir, true);
-    assert!(db.execute_batch(BATCH).is_err());
+    let rusqlite = conn.execute_batch(BATCH).map_err(|e| e.to_string());
+    assert_eq!(db.execute_batch(BATCH).map(drop).map_err(words), rusqlite);
+    assert_eq!(ids(&db), plain_ids(&conn));
+    assert_eq!(ids(&db), [1]);
+}
+
+#[test]
+fn a_write_after_sqlites_rollback_commits_on_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = plain(&dir);
+    let db = open(&dir, true);
+    let statements = [
+        "BEGIN",
+        "INSERT INTO t VALUES (1)",
+        "INSERT OR ROLLBACK INTO t VALUES (1)",
+        "INSERT INTO t VALUES (2)",
+        "COMMIT",
+    ];
+    for sql in statements {
+        let rusqlite = conn.execute(sql, []).map(drop).map_err(|e| e.to_string());
+        let gk = db.execute(sql, ()).map(drop).map_err(words);
+        assert_eq!(gk, rusqlite, "{sql}");
+    }
+    assert_eq!(ids(&db), plain_ids(&conn));
+    assert_eq!(ids(&db), [2]);
+}
+
+#[test]
+fn a_write_beside_a_guard_joins_its_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = plain(&dir);
+    let db = open(&dir, true);
+    {
+        let plain = conn.unchecked_transaction().unwrap();
+        let gk = db.unchecked_transaction().unwrap();
+        conn.execute_batch("INSERT INTO t VALUES (1)").unwrap();
+        db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+        // The connection's own reads see it, and the guard's do.
+        assert_eq!(ids(&db), plain_ids(&conn));
+        plain.rollback().unwrap();
+        gk.rollback().unwrap();
+    }
+    assert_eq!(ids(&db), plain_ids(&conn));
     assert!(ids(&db).is_empty());
 }
 
-/// After SQLite rolls a `BEGIN` back, a connection runs the next statement on its own. Here the thread is stopped until
-/// it says it knows.
 #[test]
-fn differs_a_write_after_sqlites_rollback_is_refused() {
-    const BEGUN: &str = "BEGIN; INSERT INTO t VALUES (1)";
-    const ROLLED_BACK: &str = "INSERT OR ROLLBACK INTO t VALUES (1)";
+fn another_caller_behind_a_transaction_is_told_the_database_is_locked() {
+    let wait = std::time::Duration::from_millis(100);
     let dir = tempfile::tempdir().unwrap();
-    let conn = plain(&dir);
-    conn.execute_batch(BEGUN).unwrap();
-    assert!(conn.execute_batch(ROLLED_BACK).is_err());
-    conn.execute_batch("INSERT INTO t VALUES (2)").unwrap();
-    assert_eq!(plain_ids(&conn), [2]);
+    let first = plain(&dir);
+    let second = Connection::open(dir.path().join("plain.db")).unwrap();
+    second.busy_timeout(wait).unwrap();
+    first.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let rusqlite = second
+        .execute("INSERT INTO t VALUES (1)", [])
+        .map(drop)
+        .map_err(|e| e.to_string());
 
     let db = open(&dir, true);
-    db.execute_batch(BEGUN).unwrap();
-    assert!(db.execute_batch(ROLLED_BACK).is_err());
-    assert!(matches!(
-        db.execute("INSERT INTO t VALUES (2)", ()),
-        Err(GkSqliteErrorEnum::TransactionAborted)
-    ));
-    assert!(ids(&db).is_empty());
-}
-
-/// On one connection, a statement run beside an open `Transaction` joins it. Here a guard holds the writer, and the
-/// database's own `execute` waits for it.
-#[test]
-fn differs_a_write_beside_a_guard_waits_for_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let conn = plain(&dir);
-    let transaction = conn.unchecked_transaction().unwrap();
-    conn.execute_batch("INSERT INTO t VALUES (1)").unwrap();
-    transaction.rollback().unwrap();
-    assert!(plain_ids(&conn).is_empty());
-
-    let config = GkSqliteConfig::builder()
-        .busy_timeout(std::time::Duration::from_millis(100))
-        .build()
-        .unwrap();
-    let path = dir.path().join("beside.db");
-    let db = GkSqliteDb::open(path.to_str().unwrap(), config).unwrap();
-    db.execute_batch(TABLES).unwrap();
+    db.busy_timeout(wait).unwrap();
     let transaction = db.unchecked_transaction().unwrap();
-    assert!(matches!(
-        db.execute("INSERT INTO t VALUES (1)", ()),
-        Err(GkSqliteErrorEnum::Timeout)
-    ));
+    let gk = std::thread::scope(|scope| {
+        let other = scope.spawn(|| db.execute("INSERT INTO t VALUES (1)", ()));
+        other.join().unwrap()
+    });
     transaction.rollback().unwrap();
+    assert_eq!(gk.map(drop).map_err(words), rusqlite);
+}
+
+#[test]
+fn a_transaction_is_not_rolled_back_for_being_idle_unless_asked() {
+    assert_eq!(GkSqliteConfig::default().idle_transaction_timeout, None);
+}
+
+#[test]
+fn a_connection_closure_leaves_the_transaction_as_the_connection_would() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = plain(&dir);
+    let db = open(&dir, true);
+    // Left open: it is the caller's, as after the same on a connection.
+    conn.execute_batch("BEGIN; INSERT INTO t VALUES (1)")
+        .unwrap();
+    db.writer_connection(|c| Ok(c.execute_batch("BEGIN; INSERT INTO t VALUES (1)")?))
+        .unwrap();
+    assert_eq!(db.in_transaction(), !conn.is_autocommit());
+    // A failure in it undoes only the failed statement.
+    let failed =
+        |c: &Connection| c.execute_batch("INSERT INTO t VALUES (2); INSERT INTO t VALUES (2)");
+    assert!(failed(&conn).is_err());
+    assert!(db.writer_connection(move |c| Ok(failed(c)?)).is_err());
+    conn.execute_batch("COMMIT").unwrap();
+    db.execute("COMMIT", ()).unwrap();
+    assert_eq!(ids(&db), plain_ids(&conn));
+    assert_eq!(ids(&db), [1, 2]);
+}
+
+/// Writes that share a commit fail one by one, as each would on a connection of its own.
+#[test]
+fn a_write_batched_with_a_failing_one_is_not_failed_with_it() {
+    for culprit in [
+        // Fails at `COMMIT`, which does not say who.
+        "INSERT INTO c VALUES (99)",
+        // Takes the whole transaction with it.
+        "INSERT OR ROLLBACK INTO t VALUES (1)",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir, true);
+        db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = db.clone();
+        let holding = std::thread::spawn(move || {
+            holder.writer_connection(move |_| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        started_rx.recv().unwrap();
+        // Queued while the writer is held: they share a commit.
+        let writes = [
+            "INSERT INTO t VALUES (2)",
+            culprit,
+            "INSERT INTO t VALUES (3)",
+        ]
+        .map(|sql| db.execute_async(sql, ()));
+        release_tx.send(()).unwrap();
+        holding.join().unwrap().unwrap();
+        let told = writes.map(|write| block_on(write).is_ok());
+        assert_eq!(told, [true, false, true], "{culprit}");
+        assert_eq!(ids(&db), [1, 2, 3], "{culprit}");
+    }
+}
+
+#[test]
+fn pragma_busy_timeout_governs_the_wait_behind_a_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir, true);
+    db.execute_batch("PRAGMA busy_timeout = 100").unwrap();
+    let transaction = db.unchecked_transaction().unwrap();
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| db.execute("INSERT INTO t VALUES (1)", ()));
+        assert!(other.join().unwrap().is_err());
+    });
+    // The default is 5 s.
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    transaction.rollback().unwrap();
+}
+
+/// `transaction()` begins deferred: another connection may still take the write lock before the closure writes.
+#[test]
+fn a_closures_transaction_takes_no_lock_before_it_needs_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = plain(&dir);
+    let take_lock = |path: std::path::PathBuf| {
+        let other = Connection::open(path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok()
+    };
+    let path = dir.path().join("plain.db");
+    let transaction = conn.transaction().unwrap();
+    let rusqlite = take_lock(path);
+    drop(transaction);
+
+    let db = open(&dir, true);
+    let path = dir.path().join("gk.db");
+    let gk = db.transaction(move |_| Ok(take_lock(path))).unwrap();
+    assert_eq!(gk, rusqlite);
+}
+
+#[test]
+fn a_guard_set_to_panic_leaves_the_transaction_as_rusqlite_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = plain(&dir);
+    let db = open(&dir, true);
+    let plain = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut transaction = conn.unchecked_transaction().unwrap();
+        transaction.set_drop_behavior(rusqlite::DropBehavior::Panic);
+    }));
+    let gk = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut transaction = db.unchecked_transaction().unwrap();
+        transaction.set_drop_behavior(rusqlite::DropBehavior::Panic);
+    }));
+    assert!(plain.is_err() && gk.is_err());
+    assert_eq!(db.in_transaction(), !conn.is_autocommit());
+}
+
+/// A minimal executor for the async writes, with a deadline.
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            return value;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "future did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 // ============================================================================
@@ -415,4 +559,62 @@ fn a_transaction_guard_behaves_as_rusqlites_transaction() {
     assert!(plain.commit().is_err());
     assert!(gk.commit().is_err());
     assert_eq!(ids(&db), plain_ids(&conn));
+}
+
+/// With no transaction of its own, a `COMMIT` or `ROLLBACK` has nothing to wait for, whoever else holds one.
+#[test]
+fn ending_no_transaction_does_not_wait_for_anothers() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = plain(&dir);
+    let db = open(&dir, true);
+    let session = db.begin_session().unwrap();
+    for sql in ["COMMIT", "ROLLBACK"] {
+        let started = std::time::Instant::now();
+        let gk = db.execute(sql, ()).map(drop).map_err(words);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{sql}"
+        );
+        let rusqlite = conn.execute(sql, []).map(drop).map_err(|e| e.to_string());
+        assert_eq!(gk, rusqlite, "{sql}");
+    }
+    db.end_session(session, false).unwrap();
+}
+
+/// A WAL hook set on the connection itself leaves writes sharing commits. Its error follows a commit that was made:
+/// nothing may be run again for it.
+#[cfg(feature = "hooks")]
+#[test]
+fn a_write_committed_before_a_hooks_error_is_not_run_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir, true);
+    db.execute_batch("CREATE TABLE log(a)").unwrap();
+    db.writer_connection(|conn| {
+        conn.wal_hook(Some(|_: &mut rusqlite::hooks::Wal, _: std::ffi::c_int| {
+            Err(rusqlite::Error::InvalidQuery)
+        }))?;
+        Ok(())
+    })
+    .unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = db.clone();
+    let holding = std::thread::spawn(move || {
+        let _ = holder.writer_connection(move |_| {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        });
+    });
+    started_rx.recv().unwrap();
+    let writes = [1, 2, 3].map(|n| db.execute_async("INSERT INTO log VALUES (?1)", [n]));
+    release_tx.send(()).unwrap();
+    holding.join().unwrap();
+    for write in writes {
+        assert!(block_on(write).is_err());
+    }
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM log", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 3);
 }

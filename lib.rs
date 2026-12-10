@@ -284,7 +284,9 @@ impl GkSqliteDb {
             },
             writer_options,
             &config.writer_thread,
-            config.idle_transaction_timeout,
+            config
+                .idle_transaction_timeout
+                .unwrap_or(std::time::Duration::MAX),
             config.spin,
             GkWriterShared {
                 committed: committed.clone(),

@@ -316,13 +316,14 @@ fn the_writer_connection_runs_a_closure_outside_any_transaction() {
         .unwrap();
     assert!(autocommit);
     assert_eq!(names(&db), ["w"], "committed when it returned");
-    // A transaction left open is rolled back.
-    let left_open = db.writer_connection(|conn| {
+    // A transaction left open is the thread's, as one begun with `BEGIN`.
+    db.writer_connection(|conn| {
         conn.execute_batch("BEGIN; INSERT INTO t (id, name) VALUES (2, 'x')")?;
         Ok(())
-    });
-    assert!(left_open.is_err());
-    assert_eq!(names(&db), ["w"]);
+    })
+    .unwrap();
+    assert!(db.in_transaction());
+    db.execute("ROLLBACK", ()).unwrap();
     db.execute("INSERT INTO t (id, name) VALUES (3, 'y')", ())
         .unwrap();
     assert_eq!(names(&db), ["w", "y"]);
@@ -353,13 +354,8 @@ fn a_setting_that_ends_the_open_transaction_is_refused() {
         .unwrap();
     let ended = db.apply_to_connections(|conn, _| conn.execute_batch("ROLLBACK"));
     assert!(matches!(ended, Err(GkSqliteErrorEnum::InvalidInput(_))));
-    // The transaction is gone, and the thread is told so rather than writing on its own.
+    // The transaction is gone: what follows runs on its own.
     assert!(!db.in_transaction());
-    assert!(matches!(
-        db.execute("INSERT INTO t (id, name) VALUES (2, 'b')", ()),
-        Err(GkSqliteErrorEnum::TransactionAborted)
-    ));
-    db.execute_batch("ROLLBACK").unwrap();
     db.execute("INSERT INTO t (id, name) VALUES (3, 'c')", ())
         .unwrap();
     assert_eq!(names(&db), ["c"]);
@@ -830,7 +826,7 @@ fn serialize_gives_the_committed_database() {
 // ============================================================================
 
 #[test]
-fn a_guard_that_panics_on_drop_rolls_back_first() {
+fn a_guard_that_panics_on_drop_leaves_its_transaction_open() {
     let (_dir, db) = open();
     // A busy timeout short enough that a session left open fails the write below rather than waiting it out.
     let quick = GkSqliteConfig::builder()
@@ -847,6 +843,9 @@ fn a_guard_that_panics_on_drop_rolls_back_first() {
             .unwrap();
     }));
     assert!(dropped.is_err(), "DropBehavior::Panic panics");
+    // As rusqlite: nothing was rolled back, and the transaction is still the thread's.
+    assert!(db.in_transaction());
+    db.execute("ROLLBACK", ()).unwrap();
     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut sp = db.savepoint().unwrap();
         sp.set_drop_behavior(DropBehavior::Panic);
@@ -855,7 +854,9 @@ fn a_guard_that_panics_on_drop_rolls_back_first() {
         let _ = sp.finish();
     }));
     assert!(finished.is_err(), "finish with DropBehavior::Panic panics");
-    // Both were rolled back and their sessions ended: another thread writes at once.
+    // `finish` panicked, so the guard was then dropped while unwinding, which rolls back rather than panic twice.
+    assert!(!db.in_transaction());
+    // Rolled back by hand, another thread writes at once.
     thread::scope(|scope| {
         scope
             .spawn(|| db.execute("INSERT INTO t (id, name) VALUES (3, 'c')", ()))
@@ -872,7 +873,11 @@ fn a_transaction_guard_commits_rolls_back_and_ends_when_dropped() {
     let tx = db.unchecked_transaction().unwrap();
     tx.execute("INSERT INTO t (id, name) VALUES (1, 'a')", ())
         .unwrap();
-    assert_eq!(names(&db), Vec::<String>::new(), "not committed yet");
+    assert_eq!(names(&db), ["a"], "this thread's own, as on a connection");
+    thread::scope(|scope| {
+        let other = scope.spawn(|| names(&db));
+        assert!(other.join().unwrap().is_empty(), "not committed yet");
+    });
     assert_eq!(
         tx.query_one("SELECT count(*) FROM t", (), |r| r.get::<_, i64>(0))
             .unwrap(),

@@ -14,7 +14,7 @@ use crate::{
     router::{self, is_explicit_transaction_sql},
     sqlscan::push_quoted_identifier,
     writer::{
-        GkInternalMsg, GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, GkTransactionBody,
+        GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, GkTransactionBody,
         records_from_conn,
     },
 };
@@ -59,6 +59,9 @@ impl GkSqliteDb {
         let caller = self.caller();
         // A write that runs here sends nothing, which is where a thread frees its senders of dropped databases.
         queue::sweep_thread_senders();
+        // `BEGIN`, `COMMIT` and the like change no row: what the thread's last write reported stands, as `changes` does
+        // on a connection.
+        let control = matches!(&cmd, GkSqliteWriteCommand::Execute { sql, .. } if is_explicit_transaction_sql(sql));
         // BRANCH: the writer thread sleeps with nothing to do: run the statement here, as rusqlite would
         let outcome = match self.writer.try_run_here(caller, &cmd) {
             Some(done) => done?,
@@ -66,15 +69,18 @@ impl GkSqliteDb {
                 .writer
                 .call(|reply| GkSqliteMsg::Write { caller, cmd, reply })?,
         };
-        self.note_write(&outcome);
+        if !control {
+            self.note_write(&outcome);
+        }
         Ok(outcome)
     }
 
     /// Executes an arbitrary batch of statements.
     /// Non-readonly batches are routed to the dedicated writer thread.
     ///
-    /// A batch without transaction control is atomic. One with `BEGIN`, `COMMIT` and the like runs as SQLite runs a
-    /// script: it stops at the first error, and a transaction it leaves open stays this thread's.
+    /// It runs as SQLite runs a script, as rusqlite's `execute_batch` does: statement by statement, each committing as
+    /// it finishes unless the batch opens a transaction; it stops at the first error, and a transaction it leaves open
+    /// is this thread's. Put `BEGIN` and `COMMIT` around what must be kept together.
     pub fn execute_batch(&self, sql: &str) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
         let for_writer = self.in_transaction()
             || is_explicit_transaction_sql(sql)
@@ -501,14 +507,6 @@ impl GkSqliteDb {
             action,
             reply,
         })
-    }
-
-    /// Rolls session `session_id` back as lost: its next call fails with `TransactionAborted`.
-    pub(crate) fn abandon_session(&self, session_id: u64) {
-        // `Err`: the writer is gone, and the session with it.
-        let _ = self
-            .writer
-            .call(|reply| GkSqliteMsg::Internal(GkInternalMsg::abandon_session(session_id, reply)));
     }
 
     pub fn end_session(

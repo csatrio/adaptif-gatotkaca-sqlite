@@ -15,13 +15,12 @@ pub enum GkSqliteErrorEnum {
     SqliteError(rusqlite::Error),
     WriterDead,
     UseTransactionApi,
-    Timeout,
     NotAutocommit,
     InvalidInput(&'static str),
     /// Code that would have panicked, reported instead.
     Panic(GkPanicError),
     /// The transaction this thread opened was rolled back without its asking: it went unused for longer than
-    /// `idle_transaction_timeout`, or SQLite rolled it back. Send `ROLLBACK` (or `BEGIN`) to go on.
+    /// `idle_transaction_timeout`, when one is set. Send `ROLLBACK` (or `BEGIN`) to go on.
     TransactionAborted,
     /// SQLite would not set the journal mode the pragmas ask for (the writer's, or the readers' if they set one), and
     /// kept another: `WAL` on an in-memory database, which has no file to keep a log beside, or on a filesystem
@@ -114,7 +113,6 @@ impl fmt::Display for GkSqliteErrorEnum {
                 f,
                 "This method cannot run transaction control (BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT, RELEASE); use execute or execute_batch"
             ),
-            Self::Timeout => write!(f, "Operation timed out"),
             Self::NotAutocommit => {
                 write!(
                     f,
@@ -125,7 +123,7 @@ impl fmt::Display for GkSqliteErrorEnum {
             Self::Panic(panic) => write!(f, "Panic avoided: {}", panic.message()),
             Self::TransactionAborted => write!(
                 f,
-                "The transaction was rolled back (idle longer than idle_transaction_timeout, or by SQLite); send ROLLBACK or BEGIN to continue"
+                "The transaction was rolled back (idle longer than idle_transaction_timeout); send ROLLBACK or BEGIN to continue"
             ),
             Self::JournalModeRefused { kept, requested } => {
                 journal_mode_refused(f, kept, *requested)
