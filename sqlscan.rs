@@ -328,7 +328,7 @@ pub(crate) fn push_sql_literal(
         GkSqliteValue::Blob(bytes) => {
             out.reserve(bytes.len() * 2 + 3);
             out.push_str("X'");
-            for byte in bytes.iter() {
+            for byte in bytes {
                 let _ = write!(out, "{byte:02X}");
             }
             out.push('\'');

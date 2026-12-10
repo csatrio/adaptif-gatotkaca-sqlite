@@ -1226,11 +1226,11 @@ impl GkWriter {
             // statement in it: preparing it runs nothing.
             (
                 Some(GkTxnVerb::Rollback),
-                GkJob::Command(GkSqliteWriteCommand::Execute { .. }, reply),
-            )
-            | (
-                Some(GkTxnVerb::Rollback),
-                GkJob::Command(GkSqliteWriteCommand::ExecuteBatch { .. }, reply),
+                GkJob::Command(
+                    GkSqliteWriteCommand::Execute { .. }
+                    | GkSqliteWriteCommand::ExecuteBatch { .. },
+                    reply,
+                ),
             ) if lone_rollback => reply.send(Ok(GkSqliteWriteOutcome {
                 rows: 0,
                 seq: self.seq,

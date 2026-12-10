@@ -173,7 +173,7 @@ pub struct GkTransaction<'db> {
     done: bool,
 }
 
-impl<'db> GkTransaction<'db> {
+impl GkTransaction<'_> {
     session_statements!();
 
     /// Commits the transaction, as rusqlite's `commit`.
@@ -315,7 +315,7 @@ impl<'a> GkSavepoint<'a> {
     }
 
     /// Releases the savepoint, and ends its session when it holds one.
-    fn release(&mut self) -> Result<(), GkSqliteErrorEnum> {
+    fn release(&self) -> Result<(), GkSqliteErrorEnum> {
         let released = self
             .db
             .session_savepoint(self.session, GkSavepointAction::Release(self.name.clone()));

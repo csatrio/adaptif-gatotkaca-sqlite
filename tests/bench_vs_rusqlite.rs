@@ -475,9 +475,7 @@ fn compare_with_rusqlite() {
         eprintln!("bench_vs_rusqlite: watchdog expired");
         std::process::exit(1);
     });
-    let cpus = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
     println!(
         "\nthis crate vs plain rusqlite | {cpus} CPUs | {} | median of 3 | WAL, synchronous=NORMAL",
         std::env::consts::OS

@@ -720,8 +720,8 @@ fn an_authorizer_applies_to_every_connection() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     let (_dir, db) = open();
     db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-        AuthAction::DropTable { .. } => Authorization::Deny,
-        AuthAction::Read {
+        AuthAction::DropTable { .. }
+        | AuthAction::Read {
             column_name: "data",
             ..
         } => Authorization::Deny,
