@@ -276,20 +276,25 @@ pub(crate) fn utf8(bytes: &[u8]) -> Result<&str, Utf8Error> {
 // Quoting Definition
 // ============================================================================
 
-/// Appends `name` as an SQL identifier in double quotes, each `"` in it doubled. The quotes are found with SIMD, and
-/// the text between them is copied whole.
-pub(crate) fn push_quoted_identifier(out: &mut String, name: &str) {
-    out.reserve(name.len() + 2);
-    out.push('"');
-    let mut rest = name;
-    while let Some(at) = memchr(b'"', rest.as_bytes()) {
-        // `"` is ASCII, so `at + 1` is a character boundary.
+/// Appends `text` between two of `quote`, with each one inside it doubled. `quote` is ASCII.
+fn push_quoted(out: &mut String, text: &str, quote: char) {
+    out.reserve(text.len() + 2);
+    out.push(quote);
+    let mut rest = text;
+    while let Some(at) = memchr(quote as u8, rest.as_bytes()) {
+        // The quote is ASCII, so `at + 1` is a character boundary.
         out.push_str(&rest[..=at]);
-        out.push('"');
+        out.push(quote);
         rest = &rest[at + 1..];
     }
     out.push_str(rest);
-    out.push('"');
+    out.push(quote);
+}
+
+/// Appends `name` as an SQL identifier in double quotes, each `"` in it doubled. The quotes are found with SIMD, and
+/// the text between them is copied whole.
+pub(crate) fn push_quoted_identifier(out: &mut String, name: &str) {
+    push_quoted(out, name, '"');
 }
 
 /// Whether `name` can be written as it is, without quotes: a word of SQL bytes not starting with a digit.
@@ -326,19 +331,7 @@ pub(crate) fn push_sql_literal(
             let _ = write!(out, "{f:?}");
         }
         GkSqliteValue::Real(_) => return Err("a real that is not finite has no SQL literal"),
-        GkSqliteValue::Text(text) => {
-            out.reserve(text.len() + 2);
-            out.push('\'');
-            let mut rest = text.as_str();
-            while let Some(at) = memchr(b'\'', rest.as_bytes()) {
-                // `'` is ASCII, so `at + 1` is a character boundary.
-                out.push_str(&rest[..=at]);
-                out.push('\'');
-                rest = &rest[at + 1..];
-            }
-            out.push_str(rest);
-            out.push('\'');
-        }
+        GkSqliteValue::Text(text) => push_quoted(out, text, '\''),
         GkSqliteValue::Blob(bytes) => {
             out.reserve(bytes.len() * 2 + 3);
             out.push_str("X'");

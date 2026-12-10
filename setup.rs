@@ -248,8 +248,7 @@ impl GkSetupList {
             }
             node = current.older.load(Ordering::SeqCst);
         }
-        done.clear();
-        done.extend(still_done);
+        *done = still_done;
         for current in missing.into_iter().rev() {
             current.setup.call(conn, GkConnectionRole::Reader)?;
             done.push(current.seq);

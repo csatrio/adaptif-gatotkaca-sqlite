@@ -20,7 +20,7 @@ use crate::{
     reader,
     reply::{self, GkNoUnwind, GkStackReply},
     setup::GkConnectionSetup,
-    sqlscan::{push_identifier, push_sql_literal},
+    sqlscan::{push_identifier, push_quoted_identifier, push_sql_literal},
     writer::{GkSqliteMsg, GkTransactionBody},
 };
 use adaptif_gatotkaca_threadpool::GkArc;
@@ -281,7 +281,7 @@ impl GkSqliteDb {
 fn pragma_sql(
     schema: Option<&str>,
     name: &str,
-    value: Option<(GkSqliteValueArg, bool)>,
+    value: Option<(crate::GkSqliteValue, bool)>,
 ) -> Result<String, GkSqliteErrorEnum> {
     let mut sql = String::with_capacity(32 + name.len());
     sql.push_str("PRAGMA ");
@@ -299,8 +299,6 @@ fn pragma_sql(
     }
     Ok(sql)
 }
-
-type GkSqliteValueArg = crate::GkSqliteValue;
 
 /// The journal mode SQLite names `name`, any case.
 fn journal_mode_named(name: &str) -> Option<crate::GkJournalMode> {
@@ -375,7 +373,7 @@ impl GkSqliteDb {
     ) -> Result<(), GkSqliteErrorEnum> {
         let value = value.into_value()?;
         let requested = match &value {
-            GkSqliteValueArg::Text(mode) if name.eq_ignore_ascii_case("journal_mode") => {
+            crate::GkSqliteValue::Text(mode) if name.eq_ignore_ascii_case("journal_mode") => {
                 journal_mode_named(mode)
             }
             _ => None,
@@ -415,6 +413,31 @@ impl GkSqliteDb {
 // Connection State Definition
 // ============================================================================
 
+/// Runs `copy` on a reader holding one read transaction on `schema`, so that all it reads is the database as it stood
+/// at the start.
+#[cfg(any(feature = "backup", feature = "serialize"))]
+fn in_read_snapshot<R>(
+    conn: &mut Connection,
+    schema: &str,
+    copy: impl FnOnce(&mut Connection) -> rusqlite::Result<R>,
+) -> Result<R, GkSqliteErrorEnum> {
+    let mut lock = String::with_capacity(48);
+    lock.push_str("SELECT 1 FROM ");
+    push_quoted_identifier(&mut lock, schema);
+    lock.push_str(".sqlite_schema LIMIT 1");
+    conn.execute_batch("BEGIN")?;
+    // The transaction begins to read at its first statement.
+    let read = conn
+        .prepare(&lock)
+        .and_then(|mut stmt| stmt.raw_query().next().map(drop));
+    let copied = read.and_then(|()| copy(conn));
+    // The transaction only read: ending it cannot lose anything, and a reader must not stay in one.
+    let ended = conn.execute_batch("COMMIT");
+    let copied = copied?;
+    ended?;
+    Ok(copied)
+}
+
 /// Brings a reader's copy of the schema of `schema` (`main` for `None`) up to date. SQLite's metadata lookups answer
 /// from that copy without checking it, and a reader's may predate the writer's last `CREATE`; running a statement
 /// checks it, and reloads it when it is stale. A schema the reader does not have is left to the lookup to report.
@@ -422,7 +445,8 @@ fn refresh_schema(conn: &Connection, schema: Option<&str>) -> rusqlite::Result<(
     let mut sql = String::with_capacity(48);
     sql.push_str("SELECT 1 FROM ");
     if let Some(schema) = schema {
-        push_identifier(&mut sql, schema);
+        // Quoted: a schema may be named with a keyword.
+        push_quoted_identifier(&mut sql, schema);
         sql.push('.');
     }
     sql.push_str("sqlite_schema LIMIT 0");
@@ -964,6 +988,11 @@ impl GkSqliteDb {
 impl GkSqliteDb {
     /// Copies database `schema` to the file at `dst_path`, as rusqlite's `backup`. It reads through this thread's
     /// reader, so it copies what is committed, and never waits for the writer.
+    ///
+    /// A database in WAL mode (the default for a file) is copied as it stood when the call began, held there by a read
+    /// transaction, so writes go on meanwhile; the WAL is not checkpointed past that point until the copy is made. Any
+    /// other (`:memory:`, a rollback journal) is started over by SQLite whenever the writer commits between two of its
+    /// steps, so under steady writes it may not end: pause them, or use [`serialize`](Self::serialize) for a small one.
     pub fn backup<F>(
         &self,
         schema: &str,
@@ -973,7 +1002,18 @@ impl GkSqliteDb {
     where
         F: Fn(rusqlite::backup::Progress),
     {
-        self.with_reader(|conn| Ok(conn.backup(schema, dst_path, progress)?))
+        self.with_reader_mut(|conn| {
+            let mut mode = String::with_capacity(48);
+            mode.push_str("PRAGMA ");
+            push_quoted_identifier(&mut mode, schema);
+            mode.push_str(".journal_mode");
+            let wal = conn.query_row(&mode, [], |row| row.get::<_, String>(0))? == "wal";
+            // BRANCH: a read transaction would keep the writer from committing until the copy is made
+            if !wal {
+                return Ok(conn.backup(schema, dst_path, progress)?);
+            }
+            in_read_snapshot(conn, schema, |conn| conn.backup(schema, dst_path, progress))
+        })
     }
 
     /// Replaces database `schema` with the file at `src_path`, as rusqlite's `restore`. It runs on the writer, outside
@@ -1048,22 +1088,9 @@ impl GkSqliteDb {
         // An in-memory database's pages are one buffer every connection shares, which `serialize` hands out as it
         // is, with no lock: the writer could change it, or move it, mid-copy. A read transaction holds the lock that
         // keeps the writer from committing until the copy is made.
-        let mut lock = String::with_capacity(48);
-        lock.push_str("SELECT 1 FROM ");
-        push_identifier(&mut lock, schema);
-        lock.push_str(".sqlite_schema LIMIT 1");
         // `serialize` takes the connection mutably.
         self.with_reader_mut(|conn| {
-            conn.execute_batch("BEGIN")?;
-            let copied = (|| -> rusqlite::Result<Vec<u8>> {
-                conn.prepare(&lock)?.raw_query().next()?;
-                Ok(conn.serialize(schema)?.to_vec())
-            })();
-            // The transaction only read: ending it cannot lose anything, and a reader must not stay in one.
-            let ended = conn.execute_batch("COMMIT");
-            let bytes = copied?;
-            ended?;
-            Ok(bytes)
+            in_read_snapshot(conn, schema, |conn| Ok(conn.serialize(schema)?.to_vec()))
         })
     }
 }

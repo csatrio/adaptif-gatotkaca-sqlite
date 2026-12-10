@@ -501,6 +501,7 @@ Small gaps that are noted rather than closed:
 - Dropping an async statement's or savepoint's future does not take its message back, and it does not count as awaiting it: from another thread, a later `commit` or rollback can overtake it.
 - The writer checks for a temporary or attached schema with a query of its own, which an authorizer or trace hook on the writer sees. An authorizer that refuses it only costs speed.
 - `busy_handler` and `PRAGMA busy_timeout=...` change the connections, not how long queued work waits behind a transaction: use `busy_timeout`.
+- `backup` of a database that is not in WAL mode (`:memory:`, a rollback journal) starts over whenever the writer commits, so under steady writes it may not end.
 - A full writer queue makes a send wait. Inside `gk_forbid_blocking` that is a panic, also for the async methods.
 
 ## Benchmarks
@@ -561,44 +562,48 @@ On Linux a sleeping thread takes longer to wake, so waiting awake matters more. 
 
 ### Linux desktop (this crate vs plain `rusqlite`)
 
-The same benchmark, `cargo test --release --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`, run on a second machine after the move to `adaptif-gatotkaca-threadpool` 0.2.0. The figures above are from the Mac and do not compare with these.
+The same benchmark, `cargo test --release --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`, on a second machine. The figures above are from the Mac and do not compare with these.
 
 Testing rig:
 - **CPU:** AMD Ryzen 5 4600G, 6 cores / 12 threads (boost up to about 4.3 GHz), 8 MiB L3.
 - **Memory:** 38 GB.
 - **Storage:** NVMe SSD, ext4. The benchmark's temporary databases are under `/tmp`, which is on that disk, not tmpfs.
 - **OS and toolchain:** Linux Mint 22.3, kernel 7.0.0-44, rustc 1.100.0, `--release`.
-- **Setup:** WAL and `synchronous=NORMAL` on both sides; the benchmark's own median of 3 per row. A single run on a desktop with an editor and other builds open, not an idle machine, so rows can move by several percent between runs.
+- **Setup:** WAL and `synchronous=NORMAL` on both sides. A desktop with an editor and a browser open. Each run started on a quiet machine, and a run during which a compiler was seen would have been discarded (none was).
+- **Figures:** each is the median of 3 full runs. Within a run, the benchmark already takes the median of 3 for reads and writes; its mixed rows are a single 3-second measurement.
 
 | Scenario | This crate | rusqlite | Ratio |
 |---|---:|---:|---:|
-| Point reads, 1 thread | 183k reads/s | 208k | 0.88x |
-| Point reads, 4 threads | 1.10M | 1.22M | 0.90x |
-| Point reads, 8 threads | 2.23M | 2.30M | 0.97x |
-| Writes, 1 client, every insert committed and acknowledged | 66.8k txn/s | 69.3k | 0.96x |
-| Writes, 4 clients, each acknowledged | 66.3k txn/s | 53.5k | **1.24x** |
-| Writes, 8 clients, each acknowledged | 74.2k txn/s | 47.3k | **1.57x** |
-| Mixed, 1 writer + 1 reader: reads / writes | 109k / 54k | 122k / 58k | 0.90x / 0.94x |
-| Mixed, 1 writer + 4 readers: reads / writes | 288k / 45.8k | 485k / 43.9k | 0.59x / 1.04x |
-| Mixed, 3 writers + 4 readers: reads / writes | 346k / 50.4k | 339k / 39.9k | 1.02x / **1.27x** |
+| Point reads, 1 thread | 310k reads/s | 327k | 0.95x |
+| Point reads, 4 threads | 1.58M | 1.67M | 0.95x |
+| Point reads, 8 threads | 2.34M | 2.34M | 1.00x |
+| Writes, 1 client, every insert committed and acknowledged | 68.7k txn/s | 70.0k | 0.98x |
+| Writes, 4 clients, each acknowledged | 64.8k txn/s | 53.8k | **1.20x** |
+| Writes, 8 clients, each acknowledged | 76.9k txn/s | 50.7k | **1.52x** |
+| Mixed, 1 writer + 1 reader: reads / writes | 107k / 56.9k | 119k / 59.0k | 0.90x / 0.96x |
+| Mixed, 1 writer + 4 readers: reads / writes | 295k / 47.4k | 407k / 48.9k | **0.72x** / 0.97x |
+| Mixed, 3 writers + 4 readers: reads / writes | 334k / 50.9k | 318k / 41.1k | 1.05x / **1.24x** |
 
-The spinning section of the same run (spinning on, `GkSpinOptions::OFF`, rusqlite):
+The spinning section of the same runs (spinning on, `GkSpinOptions::OFF`, rusqlite), with the CPU cores each kept busy:
 
 | Scenario | Spinning on | cores | Spinning off | cores | rusqlite | cores | Ratio (off / rusqlite) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Writes, 1 client | 68.0k txn/s | 0.7 | 70.3k | 0.7 | 69.2k | 0.7 | 1.02x |
-| Writes, 4 clients | 65.5k txn/s | 1.1 | 63.3k | 1.3 | 51.2k | 0.7 | 1.23x |
-| Writes, 8 clients | 75.6k txn/s | 1.2 | 74.9k | 1.2 | 40.0k | 0.5 | 1.87x |
-| Mixed, 1 writer + 1 reader: reads / writes | 114k / 56.7k | 1.7 | 110k / 56.9k | 1.7 | 119k / 59.2k | 1.6 | 0.92x / 0.96x |
-| Mixed, 1 writer + 4 readers: reads / writes | 282k / 48.3k | 3.4 | 367k / 43.2k | 3.4 | 392k / 49.1k | 3.4 | 0.94x / 0.88x |
-| Mixed, 3 writers + 4 readers: reads / writes | 336k / 51.1k | 3.8 | 314k / 45.9k | 4.0 | 343k / 41.1k | 3.3 | 0.92x / 1.12x |
+| Writes, 1 client | 69.1k txn/s | 0.7 | 67.9k | 0.7 | 70.2k | 0.7 | 0.97x |
+| Writes, 4 clients | 69.4k txn/s | 1.2 | 60.3k | 1.1 | 55.3k | 0.7 | 1.09x |
+| Writes, 8 clients | 76.5k txn/s | 1.2 | 75.3k | 1.1 | 50.5k | 0.8 | 1.49x |
+| Mixed, 1 writer + 1 reader: reads / writes | 105k / 56.3k | 1.6 | 106k / 57.0k | 1.7 | 117k / 59.6k | 1.6 | 0.91x / 0.96x |
+| Mixed, 1 writer + 4 readers: reads / writes | 306k / 46.8k | 3.4 | 302k / 47.3k | 3.4 | 401k / 49.6k | 3.5 | 0.75x / 0.95x |
+| Mixed, 3 writers + 4 readers: reads / writes | 390k / 45.3k | 3.7 | 300k / 43.9k | 3.7 | 337k / 39.3k | 3.2 | 0.89x / 1.12x |
 
 What this says, on this machine:
-- **Concurrent acknowledged writers still win** (1.24x with 4 clients, 1.57x with 8, 1.27x with three writers beside four readers), by less than on the Mac. Why was not investigated.
-- **One writing thread and the reads run within about 4% to 12% of plain rusqlite** (0.88x to 0.97x for point reads at 1 to 8 threads, 0.96x for one writing client).
-- **The 1 writer + 4 readers read figure (0.59x) is an outlier.** The same scenario in the spinning section, run later in the same pass, gives 0.94x with spinning on and 0.92x with it off, and the figures for it vary far more between runs than the gap. Repeat it before drawing a conclusion.
-- Spinning off changes throughput by a few percent here and does not save CPU in these runs (1.3 cores against 1.1 for 4 clients), so there is no case here for turning it off.
-- Per-row acknowledged inserts run at about 67k txn/s on both sides here, against about 160k on the Mac: plain rusqlite is just as slow, so the difference is the machine's, not the crate's.
+- **Concurrent acknowledged writers win:** 1.20x with 4 clients, 1.52x with 8, 1.24x with three writers beside four readers. The writer commits what queued up together.
+- **The 4-client figure is the least steady one:** one run of the three gave 41k txn/s (0.76x) where the others gave 65k and 68k. Why has not been investigated.
+- **One writing client matches plain rusqlite** (0.98x).
+- **Point reads match or are slightly behind:** 0.95x to 1.00x.
+- **Four readers beside one busy writer are clearly behind (0.72x)**, in every run and with spinning on or off. Why has not been investigated.
+- Spinning off changes little here and saves no CPU to speak of, so there is no case for turning it off.
+- Per-row acknowledged inserts run at about 69k txn/s on both sides here, against about 160k on the Mac: plain rusqlite is just as slow, so the difference is the machine's.
+- **Measure on an idle machine.** With another build compiling beside it, the mixed figures with three writers fell to a fifth in some runs, with CPU use falling with them.
 
 ## Tests and benchmarks
 

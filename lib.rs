@@ -184,7 +184,8 @@ impl Drop for GkSqliteDb {
     fn drop(&mut self) {
         // Every thread's reader closes now (one in use closes when its thread is done with it). Then the writer stops,
         // its connection normally the last, which removes the WAL.
-        self.writer.close_slots(&self.slots);
+        // A panic of the writer is in the log: `Drop` has nobody to tell.
+        let _ = self.writer.close_slots(&self.slots);
     }
 }
 
@@ -446,8 +447,9 @@ impl GkSqliteDb {
         GkSqliteReader::close_thread_reader(this.id);
         if let Some(db) = GkArc::get_mut(this) {
             // This is the only handle: no thread uses a reader of it.
-            db.writer.close_slots(&db.slots);
-            db.writer.shutdown()?;
+            let closed = db.writer.close_slots(&db.slots);
+            let stopped = db.writer.shutdown();
+            closed.and(stopped)?;
         }
         Ok(())
     }
@@ -497,5 +499,37 @@ mod slot_tests {
             });
         }
         assert!(db.slots.linked() < 10, "{}", db.slots.linked());
+    }
+
+    /// A write that runs on the calling thread sends nothing: it frees the slabs of dropped databases all the same.
+    #[test]
+    fn a_write_on_the_calling_thread_frees_senders_of_dropped_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name: &str| {
+            let path = dir.path().join(name);
+            GkSqliteDb::open(path.to_str().unwrap(), GkSqliteConfig::default()).unwrap()
+        };
+        let (a, b) = (open("a.db"), open("b.db"));
+        b.execute("CREATE TABLE t(x)", ()).unwrap();
+        b.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+        // Queued, so that this thread gets a sender of `a`'s queue.
+        a.writer
+            .sender()
+            .send(writer::GkSqliteMsg::Control {
+                cmd: 0,
+                arg: 0,
+                reply: None,
+            })
+            .ok()
+            .unwrap();
+        let closed = a.writer.sender().id();
+        thread::scope(|scope| {
+            scope.spawn(move || drop(a));
+        });
+        assert!(queue::holds_sender(closed));
+        // `b`'s writer sleeps: the write runs here.
+        thread::sleep(std::time::Duration::from_millis(100));
+        b.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+        assert!(!queue::holds_sender(closed));
     }
 }

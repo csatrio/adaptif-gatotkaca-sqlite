@@ -9,7 +9,7 @@ use crate::{
     GkCompactStr, GkParams, GkSavepointAction, GkSqlText, GkSqliteDb, GkSqliteRowRecord,
     GkSqliteRows, GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
-    reader,
+    queue, reader,
     reply::{self, GkNoUnwind, GkStackReply},
     router::{self, is_explicit_transaction_sql},
     sqlscan::push_quoted_identifier,
@@ -57,6 +57,8 @@ impl GkSqliteDb {
         cmd: GkSqliteWriteCommand,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
         let caller = self.caller();
+        // A write that runs here sends nothing, which is where a thread frees its senders of dropped databases.
+        queue::sweep_thread_senders();
         // BRANCH: the writer thread sleeps with nothing to do: run the statement here, as rusqlite would
         let outcome = match self.writer.try_run_here(caller, &cmd) {
             Some(done) => done?,
@@ -371,6 +373,21 @@ impl GkSqliteDb {
         })
     }
 
+    /// Sends a write of session `session_id`, and waits for its outcome.
+    fn session_write(
+        &self,
+        session_id: u64,
+        cmd: GkSqliteWriteCommand,
+    ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
+        let outcome = self.writer.call(|reply| GkSqliteMsg::SessionExecute {
+            session_id,
+            cmd,
+            reply,
+        })?;
+        self.note_write(&outcome);
+        Ok(outcome)
+    }
+
     pub fn session_execute(
         &self,
         session_id: u64,
@@ -381,13 +398,7 @@ impl GkSqliteDb {
             sql: GkSqlText::from_copy(sql),
             params: params.into_params()?,
         };
-        let outcome = self.writer.call(|reply| GkSqliteMsg::SessionExecute {
-            session_id,
-            cmd,
-            reply,
-        })?;
-        self.note_write(&outcome);
-        Ok(outcome)
+        self.session_write(session_id, cmd)
     }
 
     pub fn session_execute_insert(
@@ -407,13 +418,7 @@ impl GkSqliteDb {
         let cmd = GkSqliteWriteCommand::ExecuteBatch {
             sql: GkSqlText::from_copy(sql),
         };
-        let outcome = self.writer.call(|reply| GkSqliteMsg::SessionExecute {
-            session_id,
-            cmd,
-            reply,
-        })?;
-        self.note_write(&outcome);
-        Ok(outcome)
+        self.session_write(session_id, cmd)
     }
 
     pub fn session_query_map<T, P, F>(

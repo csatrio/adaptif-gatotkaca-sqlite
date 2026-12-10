@@ -410,12 +410,17 @@ pub(crate) fn set_thread_memory(
     )))
 }
 
-/// What this thread's slot of database `id` holds, without making one. `None`: it has none.
-pub(crate) fn peek_slot<R>(id: u64, f: impl FnOnce(&GkSlotOwned) -> R) -> Option<R> {
-    let slot = SLOTS
+/// This thread's slot of database `id`, if it has made one. The map is let go before it is handed out.
+fn existing_slot(id: u64) -> Option<GkArc<GkThreadSlot>> {
+    SLOTS
         .try_with(|cell| Some(cell.try_borrow().ok()?.get(&id)?.0.clone()))
         .ok()
-        .flatten()?;
+        .flatten()
+}
+
+/// What this thread's slot of database `id` holds, without making one. `None`: it has none.
+pub(crate) fn peek_slot<R>(id: u64, f: impl FnOnce(&GkSlotOwned) -> R) -> Option<R> {
+    let slot = existing_slot(id)?;
     let mut slot = slot.enter()?;
     Some(f(slot.owned()))
 }
@@ -558,11 +563,7 @@ impl GkSqliteReader {
     /// anyway).
     pub fn close_thread_reader(db_id: u64) {
         // This runs from `Drop`, so neither case may panic.
-        let slot = SLOTS
-            .try_with(|cell| Some(cell.try_borrow().ok()?.get(&db_id)?.0.clone()))
-            .ok()
-            .flatten();
-        if let Some(slot) = slot {
+        if let Some(slot) = existing_slot(db_id) {
             slot.close_reader();
         }
     }
@@ -690,18 +691,6 @@ fn all_rows<T>(
 mod tests {
     use super::*;
 
-    /// The slots linked in `registry`.
-    fn linked(registry: &GkSlotRegistry) -> usize {
-        let mut count = 0;
-        let mut node = registry.head.load(Ordering::Acquire);
-        // SAFETY: the test is the one thread that unlinks.
-        while let Some(slot) = unsafe { node.as_ref() } {
-            count += 1;
-            node = slot.next.load(Ordering::Acquire);
-        }
-        count
-    }
-
     #[test]
     fn prune_unlinks_closed_slots_anywhere_in_the_list() {
         let registry = GkSlotRegistry::new();
@@ -712,15 +701,15 @@ mod tests {
         assert_eq!(registry.closed(), 2);
         // SAFETY: the test is the one thread that unlinks.
         unsafe { registry.prune() };
-        assert_eq!((linked(&registry), registry.closed()), (2, 0));
+        assert_eq!((registry.linked(), registry.closed()), (2, 0));
         slots[3].0.close();
         // SAFETY: as above.
         unsafe { registry.prune() };
-        assert_eq!(linked(&registry), 1, "the head is unlinked too");
+        assert_eq!(registry.linked(), 1, "the head is unlinked too");
         drop(slots);
         // SAFETY: as above.
         unsafe { registry.prune() };
-        assert_eq!(linked(&registry), 0);
+        assert_eq!(registry.linked(), 0);
     }
 
     #[test]

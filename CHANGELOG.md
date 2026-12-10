@@ -17,6 +17,11 @@
 - `adaptif-gatotkaca-threadpool` 0.2.0, whose `GkThreadPool` is `Send + Sync`: `GkReadPool` holds one pool handle and spawns on it from any thread, with no per-thread handle cache. The public API is unchanged.
 
 ### Fixed
+- `backup` of a WAL database never finished while writes went on: it copies one snapshot now.
+- `serialize` and the schema lookups failed for, or answered stale about, a schema named with an SQL keyword.
+- A batch refused with `TransactionAborted` could still change a flag setting of the writer connection.
+- A thread writing only on the calling thread never freed its senders of dropped databases.
+- `close` returned `Ok` after the writer thread had panicked.
 - Inside `gk_forbid_blocking`: dropping a transaction guard could abort the process, a refused `begin_session` left the writer held, and a send refused by a full queue stopped writes from running on the calling thread for good.
 - A function or hook whose captures read a database in their `Drop` aborted the process when a reader closed.
 - `pragma_*` selects run as a batch first, and `temp.sqlite_schema`, were read from the reader.

@@ -84,8 +84,9 @@ pub struct GkReadPool {
 
 impl GkReadPool {
     /// Reads on `pool`, which the application keeps using as it likes: dropping this does not shut it down. Reads it
-    /// takes run even if it is shut down while they are queued; those handed to it afterwards end with
-    /// [`GkSqliteErrorEnum::ReadNotRun`](crate::GkSqliteErrorEnum::ReadNotRun). How many threads read, and so how many
+    /// takes run even if it is shut down while they are queued. Once its threads have exited, reads handed to it end
+    /// with [`GkSqliteErrorEnum::ReadNotRun`](crate::GkSqliteErrorEnum::ReadNotRun); one handed over while they are
+    /// still on their way out may run. How many threads read, and so how many
     /// read connections each database gets, is the pool's own setting: threads that exit when idle
     /// (`keep_alive`) close their connections and open new ones when they come back.
     pub fn from_threadpool(pool: GkThreadPool) -> Self {

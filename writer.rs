@@ -20,7 +20,7 @@ use crate::{
         needs_autocommit, reads_writer_setting, runs_outside_a_transaction, transaction_verb,
     },
     spin::{WRITER_WINDOW, wait_awake},
-    sqlscan::push_quoted_identifier,
+    sqlscan::{push_quoted_identifier, skip_blank},
     sqltext::GkSqlText,
     thread_options::GkThreadOptions,
 };
@@ -121,6 +121,11 @@ impl GkInternalMsg {
             ticket,
             reply,
         })
+    }
+
+    /// A control command of the crate's own, answered on `reply` if there is one.
+    fn control(cmd: u32, reply: Option<GkCounterReply>) -> Self {
+        Self(GkInternal::Control { reply, cmd })
     }
 
     /// Undoes and releases the savepoints `names` (innermost first) of session `session_id`.
@@ -888,7 +893,8 @@ impl GkSqliteWriterHandle {
     /// Closes every thread's slot of the database, and their readers, before the writer stops: the writer's connection
     /// is then the last to close, and SQLite removes the WAL. The writer does it, being the one that unlinks slots;
     /// from the writer thread itself, or once the writer is gone, it is done here.
-    pub(crate) fn close_slots(&mut self, slots: &GkSlotRegistry) {
+    /// `Err`: the writer had to be stopped to do it, and had panicked.
+    pub(crate) fn close_slots(&mut self, slots: &GkSlotRegistry) -> Result<(), GkSqliteErrorEnum> {
         let here = self
             .thread
             .as_ref()
@@ -896,24 +902,23 @@ impl GkSqliteWriterHandle {
         if here {
             // SAFETY: this is the writer thread, or the writer has stopped: nothing else unlinks.
             unsafe { slots.close_all() };
-            return;
+            return Ok(());
         }
         // It blocks, as the join in `shutdown` does, also in a task that forbids it: a database drops where its last
         // handle does, and a destructor must not panic.
         let asked = gk_allow_blocking(|| {
             self.call(|reply| {
-                GkSqliteMsg::Internal(GkInternalMsg(GkInternal::Control {
-                    reply: Some(reply),
-                    cmd: CTL_CLOSE_SLOTS,
-                }))
+                GkSqliteMsg::Internal(GkInternalMsg::control(CTL_CLOSE_SLOTS, Some(reply)))
             })
         });
         // BRANCH: the writer could not be asked; it is stopped and joined first, so that it unlinks nothing meanwhile
         if asked.is_err() {
-            let _ = self.shutdown();
+            let stopped = self.shutdown();
             // SAFETY: the writer has stopped: nothing else unlinks.
             unsafe { slots.close_all() };
+            return stopped;
         }
+        Ok(())
     }
 
     /// Where `busy_timeout` is published to the writer: a clone goes into the registration that sets it.
@@ -925,10 +930,9 @@ impl GkSqliteWriterHandle {
     /// no more messages.
     pub(crate) fn prune_threads(&self) -> bool {
         self.sender
-            .send(GkSqliteMsg::Internal(GkInternalMsg(GkInternal::Control {
-                reply: None,
-                cmd: CTL_PRUNE,
-            })))
+            .send(GkSqliteMsg::Internal(GkInternalMsg::control(
+                CTL_PRUNE, None,
+            )))
             .is_ok()
     }
 
@@ -1289,16 +1293,17 @@ impl GkWriter {
         ) {
             self.aborted.swap_remove(index);
         }
+        // Judged by the text: preparing a statement would apply a flag PRAGMA of a batch that is refused. A `;` in a
+        // comment or a name only makes a batch count as several statements.
         let lone_rollback = match &job {
-            GkJob::Command(GkSqliteWriteCommand::ExecuteBatch { sql }, _) => {
-                self.conn.prepare(sql).is_ok()
-            }
+            GkJob::Command(GkSqliteWriteCommand::ExecuteBatch { sql }, _) => skip_blank(sql, true)
+                .split_once(';')
+                .is_none_or(|(_, rest)| skip_blank(rest, true).is_empty()),
             _ => true,
         };
         match (verb, job) {
             (Some(GkTxnVerb::Begin), job) => return Some(job),
-            // BRANCH: what a lone ROLLBACK asks for has already happened. A batch is one when SQLite reads one
-            // statement in it: preparing it runs nothing.
+            // BRANCH: what a lone ROLLBACK asks for has already happened
             (
                 Some(GkTxnVerb::Rollback),
                 GkJob::Command(
@@ -1436,9 +1441,8 @@ impl GkWriter {
     /// Whether a write may run on its own, as one autocommit statement: a single statement, with no batch or
     /// transaction open and nothing queued behind it (`alone`) to share a commit with. That is one statement for SQLite
     /// to run instead of three (`BEGIN IMMEDIATE`, the write, `COMMIT`), with the same reply once it is committed.
-    fn may_run_alone(&self, cmd: &GkSqliteWriteCommand, alone: bool) -> bool {
-        alone
-            && self.lease.is_none()
+    fn may_run_alone(&self, cmd: &GkSqliteWriteCommand) -> bool {
+        self.lease.is_none()
             && self.batch_len == 0
             && self.autocommit_mode()
             && matches!(cmd, GkSqliteWriteCommand::Execute { .. })
@@ -2271,10 +2275,10 @@ fn run_writer_loop(
             GkSqliteMsg::Write { caller, cmd, reply } => {
                 writer.note_private_schema(&cmd);
                 // One message ahead: only a write with nothing behind it runs alone. Whatever came is next in line.
-                if writer.may_run_alone(&cmd, true) {
+                if writer.may_run_alone(&cmd) {
                     ahead = receiver.try_recv();
                 }
-                if writer.may_run_alone(&cmd, ahead.is_none()) {
+                if ahead.is_none() && writer.may_run_alone(&cmd) {
                     writer.write_alone(caller, cmd, reply);
                 } else {
                     writer.dispatch(caller, GkJob::Command(cmd, reply));

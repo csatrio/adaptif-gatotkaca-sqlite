@@ -281,9 +281,7 @@ impl GkAsyncTransaction {
         self.done = true;
         GkSqliteFuture::from_outcome(self.session.end(false), |_| Ok(()))
     }
-}
 
-impl GkAsyncTransaction {
     async_statements!();
 }
 
@@ -398,13 +396,11 @@ impl std::fmt::Debug for GkAsyncSavepoint<'_> {
 
 impl Drop for GkAsyncSavepoint<'_> {
     fn drop(&mut self) {
-        // A full queue makes the send wait: a destructor must not panic over that.
-        gk_allow_blocking(|| {
-            if !self.done {
-                // A savepoint inside it was dropped before it (it borrowed this one), so the innermost comes first.
-                self.session.unwind.push(self.name.clone());
-            }
-        });
+        // Sends nothing: the session's next message carries the name.
+        if !self.done {
+            // A savepoint inside it was dropped before it (it borrowed this one), so the innermost comes first.
+            self.session.unwind.push(self.name.clone());
+        }
     }
 }
 

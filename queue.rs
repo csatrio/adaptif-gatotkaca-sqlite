@@ -384,6 +384,12 @@ impl Drop for GkUncount<'_> {
     }
 }
 
+/// Whether this thread holds a sender of the queue `id`.
+#[cfg(test)]
+pub(crate) fn holds_sender(id: u64) -> bool {
+    SENDERS.with(|cell| cell.borrow().contains_key(&id))
+}
+
 // ============================================================================
 // Producing End Definition
 // ============================================================================
@@ -398,6 +404,12 @@ impl<T: Send + 'static> GkWriterTx<T> {
         // Uncounted unless it went: refused, or a panic (a full queue inside `gk_forbid_blocking`).
         let counted = GkUncount(&self.shared.queued);
         send_treiber(self, value).map(|()| std::mem::forget(counted))
+    }
+
+    /// The id this thread's sender of the queue is kept under.
+    #[cfg(test)]
+    pub(crate) fn id(&self) -> u64 {
+        self.shared.id
     }
 
     /// Messages sent to this queue that its consumer has not yet [`taken`](GkWriterRx::taken). A message this thread
@@ -563,11 +575,6 @@ pub fn writer_queue<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Whether this thread holds a sender of the queue `id`.
-    fn holds_sender(id: u64) -> bool {
-        SENDERS.with(|cell| cell.borrow().contains_key(&id))
-    }
 
     #[test]
     fn a_thread_frees_its_sender_of_a_closed_queue_at_its_next_send() {

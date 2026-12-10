@@ -1904,11 +1904,18 @@ mod pooled_reads {
     #[test]
     fn dropping_the_pool_runs_what_was_queued() {
         let (_dir, db) = open_seeded();
-        let pool = self::pool(3, 8);
+        let pool = self::pool(1, 8);
+        // The one thread is held, so that the reads are still queued when the pool is dropped.
+        let release = occupy(&db, &pool);
         let reads: Vec<_> = (0..12)
             .map(|_| db.query_row_on(&pool, "SELECT id FROM t", (), |r| r.get::<_, i64>(0)))
             .collect();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            release.send(()).unwrap();
+        });
         drop(pool);
+        releaser.join().unwrap();
         for read in reads {
             assert_eq!(block_on(read).unwrap(), 1);
         }
@@ -2569,4 +2576,115 @@ fn a_temporary_table_made_when_the_writer_opens_can_be_read() {
         .query_row("SELECT a FROM made", (), |r| r.get(0))
         .unwrap();
     assert_eq!(a, 3);
+}
+
+/// SQLite starts a backup over when another connection commits between its steps: under steady writes it must still end.
+#[cfg(feature = "backup")]
+#[test]
+fn a_backup_ends_while_writes_go_on() {
+    let (dir, db) = open_with(GkSqliteConfig::default());
+    db.execute_batch(
+        "CREATE TABLE t(a); WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 2000) \
+         INSERT INTO t SELECT zeroblob(1000) FROM c",
+    )
+    .unwrap();
+    static STEPS: AtomicUsize = AtomicUsize::new(0);
+    static DONE: AtomicUsize = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            // Stops by itself, so that a backup that cannot keep up still ends and the test reports it.
+            while DONE.load(Ordering::SeqCst) == 0 && STEPS.load(Ordering::SeqCst) < 500 {
+                db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+            }
+        });
+        thread::sleep(Duration::from_millis(20));
+        let copy = dir.path().join("copy.db");
+        db.backup(
+            "main",
+            &copy,
+            Some(|_: rusqlite::backup::Progress| {
+                STEPS.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(2));
+            }),
+        )
+        .unwrap();
+        DONE.store(1, Ordering::SeqCst);
+    });
+    // About 500 pages, 100 a step.
+    let steps = STEPS.load(Ordering::SeqCst);
+    assert!(steps < 50, "{steps} steps: the copy kept starting over");
+}
+
+#[cfg(feature = "serialize")]
+#[test]
+fn a_schema_named_with_a_keyword_can_be_serialized_and_looked_into() {
+    let (dir, db) = open_with(GkSqliteConfig::default());
+    let file = dir.path().join("order.db").to_str().unwrap().to_owned();
+    db.apply_to_connections(move |conn, _| {
+        conn.execute("ATTACH ?1 AS \"order\"", [&file]).map(drop)
+    })
+    .unwrap();
+    // Every reader has the schema before the table is made.
+    assert!(!db.table_exists(Some("order"), "t").unwrap());
+    db.writer_connection(|conn| Ok(conn.execute_batch("CREATE TABLE \"order\".t(a)")?))
+        .unwrap();
+    assert!(db.table_exists(Some("order"), "t").unwrap());
+    assert!(!db.serialize("order").unwrap().is_empty());
+}
+
+/// A batch refused because the thread's transaction was lost is only looked at: it must change nothing.
+#[test]
+fn a_refused_batch_changes_no_setting() {
+    for refused in [
+        "PRAGMA foreign_keys=OFF",
+        "ROLLBACK; PRAGMA foreign_keys=OFF",
+    ] {
+        let (_dir, db) = open_with(
+            GkSqliteConfig::builder()
+                .idle_transaction_timeout(Duration::from_millis(50))
+                .build()
+                .unwrap(),
+        );
+        db.execute_batch("BEGIN; CREATE TABLE t(a)").unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(matches!(
+            db.execute_batch(refused),
+            Err(GkSqliteErrorEnum::TransactionAborted)
+        ));
+        let _ = db.execute_batch("ROLLBACK");
+        let on: i64 = db
+            .query_row("PRAGMA foreign_keys", (), |r| r.get(0))
+            .unwrap();
+        assert_eq!(on, 1, "{refused}");
+    }
+}
+
+#[test]
+fn close_reports_a_writer_that_panicked() {
+    struct GkPanicWake;
+    impl Wake for GkPanicWake {
+        fn wake(self: Arc<Self>) {
+            panic!("expected by the test");
+        }
+    }
+    let (_dir, mut db) = open_with(GkSqliteConfig::default());
+    db.execute_batch("CREATE TABLE t(a)").unwrap();
+    {
+        let transaction = db.unchecked_transaction().unwrap();
+        // Queued behind the transaction, so that the waker is in place when the writer answers.
+        let waker = Waker::from(Arc::new(GkPanicWake));
+        let mut write = std::pin::pin!(db.execute_async("INSERT INTO t VALUES (1)", ()));
+        assert!(
+            write
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        transaction.commit().unwrap();
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(matches!(
+        GkSqliteDb::close(&mut db),
+        Err(GkSqliteErrorEnum::WriterDead)
+    ));
 }
