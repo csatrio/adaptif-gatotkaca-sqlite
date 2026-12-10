@@ -17,6 +17,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::async_api::statement_args;
 use crate::{
     GkCompactStr, GkPanicError, GkParams, GkSavepointAction, GkSqlText, GkSqliteDb, GkSqliteFuture,
     GkSqliteRowRecord, GkSqliteWriteOutcome,
@@ -127,17 +128,6 @@ impl GkAsyncSession {
             reply: None,
         });
     }
-}
-
-/// Converts what a statement method was given, or the future of the error.
-macro_rules! statement_args {
-    ($params:expr) => {
-        match $params.into_params() {
-            Ok(params) => params,
-            // BRANCH: a parameter could not be converted
-            Err(e) => return GkSqliteFuture::ready(Err(e.into())),
-        }
-    };
 }
 
 /// The statement methods of an async guard, which run in its session. Each returns a future; the statement is sent

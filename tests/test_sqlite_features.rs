@@ -112,6 +112,15 @@ fn builder_rejects_invalid_config() {
             Err(GkSqliteErrorEnum::InvalidInput(_))
         ));
     }
+    // BRANCH: a reader that locks out the writer
+    let exclusive_reader = GkSqlitePragmas::reader_default()
+        .with_locking_mode(adaptif_gatotkaca_sqlite::pragma::GkLockingMode::Exclusive);
+    assert!(matches!(
+        GkSqliteConfig::builder()
+            .reader_pragmas(exclusive_reader)
+            .build(),
+        Err(GkSqliteErrorEnum::InvalidInput(_))
+    ));
     // BRANCH: open() validates too
     let cfg = GkSqliteConfig {
         writer_queue_size: 0,

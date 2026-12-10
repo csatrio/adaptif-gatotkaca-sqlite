@@ -430,7 +430,10 @@ pub fn is_readonly_statement(conn: &Connection, sql: &str) -> Result<bool, GkSql
 /// answer remembered.
 pub(crate) fn ask_sqlite(conn: &Connection, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
     let readonly = conn.prepare(sql)?.readonly();
-    remember_readonly(sql, readonly);
+    // BRANCH: a long statement (an inlined list) is not kept: the cache is bounded in bytes as well as entries
+    if sql.len() <= CACHED_BATCH_LIMIT {
+        remember_readonly(sql, readonly);
+    }
     Ok(readonly)
 }
 

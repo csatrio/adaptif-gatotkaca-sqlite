@@ -58,9 +58,9 @@ fn join_all(handles: Vec<thread::JoinHandle<()>>) {
 /// A payload of about the size of the real writer message.
 #[derive(Clone, Debug)]
 struct GkPayload {
-    producer: u32,
-    seq: u64,
     pad: [u8; 184],
+    seq: u64,
+    producer: u32,
 }
 
 impl GkPayload {

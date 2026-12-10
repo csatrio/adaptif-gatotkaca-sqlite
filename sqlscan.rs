@@ -106,6 +106,9 @@ pub(crate) fn split_name(sql: &str) -> (&str, &str) {
 /// Text shorter than this is searched byte by byte: starting the SIMD searches costs more there.
 const SHORT_TEXT: usize = 40;
 
+/// The most memory `FOLDED` keeps between searches: a larger text's copy is freed after its search.
+const FOLDED_KEPT: usize = 64 * 1024;
+
 thread_local! {
     /// A lowercase copy of the text being searched, kept between searches so that its memory is reused.
     static FOLDED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -166,7 +169,8 @@ impl GkSqlWords {
             folded.extend_from_slice(sql.as_bytes());
             folded.make_ascii_lowercase();
             let text = &folded[..];
-            self.finders
+            let found = self
+                .finders
                 .try_with(|finders| {
                     finders.iter().any(|finder| {
                         let len = finder.needle().len();
@@ -175,7 +179,12 @@ impl GkSqlWords {
                             .any(|at| is_whole_word(text, at, at + len))
                     })
                 })
-                .ok()
+                .ok();
+            // BRANCH: a large script: its copy is not kept for the rest of the thread's life
+            if folded.capacity() > FOLDED_KEPT {
+                *folded = Vec::new();
+            }
+            found
         };
         FOLDED.try_with(search).ok().flatten()
     }

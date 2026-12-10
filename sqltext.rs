@@ -13,8 +13,8 @@ use std::{fmt, ops::Deref};
 
 /// Heap SQL text that counts its own owners, shared as `GkArc<GkSqlString>`.
 pub struct GkSqlString {
-    refs: GkCount,
     text: Box<str>,
+    refs: GkCount,
 }
 
 intrusive_refcount!(GkSqlString);

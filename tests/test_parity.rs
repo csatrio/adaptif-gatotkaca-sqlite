@@ -13,6 +13,7 @@ use tempfile::TempDir;
 
 /// A database in a directory of its own, which goes when this does.
 struct GkScratch {
+    // Out of size order on purpose: fields drop in order, and the database closes before its directory is removed.
     db: GkArc<GkSqliteDb>,
     dir: TempDir,
 }

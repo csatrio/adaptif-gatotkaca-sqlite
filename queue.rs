@@ -435,9 +435,9 @@ impl<T: Send + 'static> fmt::Debug for GkWriterTx<T> {
 /// The single receiving end of a writer queue. `Send`, not `Sync`; dropping it closes the queue.
 pub struct GkWriterRx<T: Send + 'static> {
     receiver: GkReceiver<Option<T>>,
+    shared: GkArc<GkQueueShared>,
     /// The end marker arrived: every [`GkWriterTx`] is gone.
     ended: bool,
-    shared: GkArc<GkQueueShared>,
 }
 
 impl<T: Send + 'static> GkWriterRx<T> {

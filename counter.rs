@@ -517,8 +517,8 @@ pub struct GkSqliteWriteOutcome {
 /// share it as `GkArc<GkSqliteCommitCounter>`.
 #[derive(Debug)]
 pub struct GkSqliteCommitCounter {
-    refs: GkCount,
     value: AtomicU64,
+    refs: GkCount,
 }
 
 intrusive_refcount!(GkSqliteCommitCounter);

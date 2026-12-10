@@ -353,7 +353,14 @@ pub(crate) fn set_thread_memory(
     let applied = with_slot(id, registry, |owned, _| {
         owned.memory = budget;
         match (budget, &owned.reader) {
-            (Some(budget), Some(reader)) => budget.pragmas().apply(&reader.conn),
+            (Some(budget), Some(reader)) => {
+                let applied = budget.pragmas().apply(&reader.conn);
+                // BRANCH: not applied: the reader goes, and the next read opens one with the budget
+                if applied.is_err() {
+                    owned.reader = None;
+                }
+                applied
+            }
             (None, Some(_)) => {
                 owned.reader = None;
                 Ok(())
@@ -492,8 +499,13 @@ impl GkSqliteReader {
                 .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::REGISTRATION))??;
             }
             // BRANCH: this thread's own memory budget, over the database's
-            if fresh && let Some(budget) = memory {
-                budget.pragmas().apply(&reader.conn)?;
+            // A reader the budget could not be applied to goes: the next read opens one and tries again.
+            if fresh
+                && let Some(budget) = memory
+                && let Err(e) = budget.pragmas().apply(&reader.conn)
+            {
+                owned.reader = None;
+                return Err(e);
             }
             let conn = &mut reader.conn;
 

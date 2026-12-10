@@ -88,7 +88,7 @@ pub struct GkInternalMsg(GkInternal);
 enum GkInternal {
     /// A control command of the crate's own (`CTL_PRUNE`, `CTL_CLOSE_SLOTS`).
     Control {
-        reply: Option<GkReplySender<Result<u64, GkSqliteErrorEnum>>>,
+        reply: Option<GkCounterReply>,
         cmd: u32,
     },
     /// A session begun by a future, which may be dropped before it is answered: the ticket settles who ends it.
@@ -96,7 +96,7 @@ enum GkInternal {
         caller: GkCallerId,
         behavior: TransactionBehavior,
         ticket: GkArc<GkBeginTicket>,
-        reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
+        reply: GkCounterReply,
     },
     /// Savepoints of a session whose guards were dropped unended: each is rolled back to and released, innermost
     /// first, before the message sent after this one. The first that fails stops the rest, as rusqlite's do.
@@ -112,7 +112,7 @@ impl GkInternalMsg {
         caller: GkCallerId,
         behavior: TransactionBehavior,
         ticket: GkArc<GkBeginTicket>,
-        reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
+        reply: GkCounterReply,
     ) -> Self {
         Self(GkInternal::BeginSession {
             caller,
@@ -188,8 +188,8 @@ impl GkBeginTicket {
 /// The column names of one result set, shared by its rows as `GkArc<GkColumnNames>`. A name of up to 24 bytes
 /// is held inline, so most result sets cost one allocation for their names, not one per column.
 pub struct GkColumnNames {
-    refs: GkCount,
     names: Box<[GkCompactStr]>,
+    refs: GkCount,
 }
 
 intrusive_refcount!(GkColumnNames);
@@ -229,8 +229,8 @@ pub struct GkSqliteRows {
 
 #[derive(Clone)]
 pub struct GkSqliteRowRecord {
-    pub column_names: GkArc<GkColumnNames>,
     pub values: SmallVec<[GkSqliteValue; 8]>,
+    pub column_names: GkArc<GkColumnNames>,
 }
 
 impl fmt::Debug for GkSqliteRowRecord {
@@ -254,7 +254,7 @@ type GkRowsReply = GkReplySender<Result<GkSqliteRows, GkSqliteErrorEnum>>;
 /// future that began it.
 type GkPendingSession = (
     u64,
-    GkReplySender<Result<u64, GkSqliteErrorEnum>>,
+    GkCounterReply,
     Instant,
     &'static str,
     Option<GkArc<GkBeginTicket>>,
@@ -310,7 +310,7 @@ enum GkJob {
     /// A statement that returns rows (`INSERT ... RETURNING`, a read inside a transaction, some `PRAGMA`s).
     Rows(GkSqliteReadCommand, GkRowsReply),
     /// A checkpoint, which cannot run inside a transaction.
-    Checkpoint(Option<GkReplySender<Result<u64, GkSqliteErrorEnum>>>),
+    Checkpoint(Option<GkCounterReply>),
     /// A closure on the writer's connection, outside any transaction but the caller's own.
     Connection(GkTransactionBody, GkCounterReply),
     /// A closure that only reads or changes settings of the connection: it runs at once, whatever transaction is open.
@@ -452,7 +452,7 @@ pub enum GkSqliteMsg {
         caller: GkCallerId,
         /// `IMMEDIATE` for `begin_session`.
         behavior: TransactionBehavior,
-        reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
+        reply: GkCounterReply,
     },
     /// Session write command execution
     SessionExecute {
@@ -484,7 +484,7 @@ pub enum GkSqliteMsg {
     Connection {
         caller: GkCallerId,
         closure: GkTransactionBody,
-        reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
+        reply: GkCounterReply,
         /// It only reads or changes settings of the connection (a registration, a limit, a counter): it runs at once,
         /// inside whatever transaction is open, and must touch no rows.
         setting: bool,
@@ -495,7 +495,7 @@ pub enum GkSqliteMsg {
     Control {
         cmd: u32,
         arg: u64,
-        reply: Option<GkReplySender<Result<u64, GkSqliteErrorEnum>>>,
+        reply: Option<GkCounterReply>,
     },
 }
 
@@ -606,6 +606,25 @@ impl GkWriterSeat {
         self.owner.store(SEAT_CLOSED, Ordering::Release);
         // SAFETY: from the contract, this thread holds the seat, and `SEAT_CLOSED` keeps callers out.
         drop(unsafe { (*self.writer.get()).take() });
+    }
+}
+
+/// Closes the seat when the writer thread unwinds while holding it. The state, with the reply senders of every write,
+/// session and job still waiting in it, is dropped there: their callers get `WriterDead` instead of waiting forever.
+struct GkSeatCloser<'a> {
+    seat: &'a GkWriterSeat,
+    /// The writer thread holds the seat (it is not lent).
+    held: bool,
+}
+
+impl Drop for GkSeatCloser<'_> {
+    fn drop(&mut self) {
+        // BRANCH: unwinding with the seat held (a normal exit closes it itself)
+        if self.held && std::thread::panicking() {
+            // SAFETY: the writer thread holds the seat (`held`), and no reference to the state is used after this:
+            // the loop that held one is unwinding.
+            unsafe { self.seat.close() };
+        }
     }
 }
 
@@ -1017,13 +1036,13 @@ struct GkWriter {
     /// Callers whose transaction ended without their asking, until they acknowledge it or their thread exits (its
     /// slot closes).
     aborted: Vec<(GkCallerId, GkArc<GkThreadSlot>)>,
+    /// Threads that exited while their transaction was held or lost: what they sent before exiting and is still
+    /// queued must not run on its own. Forgotten once the queue has been found empty, when nothing of theirs is left.
+    departed: Vec<GkCallerId>,
     batch_start: Instant,
     busy_timeout: Duration,
     /// A transaction or session unused this long is rolled back.
     idle_limit: Duration,
-    /// Threads that exited while their transaction was held or lost: what they sent before exiting and is still
-    /// queued must not run on its own. Forgotten once the queue has been found empty, when nothing of theirs is left.
-    departed: Vec<GkCallerId>,
     /// The slot of the thread holding the writer, to roll its transaction back as soon as the thread exits.
     lease_slot: Option<GkArc<GkThreadSlot>>,
     slots: GkArc<GkSlotRegistry>,
@@ -1161,11 +1180,7 @@ impl GkWriter {
     }
 
     /// Runs a closure on the connection and answers with the commit counter.
-    fn on_connection(
-        &mut self,
-        body: GkTransactionBody,
-        reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
-    ) {
+    fn on_connection(&mut self, body: GkTransactionBody, reply: GkCounterReply) {
         let mut result = run_body(body, &mut self.conn);
         if self.lease.is_none() {
             // BRANCH: a transaction the closure left open would carry over into the next batch: undo it
@@ -1645,7 +1660,7 @@ impl GkWriter {
     fn start_session(
         &mut self,
         id: u64,
-        reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
+        reply: GkCounterReply,
         begin: &'static str,
         ticket: Option<GkArc<GkBeginTicket>>,
     ) -> bool {
@@ -1688,12 +1703,7 @@ impl GkWriter {
         for name in names {
             let undone = ["ROLLBACK TO ", "RELEASE "]
                 .into_iter()
-                .try_for_each(|verb| {
-                    let mut sql = String::with_capacity(verb.len() + name.len() + 2);
-                    sql.push_str(verb);
-                    push_quoted_identifier(&mut sql, name);
-                    self.conn.execute_batch(&sql)
-                });
+                .try_for_each(|verb| self.conn.execute_batch(&savepoint_sql(verb, name)));
             // BRANCH: what was to be undone may stay: the whole session is rolled back, and its next message (its
             // commit, at the latest) fails with `TransactionAborted`
             if let Err(e) = undone {
@@ -1713,7 +1723,7 @@ impl GkWriter {
         &mut self,
         caller: GkCallerId,
         behavior: TransactionBehavior,
-        reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
+        reply: GkCounterReply,
         ticket: Option<GkArc<GkBeginTicket>>,
     ) {
         let begin = begin_sql(behavior);
@@ -1928,12 +1938,7 @@ impl GkWriter {
     }
 
     /// Runs a control command and replies.
-    fn control(
-        &mut self,
-        cmd: u32,
-        arg: u64,
-        reply: Option<GkReplySender<Result<u64, GkSqliteErrorEnum>>>,
-    ) {
+    fn control(&mut self, cmd: u32, arg: u64, reply: Option<GkCounterReply>) {
         let result = match cmd {
             CTL_COMMIT | CTL_SHUTDOWN => Ok(self.committed.load(Ordering::Acquire)),
             CTL_SET_AUTOCOMMIT => {
@@ -2086,6 +2091,7 @@ fn run_writer_loop(
     // SAFETY: this is the writer thread, and the seat is held from `new` on. The reference lives while this thread
     // holds the seat, and is replaced, not used, after each lend.
     let mut writer = unsafe { seat.install(state).as_mut() };
+    let mut closer = GkSeatCloser { seat, held: true };
 
     loop {
         // BRANCH: a transaction is open: what waits behind it is answered in time, and it is rolled back once idle,
@@ -2130,12 +2136,14 @@ fn run_writer_loop(
                         receiver.recv_timeout(writer.sleep_limit(used, Instant::now()))
                     }
                     // BRANCH: nothing to do: callers may run their statements themselves until a message comes
-                    (None, None) if writer.may_lend() && !closing => {
+                    (None, None) if writer.may_lend() => {
+                        closer.held = false;
                         seat.lend();
                         let received = receiver.recv();
                         // SAFETY: the writer thread, after `lend`; the seat is held again until the next lend, and
                         // `writer` is replaced here, its old value unused.
                         writer = unsafe { seat.reclaim().as_mut() };
+                        closer.held = true;
                         received
                     }
                     (None, None) => receiver.recv(),
@@ -2233,11 +2241,7 @@ fn run_writer_loop(
                     GkSavepointAction::RollbackTo(name) => ("ROLLBACK TO ", name),
                     GkSavepointAction::Release(name) => ("RELEASE ", name),
                 };
-                // One allocation, sized up front; the name's quotes are doubled as they are copied.
-                let mut sql = String::with_capacity(verb.len() + name.len() + 2);
-                sql.push_str(verb);
-                push_quoted_identifier(&mut sql, name);
-                Ok(writer.conn.execute_batch(&sql)?)
+                Ok(writer.conn.execute_batch(&savepoint_sql(verb, name))?)
             }),
             GkSqliteMsg::EndSession {
                 session_id,
@@ -2308,6 +2312,15 @@ fn run_writer_loop(
     }
     // SAFETY: the writer thread holds the seat (it reclaims it before every message), and `writer` is not used again.
     unsafe { seat.close() };
+}
+
+/// `verb` (`SAVEPOINT `, `ROLLBACK TO `, `RELEASE `) with the savepoint's name quoted. One allocation, sized up front;
+/// the name's quotes are doubled as they are copied.
+fn savepoint_sql(verb: &str, name: &str) -> String {
+    let mut sql = String::with_capacity(verb.len() + name.len() + 2);
+    sql.push_str(verb);
+    push_quoted_identifier(&mut sql, name);
+    sql
 }
 
 /// Transaction control inside a command would end the transaction wrapped around it.

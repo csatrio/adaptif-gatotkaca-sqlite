@@ -1,5 +1,3 @@
-#![allow(clippy::field_reassign_with_default)] // the tests tweak one field of a default configuration
-
 // ============================================================================
 // Import Definition
 // ============================================================================
@@ -219,8 +217,10 @@ fn test_06_non_autocommit_reader_isolation() {
     let db_path = create_temp_db_path("t06");
     let path_str = db_path.to_str().unwrap();
 
-    let mut config = GkSqliteConfig::default();
-    config.autocommit_mode = false;
+    let config = GkSqliteConfig {
+        autocommit_mode: false,
+        ..GkSqliteConfig::default()
+    };
     let db = GkSqliteDb::open(path_str, config).expect("open db in non-autocommit mode");
 
     db.execute(
@@ -292,7 +292,7 @@ fn test_07_reader_autocommit_invariant_after_error() {
     cleanup_temp_db(&db_path);
 }
 
-/// Test 8: WAL size bounded under sustained read+write loop.
+/// Test 8: WAL size bounded under a sustained write loop with checkpoints.
 #[test]
 fn test_08_wal_bounded_checkpoint_loop() {
     let db_path = create_temp_db_path("t08");
@@ -305,8 +305,9 @@ fn test_08_wal_bounded_checkpoint_loop() {
     )
     .expect("create table");
 
+    // About 8 MB written, four times the bound: without the checkpoints the WAL would hold all of it.
     let payload = vec![0u8; 1024]; // 1KB per row
-    for i in 0..500 {
+    for i in 0..8000 {
         db.execute(
             "INSERT INTO wal_stress (payload) VALUES (?1);",
             (GkSqliteValue::Blob(smallvec::SmallVec::from_slice(
@@ -323,14 +324,13 @@ fn test_08_wal_bounded_checkpoint_loop() {
     db.checkpoint().expect("final checkpoint");
 
     let wal_file = format!("{}-wal", path_str);
-    if let Ok(meta) = std::fs::metadata(wal_file) {
-        // WAL file should be small (bounded) after checkpointing
-        assert!(
-            meta.len() < 2 * 1024 * 1024,
-            "WAL file must be bounded, found {} bytes",
-            meta.len()
-        );
-    }
+    let meta = std::fs::metadata(wal_file).expect("the WAL file exists while the database is open");
+    // WAL file should be small (bounded) after checkpointing
+    assert!(
+        meta.len() < 2 * 1024 * 1024,
+        "WAL file must be bounded, found {} bytes",
+        meta.len()
+    );
 
     cleanup_temp_db(&db_path);
 }
@@ -466,8 +466,10 @@ fn test_13_non_autocommit_full_pipeline_verification() {
     let db_path = create_temp_db_path("t13");
     let path_str = db_path.to_str().unwrap();
 
-    let mut config = GkSqliteConfig::default();
-    config.autocommit_mode = false;
+    let config = GkSqliteConfig {
+        autocommit_mode: false,
+        ..GkSqliteConfig::default()
+    };
     let db = GkSqliteDb::open(path_str, config).expect("open db in non-autocommit mode");
 
     db.execute(

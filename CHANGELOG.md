@@ -9,6 +9,10 @@
 - `GkReadPool` has no bound of its own and no strategy for a full pool: `GkWhenFull` (`Wait`, `RunHere`), `try_spawn` and `spawn_waiting` are removed. `spawn_read` (from `GkDbAsyncRead`) is the one way in, and never waits: a read waits in the thread pool's queue for a free thread, never handed back or run on the calling thread. `GkReadPool::new(threads, queue_capacity)` / `with_options(threads, queue_capacity, options)`: the second argument is now the thread pool's `queue_capacity` (the room each spawning thread's queue starts with), not a bound per thread. The crate has no sleep or backoff loop of its own in the pool: waiting for work is the thread pool's, and construction waits on a channel for the threads' start hooks.
 
 ### Fixed
+- A thread's own memory budget (`set_thread_memory`, or the database's reader budget) that SQLite would not apply no longer leaves the reader running on the database's settings: the reader is closed with the error, and the next read opens one and applies the budget again.
+- A panic on the writer thread outside a transaction body no longer leaves callers waiting forever for writes, sessions or jobs it had taken: they get `WriterDead`.
+- `GkSqliteConfig` rejects `locking_mode = EXCLUSIVE` in `reader_pragmas`, as it does in `writer_pragmas`: a reader holding the file lock made the first write fail with a disk I/O error.
+- A long read-only statement (over 4 KiB, such as one with a large inlined `IN` list) is no longer kept in the per-thread routing cache, and the lowercase copy of a large SQL text made for the word search is freed after the search instead of kept for the thread's life.
 - A `GkSqliteDb` taken out of its handle by value (possible now through `GkArc::try_unwrap` and `GkArc::into_inner`) makes pooled reads and `transaction_async` fail with `InvalidInput` instead of making a handle from a pointer to memory the database no longer lives in.
 
 ### Changed

@@ -21,6 +21,19 @@ use std::{
     task::{Context, Poll},
 };
 
+/// Converts what a statement method was given, or the future of the error.
+macro_rules! statement_args {
+    ($params:expr) => {
+        match $params.into_params() {
+            Ok(params) => params,
+            // BRANCH: a parameter could not be converted
+            Err(e) => return GkSqliteFuture::ready(Err(e.into())),
+        }
+    };
+}
+
+pub(crate) use statement_args;
+
 // ============================================================================
 // Future Definition
 // ============================================================================
@@ -187,11 +200,7 @@ impl GkSqliteDb {
         params: impl GkParams,
     ) -> GkSqliteFuture<GkSqliteWriteOutcome> {
         let sql: GkSqlText = sql.into();
-        let params = match params.into_params() {
-            Ok(params) => params,
-            // BRANCH: a parameter could not be converted
-            Err(e) => return GkSqliteFuture::ready(Err(e.into())),
-        };
+        let params = statement_args!(params);
         let readonly = match self.classify_statement(&sql) {
             Ok(r) => r,
             // BRANCH: classification failed (bad SQL)
@@ -223,11 +232,7 @@ impl GkSqliteDb {
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
         let sql: GkSqlText = sql.into();
-        let params = match params.into_params() {
-            Ok(params) => params,
-            // BRANCH: a parameter could not be converted
-            Err(e) => return GkSqliteFuture::ready(Err(e.into())),
-        };
+        let params = statement_args!(params);
         // BRANCH: only read-only statements run on readers
         if let Err(e) = self.require_readonly(&sql) {
             return GkSqliteFuture::ready(Err(e));
@@ -247,11 +252,7 @@ impl GkSqliteDb {
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
     {
         let sql: GkSqlText = sql.into();
-        let params = match params.into_params() {
-            Ok(params) => params,
-            // BRANCH: a parameter could not be converted
-            Err(e) => return GkSqliteFuture::ready(Err(e.into())),
-        };
+        let params = statement_args!(params);
         // BRANCH: only read-only statements run on readers
         if let Err(e) = self.require_readonly(&sql) {
             return GkSqliteFuture::ready(Err(e));
@@ -267,11 +268,7 @@ impl GkSqliteDb {
         params: impl GkParams,
     ) -> GkSqliteFuture<Vec<GkSqliteRowRecord>> {
         let sql: GkSqlText = sql.into();
-        let params = match params.into_params() {
-            Ok(params) => params,
-            // BRANCH: a parameter could not be converted
-            Err(e) => return GkSqliteFuture::ready(Err(e.into())),
-        };
+        let params = statement_args!(params);
         let readonly = match self.classify_statement(&sql) {
             Ok(r) => r,
             // BRANCH: classification failed (bad SQL)
@@ -323,11 +320,8 @@ impl GkSqliteDb {
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
     {
         let sql: GkSqlText = sql.into();
-        match params.into_params() {
-            Ok(params) => self.pooled(pool, move |db| db.query_row(&sql, params, f)),
-            // BRANCH: a parameter could not be converted
-            Err(e) => GkSqliteFuture::ready(Err(e.into())),
-        }
+        let params = statement_args!(params);
+        self.pooled(pool, move |db| db.query_row(&sql, params, f))
     }
 
     /// [`query_map`](Self::query_map) on a thread `pool` chooses, as [`query_row_on`](Self::query_row_on).
@@ -344,11 +338,8 @@ impl GkSqliteDb {
         F: FnMut(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
     {
         let sql: GkSqlText = sql.into();
-        match params.into_params() {
-            Ok(params) => self.pooled(pool, move |db| db.query_map(&sql, params, f)),
-            // BRANCH: a parameter could not be converted
-            Err(e) => GkSqliteFuture::ready(Err(e.into())),
-        }
+        let params = statement_args!(params);
+        self.pooled(pool, move |db| db.query_map(&sql, params, f))
     }
 
     /// [`query_records`](Self::query_records) on a thread `pool` chooses, as [`query_row_on`](Self::query_row_on).
@@ -362,11 +353,8 @@ impl GkSqliteDb {
         P: GkDbAsyncRead,
     {
         let sql: GkSqlText = sql.into();
-        match params.into_params() {
-            Ok(params) => self.pooled(pool, move |db| db.query_records(&sql, params)),
-            // BRANCH: a parameter could not be converted
-            Err(e) => GkSqliteFuture::ready(Err(e.into())),
-        }
+        let params = statement_args!(params);
+        self.pooled(pool, move |db| db.query_records(&sql, params))
     }
 
     /// Hands `read` to `pool`, and returns the future it answers.

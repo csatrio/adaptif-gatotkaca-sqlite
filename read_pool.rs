@@ -1,5 +1,5 @@
 //! Reads on threads of the application's choosing: [`GkDbAsyncRead`], what a pool implements to take them, and
-//! [`GkReadPool`], a bounded pool on `adaptif-gatotkaca-threadpool`'s `GkThreadPool` that implements it.
+//! [`GkReadPool`], a fixed pool on `adaptif-gatotkaca-threadpool`'s `GkThreadPool` that implements it.
 //!
 //! `read` and the `*_async` reads run on the calling thread, each with its own read connection. On an async runtime
 //! that stalls a worker thread for the length of the read, and opens a connection on every thread that reads. The
@@ -116,9 +116,8 @@ impl GkReadJob {
 /// Where reads go to run: a thread pool, an async runtime's blocking pool, or both.
 ///
 /// `spawn_read` must run the job, on some thread, once, or drop it (its future then ends with
-/// [`GkSqliteErrorEnum::ReadNotRun`]). It may wait for room, as [`GkReadPool`] does. Each thread that runs jobs gets a
-/// read connection of each database it reads, kept until the thread exits or the database drops: long-lived threads
-/// keep them warm.
+/// [`GkSqliteErrorEnum::ReadNotRun`]). Each thread that runs jobs gets a read connection of each database it reads,
+/// kept until the thread exits or the database drops: long-lived threads keep them warm.
 ///
 /// [`GkReadPool`] implements it. Another pool is one method, as tokio's blocking threads:
 ///

@@ -399,6 +399,12 @@ impl GkSqliteConfig {
         self.reader_pragmas
             .validate()
             .map_err(|e| GkSqliteErrorEnum::InvalidInput(e.message()))?;
+        // BRANCH: an exclusive lock on a reader keeps the writer out (and, in WAL mode, fails its first write)
+        if self.reader_pragmas.locking_mode == Some(GkLockingMode::Exclusive) {
+            return Err(GkSqliteErrorEnum::InvalidInput(
+                "reader locking_mode EXCLUSIVE locks out the writer",
+            ));
+        }
         Ok(())
     }
 
