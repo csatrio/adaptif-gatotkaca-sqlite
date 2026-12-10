@@ -52,13 +52,13 @@ README; rules for working on the code belong here.
 - Tests and benchmarks use no `Mutex` either. Give each thread its own state instead of sharing it behind a lock.
 - The crate starts one `std::thread`, the writer, and no other of its own accord; reads run on the calling thread,
   or on a thread of the `GkDbAsyncRead` the caller hands them to. `GkReadPool` (`read_pool.rs`) is the one pool the
-  crate has: a fixed `GkThreadPool` (`adaptif-gatotkaca-threadpool`) the application asks for, bounded by an atomic
-  count of the reads it holds. A `GkThreadPool` handle is `!Sync` but cheap to clone, each clone with its own
+  crate has: a fixed `GkThreadPool` (`adaptif-gatotkaca-threadpool`) the application asks for, with no bound of its
+  own: a read waits in the thread pool's queue. A `GkThreadPool` handle is `!Sync` but cheap to clone, each clone with its own
   queue lane: a spawning thread clones its own once per pool (from the pool's root handle, taken with a
   compare-exchange for that clone) and keeps it in a thread-local keyed by pool id, swept when a pool drops
-  (`sweep_closed`, `read_pool.rs`). A full `GkReadPool` waits for room, always: it never hands a read back or runs it
-  elsewhere (the owner's decision: callers wait for the executor). That wait is the one blocking wait reachable from
-  the async API. A plain synchronous
+  (`sweep_closed`, `read_pool.rs`). A read handed to `GkReadPool` waits for the executor, always: it is never handed back
+  or run elsewhere (the owner's decision). Waiting belongs to the channel and the thread pool, tuned through their
+  builder options: don't add sleep, snooze or backoff loops of the crate's own around them. A plain synchronous
   write may run on the calling thread too, through the writer's seat (`GkWriterSeat` in `writer.rs`): only the thread
   holding the seat touches the writer's state; the writer lends it only while it sleeps with no transaction, session,
   batch or queued work, in autocommit mode, and reclaims it before each message; a caller backs off while anything is

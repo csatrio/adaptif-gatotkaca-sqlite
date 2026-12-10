@@ -1847,22 +1847,28 @@ mod pooled_reads {
     }
 
     #[test]
-    fn a_full_pool_waits_for_room() {
+    fn a_read_waits_in_the_queue_while_every_thread_is_busy() {
         let (_dir, db) = open_seeded();
-        let waiting = pool(1, 0);
-        let (release, _) = occupy(&db, &waiting);
+        let pool = pool(1, 2);
+        let (release, _) = occupy(&db, &pool);
         let db_ref: &GkSqliteDb = &db;
         thread::scope(|scope| {
             scope.spawn(move || {
                 thread::sleep(Duration::from_millis(100));
                 release.send(()).unwrap();
             });
+            // Handing the read over does not wait; its future does.
             let started = std::time::Instant::now();
-            let name = block_on(db_ref.read_on(&waiting, |_| Ok(thread_name()))).unwrap();
+            let read = db_ref.read_on(&pool, |_| Ok(thread_name()));
+            assert!(
+                started.elapsed() < Duration::from_millis(50),
+                "the hand-over waited"
+            );
+            let name = block_on(read).unwrap();
             assert!(name.starts_with("gk-read-"));
             assert!(
                 started.elapsed() >= Duration::from_millis(50),
-                "it waited for room"
+                "it ran before the thread was free"
             );
         });
     }
@@ -1870,7 +1876,7 @@ mod pooled_reads {
     #[test]
     fn a_waiting_read_takes_whichever_thread_frees_first() {
         let (_dir, db) = open_seeded();
-        let pool = pool(2, 0);
+        let pool = pool(2, 2);
         let (release_a, _) = occupy(&db, &pool);
         let (release_b, _) = occupy(&db, &pool);
         let db_ref: &GkSqliteDb = &db;
@@ -1974,21 +1980,8 @@ mod pooled_reads {
         assert_eq!(block_on(read).unwrap(), 5);
     }
 
-    /// Waits until the pool holds no read: a read answers its future before it gives its place back.
-    fn wait_until_empty(pool: &GkReadPool) {
-        let deadline = std::time::Instant::now() + LIMIT;
-        while pool.in_flight() != 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the pool still holds {} reads",
-                pool.in_flight()
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-
     #[test]
-    fn reads_from_many_threads_all_run_and_the_pool_gives_every_place_back() {
+    fn reads_from_many_threads_all_run() {
         const THREADS: usize = 8;
         const READS: usize = 200;
         let (_dir, db) = open_seeded();
@@ -2017,37 +2010,6 @@ mod pooled_reads {
             }
         });
         assert_eq!(ran.load(Ordering::Relaxed), THREADS * READS);
-        wait_until_empty(&pool);
-    }
-
-    #[test]
-    fn the_pool_holds_no_more_reads_than_its_bound() {
-        let (_dir, db) = open_seeded();
-        // One thread, one queued: two reads at most.
-        let pool = pool(1, 1);
-        let (release, _) = occupy(&db, &pool);
-        let queued = db.read_on(&pool, |_| Ok(thread_name()));
-        assert_eq!(pool.in_flight(), 2);
-        // A third waits in `spawn_read` until one of the two ends.
-        let spawned = std::sync::atomic::AtomicBool::new(false);
-        let (db_ref, pool_ref, spawned_ref) = (&*db, &pool, &spawned);
-        thread::scope(|scope| {
-            let third = scope.spawn(move || {
-                let read = db_ref.read_on(pool_ref, |_| Ok(thread_name()));
-                spawned_ref.store(true, Ordering::Release);
-                block_on(read)
-            });
-            thread::sleep(Duration::from_millis(100));
-            assert!(
-                !spawned_ref.load(Ordering::Acquire),
-                "the third read was taken past the bound"
-            );
-            assert_eq!(pool_ref.in_flight(), 2);
-            release.send(()).unwrap();
-            assert!(third.join().unwrap().unwrap().starts_with("gk-read-"));
-        });
-        assert!(block_on(queued).unwrap().starts_with("gk-read-"));
-        wait_until_empty(&pool);
     }
 
     #[test]
@@ -2075,23 +2037,25 @@ mod pooled_reads {
             1
         );
         drop(owned);
-        assert_eq!(pool.in_flight(), 0);
     }
 
     #[test]
-    fn a_waiting_spawn_refuses_to_block_a_task_that_forbids_it() {
+    fn a_busy_pool_does_not_block_a_task_that_forbids_blocking() {
         let (_dir, db) = open_seeded();
-        let pool = pool(1, 0);
+        let pool = pool(1, 2);
         let (release, _) = occupy(&db, &pool);
         let db_ref: &GkSqliteDb = &db;
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
-                db_ref.read_on(&pool, |_| Ok(())).await
-            }))
-        }));
-        assert!(panicked.is_err(), "a full pool would have blocked the task");
-        release.send(()).unwrap();
-        wait_until_empty(&pool);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                release.send(()).unwrap();
+            });
+            // The task hands the read over and awaits it: no blocking call, so no panic.
+            let read = block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
+                db_ref.read_on(&pool, |_| Ok(thread_name())).await
+            }));
+            assert!(read.unwrap().starts_with("gk-read-"));
+        });
     }
 }
 
