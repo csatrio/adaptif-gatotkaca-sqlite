@@ -13,20 +13,18 @@
 // Import Definition
 // ============================================================================
 
-use crate::SqliteFastU64Map;
 use crate::{
     GkPanicError, GkSqliteDb, erased::erased_closure, error::GkSqliteErrorEnum,
     refcount::intrusive_refcount, reply::GkReplySender, thread_options::GkThreadOptions,
 };
 use adaptif_gatotkaca_threadpool::{GkArc, GkCount, GkThreadPool};
 use std::{
-    cell::{Cell, RefCell, UnsafeCell},
-    collections::hash_map::Entry,
+    cell::Cell,
     fmt, io,
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -151,93 +149,55 @@ impl<P: GkDbAsyncRead> GkDbAsyncRead for &P {
 thread_local! {
     /// The index a pool thread's hooks are given, set by its start hook.
     static READ_THREAD_INDEX: Cell<usize> = const { Cell::new(0) };
-    /// This thread's handle of each pool it spawned reads into, by pool id.
-    static HANDLES: RefCell<SqliteFastU64Map<GkTlsPoolHandle>> = RefCell::new(SqliteFastU64Map::new());
-    /// The count of dropped pools when this thread last swept its handles.
-    static SWEPT: Cell<u64> = const { Cell::new(0) };
+    /// This thread's own handle of the last pool it spawned into, with its own queue lane.
+    static SPAWNER: Cell<Option<GkTlsPoolHandle>> = const { Cell::new(None) };
 }
-
-static POOL_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Pools dropped, ever: a thread that sees it change frees its handles of dropped pools.
-static CLOSED_POOLS: AtomicU64 = AtomicU64::new(0);
 
 /// What the pool shares with its start hook and with the threads' handles of it.
 struct GkReadPoolLoad {
     /// The next thread index the start hook hands out.
     next_index: AtomicUsize,
-    /// The key of the threads' handles of this pool.
-    id: u64,
     refs: GkCount,
-    /// The pool was dropped: the threads' handles of it are swept.
+    /// The pool was dropped: a thread's handle of it is freed at the thread's next use of the crate.
     closed: AtomicBool,
 }
 
 intrusive_refcount!(GkReadPoolLoad);
 
-/// One thread's clone of one pool's handle, with its own queue lane.
+/// One thread's clone of one pool's handle.
 struct GkTlsPoolHandle {
     pool: GkThreadPool,
-    /// Says when the pool was dropped.
+    /// Which pool it is, and whether it was dropped.
     load: GkArc<GkReadPoolLoad>,
 }
 
-/// Moves this thread's handles of dropped pools into `dead`, if a pool was dropped since it last looked. They drop
-/// after the map's borrow: a handle's drop releases its lane, and may drop what a shut-down pool still held.
-#[inline]
-fn sweep_closed(map: &mut SqliteFastU64Map<GkTlsPoolHandle>, dead: &mut Vec<GkTlsPoolHandle>) {
-    let closed = CLOSED_POOLS.load(Ordering::Acquire);
-    // BRANCH: no pool dropped since the last look (the usual case: one load, one compare)
-    if SWEPT.try_with(Cell::get).is_ok_and(|swept| swept == closed) {
-        return;
-    }
-    // `Err`: the thread is exiting; its map goes with it.
-    let _ = SWEPT.try_with(|swept| swept.set(closed));
-    dead.extend(
-        map.extract_if(|_, entry| entry.load.closed.load(Ordering::Acquire))
-            .map(|(_, entry)| entry),
-    );
-}
-
-/// Frees this thread's handles of read pools dropped since it last looked. The database calls it on every read, so a
-/// thread that no longer spawns reads gives them back too.
+/// Frees this thread's handle if its pool was dropped. The database calls it on every read, so a thread that no
+/// longer spawns reads gives it back too.
 #[inline]
 pub(crate) fn sweep_thread_pool_handles() {
-    let mut dead: Vec<GkTlsPoolHandle> = Vec::new();
-    // `Err`: the thread is exiting, and its handles drop with its locals.
-    let _ = HANDLES.try_with(|cell| {
-        if let Ok(mut map) = cell.try_borrow_mut() {
-            sweep_closed(&mut map, &mut dead);
-        }
-    });
-    drop(dead);
+    // `Err`: the thread is exiting, and its handle drops with its locals.
+    let stale = SPAWNER
+        .try_with(|cell| match cell.take() {
+            Some(mine) if !mine.load.closed.load(Ordering::Acquire) => {
+                cell.set(Some(mine));
+                None
+            }
+            stale => stale,
+        })
+        .ok()
+        .flatten();
+    drop(stale);
 }
 
-/// The pool's own handle, which threads clone theirs from.
-///
-/// `GkThreadPool` is `Send` but not `Sync`: a handle has its own queue lane, which one thread at a time pushes to. So
-/// each spawning thread clones its own handle, once, and keeps it in `HANDLES`; this one is taken with a
-/// compare-exchange for that clone, and for a spawn only where the thread cannot keep a handle (its locals are gone,
-/// or the spawn re-entered one of its own).
-struct GkRootHandle {
-    /// Reached only by the thread that set `taken` (see the `Sync` impl).
-    pool: UnsafeCell<GkThreadPool>,
-    taken: AtomicBool,
-}
+/// The pool's own handle, which every spawning thread clones its own from. It is only cloned, never spawned on.
+struct GkRootHandle(GkThreadPool);
 
-// SAFETY: `pool` is reached only through `GkReadPool::with_root`, by the one thread whose compare-exchange set `taken`
-// from `false` to `true` (Acquire), until it stores `false` again (Release); or through `&mut` in the pool's drop. So
-// no two threads use the handle at once, which is all its `!Sync` asks. The handle itself is `Send`.
+// SAFETY: `GkThreadPool` is `Send`; it is `!Sync` because of its queue lane, which `spawn` sets up and pushes to. Shared,
+// this handle is only ever cloned (`GkReadPool::spawn`), and in adaptif-gatotkaca-threadpool 0.1.0 `clone` touches
+// atomics alone (the handle count and the `GkArc` of the pool), never the lane: so any number of threads may clone it at
+// once. Its other use, `shutdown_timeout`, is through `&mut` in the pool's drop. The test
+// `many_threads_clone_the_root_at_once` fails if a threadpool upgrade breaks that.
 unsafe impl Sync for GkRootHandle {}
-
-/// Gives the root handle back, also when its use unwinds.
-struct GkRootRelease<'a>(&'a AtomicBool);
-
-impl Drop for GkRootRelease<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
 
 /// A pool of threads for reads, the default [`GkDbAsyncRead`], on `adaptif-gatotkaca-threadpool`'s `GkThreadPool`: a
 /// fixed set of threads that take reads from per-producer lock-free rings.
@@ -250,7 +210,6 @@ impl Drop for GkRootRelease<'_> {
 /// took, then waits for them to exit; the threads' read connections close as they do. (Dropped by a read on one of its
 /// own threads, it does not wait: the threads finish and exit after the drop returns.)
 pub struct GkReadPool {
-    /// The handle each spawning thread clones its own from.
     root: GkRootHandle,
     load: GkArc<GkReadPoolLoad>,
     threads: usize,
@@ -284,7 +243,6 @@ impl GkReadPool {
         let threads = threads.get();
         let load = GkReadPoolLoad {
             next_index: AtomicUsize::new(0),
-            id: POOL_ID.fetch_add(1, Ordering::Relaxed),
             refs: GkCount::new(),
             closed: AtomicBool::new(false),
         }
@@ -335,10 +293,7 @@ impl GkReadPool {
             ));
         }
         Ok(Self {
-            root: GkRootHandle {
-                pool: UnsafeCell::new(pool),
-                taken: AtomicBool::new(false),
-            },
+            root: GkRootHandle(pool),
             load,
             threads,
         })
@@ -349,75 +304,43 @@ impl GkReadPool {
         self.threads
     }
 
-    /// Runs `f` with the calling thread's own handle of the thread pool, cloned from the root on its first spawn.
-    fn with_handle<R>(&self, f: impl FnOnce(&GkThreadPool) -> R) -> R {
-        let mut f = Some(f);
-        let mut done = None;
-        let mut dead: Vec<GkTlsPoolHandle> = Vec::new();
-        // `Err`: the thread is exiting, and has no locals left to keep a handle in: the root below.
-        let _ = HANDLES.try_with(|cell| {
-            // BRANCH: the map is borrowed already (a spawn re-entered from inside a spawn on this thread)
-            let Ok(mut map) = cell.try_borrow_mut() else {
-                return;
-            };
-            // Handles of dropped pools go first, on every thread that spawns.
-            sweep_closed(&mut map, &mut dead);
-            let entry = match map.entry(self.load.id) {
-                // BRANCH: this thread has its handle already (the hot path)
-                Entry::Occupied(entry) => entry.into_mut(),
-                // BRANCH: its first spawn into this pool: a clone of its own, with a lane of its own. It cannot be
-                // dropped meanwhile (it is borrowed), so it is not swept before this thread's next look.
-                Entry::Vacant(entry) => entry.insert(GkTlsPoolHandle {
-                    pool: self.with_root(GkThreadPool::clone),
+    /// Queues `task` on the calling thread's own handle of the pool, cloned from the root on its first spawn.
+    fn spawn(&self, task: impl FnOnce() + Send + 'static) {
+        // `Err` (the thread is exiting) or empty (its first spawn, or one re-entered inside a spawn): a clone.
+        let mine = SPAWNER.try_with(Cell::take).ok().flatten();
+        let (mine, other) = match mine {
+            // BRANCH: this thread's handle of this pool (the hot path)
+            Some(mine) if GkArc::ptr_eq(&mine.load, &self.load) => (mine, None),
+            other => (
+                GkTlsPoolHandle {
+                    pool: self.root.0.clone(),
                     load: self.load.clone(),
-                }),
-            };
-            if let Some(f) = f.take() {
-                done = Some(f(&entry.pool));
-            }
-        });
-        // The borrow is over: dropped handles may drop what their pools still held.
-        drop(dead);
-        match (done, f) {
-            (Some(done), _) => done,
-            // BRANCH: no handle of its own: the root, for this one call
-            (None, Some(f)) => self.with_root(f),
-            // `f` is taken only where `done` is set.
-            (None, None) => unreachable!("the spawn ran without a result"),
-        }
-    }
-
-    /// Runs `f` with the root handle, which no other thread uses meanwhile.
-    fn with_root<R>(&self, f: impl FnOnce(&GkThreadPool) -> R) -> R {
-        // Another thread holds it only for one `clone` (a count and a struct): spun for, never slept on.
-        while self
-            .root
-            .taken
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            std::hint::spin_loop();
-        }
-        let _release = GkRootRelease(&self.root.taken);
-        // SAFETY: the compare-exchange made this thread the root's only user until `_release` drops (see the `Sync`
-        // impl of `GkRootHandle`).
-        f(unsafe { &*self.root.pool.get() })
+                },
+                other,
+            ),
+        };
+        // Mandatory: a read the pool took runs even when the pool is dropped before it starts. The join handle is
+        // dropped at once, which detaches the task: the read answers its own future.
+        drop(mine.pool.spawn_mandatory(task));
+        // `Err`: the thread is exiting, and the handle drops here. `displaced`: one a re-entered spawn put there.
+        let displaced = SPAWNER
+            .try_with(move |cell| cell.replace(Some(mine)))
+            .ok()
+            .flatten();
+        // A handle of another pool goes: a thread keeps one handle.
+        drop((other, displaced));
     }
 }
 
 impl GkDbAsyncRead for GkReadPool {
     /// Queues the read on the calling thread's own lane of the pool, without waiting.
     fn spawn_read(&self, job: GkReadJob) {
-        self.with_handle(|pool| {
-            // Mandatory: a read the pool took runs even when the pool is dropped before it starts. The handle is
-            // dropped at once, which detaches the task: the read answers its own future.
-            drop(pool.spawn_mandatory(move || {
-                // A read's own panic is caught inside `run`; this one is from dropping what it held (a hook in a
-                // database that closed there). The thread pool would catch it too, into a handle nobody reads.
-                if catch_unwind(AssertUnwindSafe(|| job.run())).is_err() {
-                    log::error!("a read pool thread caught a panic after a read");
-                }
-            }));
+        self.spawn(move || {
+            // A read's own panic is caught inside `run`; this one is from dropping what it held (a hook in a database
+            // that closed there). The thread pool would catch it too, into a handle nobody reads.
+            if catch_unwind(AssertUnwindSafe(|| job.run())).is_err() {
+                log::error!("a read pool thread caught a panic after a read");
+            }
         });
     }
 }
@@ -432,25 +355,14 @@ impl fmt::Debug for GkReadPool {
 
 impl Drop for GkReadPool {
     fn drop(&mut self) {
-        // Every read was spawned mandatory, so the threads run what is queued, then exit, each after its stop hook;
-        // this waits for all of that. `false`: called on one of the pool's own threads (a read held the last owner of
-        // the pool), which cannot wait for itself; the threads finish and exit after this returns.
-        self.root.pool.get_mut().shutdown_timeout(Duration::MAX);
-        // Other threads free their handles at their next spawn or read (`sweep_closed`); this one at once. The flag
-        // before the count: a thread that sees the count sees the flag.
+        // The threads' handles keep the thread pool's count up, so this shuts it down itself. Every read was spawned
+        // mandatory, so the threads run what is queued, then exit, each after its stop hook; this waits for all of
+        // that. `false`: called on one of the pool's own threads (a read held the last owner of the pool), which
+        // cannot wait for itself; the threads finish and exit after this returns.
+        self.root.0.shutdown_timeout(Duration::MAX);
+        // Other threads free their handles at their next spawn or read; this one at once.
         self.load.closed.store(true, Ordering::Release);
-        CLOSED_POOLS.fetch_add(1, Ordering::Release);
-        let id = self.load.id;
-        let own = HANDLES
-            .try_with(|cell| {
-                cell.try_borrow_mut()
-                    .ok()
-                    .and_then(|mut map| map.remove(&id))
-            })
-            .ok()
-            .flatten();
-        // Dropped after the borrow ended.
-        drop(own);
+        sweep_thread_pool_handles();
     }
 }
 
@@ -463,9 +375,14 @@ mod tests {
     use super::*;
     use std::thread;
 
-    /// Whether this thread holds a handle of the pool `id`.
-    fn holds_handle(id: u64) -> bool {
-        HANDLES.with(|cell| cell.borrow().contains_key(&id))
+    /// Which pool this thread holds a handle of, if any.
+    fn held() -> Option<*const GkReadPoolLoad> {
+        SPAWNER.with(|cell| {
+            let mine = cell.take();
+            let held = mine.as_ref().map(|mine| GkArc::as_ptr(&mine.load));
+            cell.set(mine);
+            held
+        })
     }
 
     fn pool() -> GkReadPool {
@@ -473,41 +390,68 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_keeps_one_handle_per_pool_and_frees_it_when_the_pool_drops() {
+    fn a_thread_keeps_one_handle_and_frees_it_when_its_pool_drops() {
         let first = pool();
-        let id = first.load.id;
-        first.with_handle(|_| ());
-        first.with_handle(|_| ());
-        assert!(holds_handle(id));
-        assert_eq!(HANDLES.with(|cell| cell.borrow().len()), 1);
+        let first_load = GkArc::as_ptr(&first.load);
+        first.spawn(|| ());
+        first.spawn(|| ());
+        assert_eq!(held(), Some(first_load));
         // The thread that drops the pool frees its own handle at once.
         drop(first);
-        assert!(!holds_handle(id));
+        assert_eq!(held(), None);
 
-        // Another thread's handle goes at its next spawn into any pool, or its next sweep. The pools travel between
-        // the threads, so that this one drops them while the other holds handles of them.
+        // Another thread's handle goes at its next spawn into another pool, or its next read. The pools travel
+        // between the threads, so that this one drops them while the other holds handles of them.
         let (give_back, given_back) = mpsc::channel::<GkReadPool>();
         let (dropped, was_dropped) = mpsc::channel::<()>();
         let (second, third) = (pool(), pool());
-        let (second_id, third_id) = (second.load.id, third.load.id);
+        // Addresses, to compare on the other thread.
+        let second_load = GkArc::as_ptr(&second.load) as usize;
+        let third_load = GkArc::as_ptr(&third.load) as usize;
         let other = thread::spawn(move || {
-            second.with_handle(|_| ());
+            let held = || held().map(|load| load as usize);
+            second.spawn(|| ());
             give_back.send(second).unwrap();
             was_dropped.recv().unwrap();
-            assert!(holds_handle(second_id), "kept until this thread looks");
-            third.with_handle(|_| ());
-            assert!(!holds_handle(second_id), "freed at the next spawn");
-            assert!(holds_handle(third_id));
+            assert_eq!(held(), Some(second_load), "kept until this thread looks");
+            third.spawn(|| ());
+            assert_eq!(held(), Some(third_load), "replaced at the next spawn");
             give_back.send(third).unwrap();
             // The next one, by a sweep on its own (a thread that only reads).
             was_dropped.recv().unwrap();
             sweep_thread_pool_handles();
-            assert!(!holds_handle(third_id), "freed at the next sweep");
+            assert_eq!(held(), None, "freed at the next sweep");
         });
         for _ in 0..2 {
             drop(given_back.recv().unwrap());
             dropped.send(()).unwrap();
         }
         other.join().unwrap();
+    }
+
+    #[test]
+    fn many_threads_clone_the_root_at_once() {
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        const THREADS: usize = 8;
+        const SPAWNS: usize = 2_000;
+        let pool = GkReadPool::new(NonZeroUsize::new(2).unwrap(), 2).unwrap();
+        thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    // Clones of the root, all threads at once; then spawns, each on the thread's own clone.
+                    for _ in 0..SPAWNS {
+                        drop(pool.root.0.clone());
+                    }
+                    for _ in 0..SPAWNS {
+                        pool.spawn(|| {
+                            RAN.fetch_add(1, Ordering::Relaxed);
+                        });
+                    }
+                });
+            }
+        });
+        // The drop runs every queued read, then waits for the threads.
+        drop(pool);
+        assert_eq!(RAN.load(Ordering::Relaxed), THREADS * SPAWNS);
     }
 }

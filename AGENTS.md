@@ -54,9 +54,10 @@ README; rules for working on the code belong here.
   or on a thread of the `GkDbAsyncRead` the caller hands them to. `GkReadPool` (`read_pool.rs`) is the one pool the
   crate has: a fixed `GkThreadPool` (`adaptif-gatotkaca-threadpool`) the application asks for, with no bound of its
   own: a read waits in the thread pool's queue. A `GkThreadPool` handle is `!Sync` but cheap to clone, each clone with its own
-  queue lane: a spawning thread clones its own once per pool (from the pool's root handle, taken with a
-  compare-exchange for that clone) and keeps it in a thread-local keyed by pool id, swept when a pool drops
-  (`sweep_closed`, `read_pool.rs`). A read handed to `GkReadPool` waits for the executor, always: it is never handed back
+  queue lane: a spawning thread clones its own from the pool's root handle (a plain `clone`, no lock: the root is
+  only ever cloned, never spawned on) and keeps it in one thread-local cell, freed when the thread exits, when it
+  spawns into another pool, or at its next read after the pool drops (`sweep_thread_pool_handles`, `read_pool.rs`).
+  Don't add a lock, a compare-exchange or a spin around that clone, or a map of handles. A read handed to `GkReadPool` waits for the executor, always: it is never handed back
   or run elsewhere (the owner's decision). Waiting belongs to the channel and the thread pool, tuned through their
   builder options: don't add sleep, snooze or backoff loops of the crate's own around them. A plain synchronous
   write may run on the calling thread too, through the writer's seat (`GkWriterSeat` in `writer.rs`): only the thread
