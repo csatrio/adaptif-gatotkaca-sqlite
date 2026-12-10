@@ -413,7 +413,9 @@ On an async runtime, a read on the calling thread stalls that worker thread for 
 
 A pool is anything that implements `GkDbAsyncRead`: one method, `spawn_read(&self, read)`, which takes a `FnOnce() -> R` when it is called, runs it once on a thread of its choosing (or drops it), and returns a future of `Option<R>`: `None` ends the read with `GkSqliteErrorEnum::ReadNotRun`. With tokio that is `let task = tokio::task::spawn_blocking(read); async move { task.await.ok() }`.
 
-The default is `GkReadPool`, a fixed set of threads of `adaptif-gatotkaca-threadpool`'s `GkThreadPool` (lock-free per-producer rings; any free thread takes the next read). Handing a read over never waits: the read waits in the pool's queue for a free thread, and you await its future. It never hands a read back or runs it elsewhere. The second argument of `new` is the room each spawning thread's queue starts with (the thread pool's `queue_capacity`); a burst beyond it doubles that queue, which keeps its largest size until the pool drops.
+`GkReadPool` is the ready-made one. `GkReadPool::new(threads, queue_capacity)` (or `with_options`) builds its own thread pool; `GkReadPool::from_threadpool(pool)` reads on a `GkThreadPool` you already have, and `get_threadpool()` hands it out, so other blocking work can share the threads. Dropping a `GkReadPool` shuts down only a thread pool it built itself (for every clone of it): to keep one past the read pool, create it yourself and pass it in.
+
+Its own pool is a fixed set of threads of `adaptif-gatotkaca-threadpool`'s `GkThreadPool` (lock-free per-producer rings; any free thread takes the next read). Handing a read over never waits: the read waits in the pool's queue for a free thread, and you await its future. It never hands a read back or runs it elsewhere. The second argument of `new` is the room each spawning thread's queue starts with (the thread pool's `queue_capacity`); a burst beyond it doubles that queue, which keeps its largest size until the pool drops.
 
 ```rust
 use adaptif_gatotkaca_sqlite::GkReadPool;
@@ -429,7 +431,7 @@ let n: i64 = db.query_row_on(&reads, "SELECT COUNT(*) FROM users", (), |r| r.get
 - The `*_on` methods return an `impl Future + Send + 'static`, not a `GkSqliteFuture`: it is not `Unpin` (pin it to poll it by hand), and polling it after it finished panics. Dropping it does not take the read back.
 - A statement that writes (`INSERT ... RETURNING`) goes to the writer from the pool's thread, and does not change the calling thread's `last_insert_rowid` or `changes`.
 - A panic in the read becomes `Panic(GkPanicError::POOLED_READ)`; the thread goes on.
-- Dropping a `GkReadPool` runs every read it took, then waits for its threads to exit. `GkReadPool::with_options` takes `GkThreadOptions` (name prefix and stack size; threads are named `{prefix}-{n}`). An idle pool thread looks for its next read for a moment (20 µs, 5 µs on Apple, not at all on one CPU) before it sleeps; `GkSpinOptions` does not change that.
+- Dropping a `GkReadPool` that built its threads runs every read it took, then waits for its threads to exit. `GkReadPool::with_options` takes `GkThreadOptions` (name prefix and stack size; threads are named `{prefix}-{n}`). An idle pool thread looks for its next read for a moment (20 µs, 5 µs on Apple, not at all on one CPU) before it sleeps; `GkSpinOptions` does not change that.
 - Inside a task wrapped by `adaptif_gatotkaca_utils::gk_forbid_blocking`, `GkReplyReceiver::wait` panics instead of blocking when its value is not there yet; handing a read to a `GkReadPool` never blocks.
 
 ### Transactions in async code

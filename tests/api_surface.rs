@@ -146,6 +146,11 @@ fn async_guards_and_pooled_reads_resolve_and_are_send() {
     let _ = begin;
     let new: fn(std::num::NonZeroUsize, usize) -> std::io::Result<GkReadPool> = GkReadPool::new;
     let _ = new;
+    let shared: fn(adaptif_gatotkaca_sqlite::GkThreadPool) -> GkReadPool =
+        GkReadPool::from_threadpool;
+    let get: fn(&GkReadPool) -> &adaptif_gatotkaca_sqlite::GkThreadPool =
+        GkReadPool::get_threadpool;
+    let _ = (shared, get);
     let db = GkSqliteDb::open(":memory:", GkSqliteConfig::default()).unwrap();
     let read = db.read_on(&GkInline, |conn| {
         Ok(conn.query_row("SELECT 7", [], |r| r.get::<_, i64>(0))?)

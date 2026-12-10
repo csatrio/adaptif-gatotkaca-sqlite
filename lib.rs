@@ -26,6 +26,7 @@ mod transaction_api;
 mod u64map;
 pub mod writer;
 
+pub use adaptif_gatotkaca_threadpool::GkThreadPool;
 pub use adaptif_gatotkaca_threadpool::{GkArc, GkCount, Intrusive};
 pub use async_api::GkSqliteFuture;
 pub use async_transaction::{

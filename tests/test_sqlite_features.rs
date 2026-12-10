@@ -1757,7 +1757,7 @@ fn a_batch_whose_commit_fails_reports_sqlites_message() {
 
 mod pooled_reads {
     use super::*;
-    use adaptif_gatotkaca_sqlite::{GkDbAsyncRead, GkReadPool};
+    use adaptif_gatotkaca_sqlite::{GkDbAsyncRead, GkReadPool, GkThreadPool};
     use std::num::NonZeroUsize;
 
     fn pool(threads: usize, queue: usize) -> GkReadPool {
@@ -1912,6 +1912,37 @@ mod pooled_reads {
         for read in reads {
             assert_eq!(block_on(read).unwrap(), 1);
         }
+    }
+
+    #[test]
+    fn a_thread_pool_given_to_the_read_pool_outlives_it() {
+        let (_dir, db) = open_seeded();
+        let shared = GkThreadPool::new(1);
+        let reads = GkReadPool::from_threadpool(shared.clone());
+        // Other work of the application's, on the same threads.
+        let thread = block_on(reads.get_threadpool().spawn(|| thread::current().id())).unwrap();
+        let read = db.read_on(&reads, |_| Ok(thread::current().id()));
+        drop(reads);
+        assert_eq!(block_on(read).unwrap(), thread);
+        assert_eq!(block_on(shared.spawn(|| 7)).unwrap(), 7, "still running");
+
+        // Shut down by the application: a read handed over afterwards is not run.
+        let reads = GkReadPool::from_threadpool(shared.clone());
+        shared.shutdown_timeout(Duration::MAX);
+        let read = block_on(db.read_on(&reads, |_| Ok(())));
+        assert!(
+            matches!(read, Err(GkSqliteErrorEnum::ReadNotRun)),
+            "{read:?}"
+        );
+    }
+
+    #[test]
+    fn dropping_a_read_pool_that_made_its_threads_shuts_them_down() {
+        let reads = pool(2, 4);
+        assert_eq!(reads.threads(), 2);
+        let shared = reads.get_threadpool().clone();
+        drop(reads);
+        assert_eq!(shared.stats().threads, 0);
     }
 
     #[test]

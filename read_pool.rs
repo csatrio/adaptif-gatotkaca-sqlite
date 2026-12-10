@@ -1,5 +1,5 @@
 //! Reads on threads of the application's choosing: [`GkDbAsyncRead`], what a pool implements to take them, and
-//! [`GkReadPool`], a fixed pool on `adaptif-gatotkaca-threadpool`'s `GkThreadPool` that implements it.
+//! [`GkReadPool`], the implementation on `adaptif-gatotkaca-threadpool`'s `GkThreadPool`.
 //!
 //! `read` and the `*_async` reads run on the calling thread, each with its own read connection. On an async runtime
 //! that stalls a worker thread for the length of the read, and opens a connection on every thread that reads. The
@@ -64,22 +64,39 @@ impl<P: GkDbAsyncRead> GkDbAsyncRead for &P {
 // Pool Definition
 // ============================================================================
 
-/// A pool of threads for reads, the default [`GkDbAsyncRead`], on `adaptif-gatotkaca-threadpool`'s `GkThreadPool`: a
-/// fixed set of threads that take reads from per-producer lock-free rings.
+/// The default [`GkDbAsyncRead`], on `adaptif-gatotkaca-threadpool`'s `GkThreadPool`: threads that take reads from
+/// per-producer lock-free rings. The thread pool is its own ([`new`](Self::new)) or one the application also uses for
+/// other work ([`from_threadpool`](Self::from_threadpool)); [`get_threadpool`](Self::get_threadpool) hands it out.
+/// Another executor implements [`GkDbAsyncRead`] itself.
 ///
 /// [`spawn_read`](GkDbAsyncRead::spawn_read) never waits: the read waits in the pool's queue for a free thread, and the
-/// caller awaits its future. Any free thread takes the oldest read of a producer's lane. An idle thread looks for work
-/// for a moment (the thread pool's `spin`) before it sleeps.
+/// caller awaits its future. Any free thread takes the oldest read of a producer's lane.
 ///
-/// The pool does not hold the databases: a read holds its own. Dropping the pool lets its threads finish every read it
-/// took, then waits for them to exit; the threads' read connections close as they do. (Dropped by a read on one of its
-/// own threads, it does not wait: the threads finish and exit after the drop returns.)
+/// The pool does not hold the databases: a read holds its own. Dropping a `GkReadPool` that made its thread pool lets
+/// the threads finish every read they took, then waits for them to exit; their read connections close as they do. That
+/// shuts the thread pool down for every handle of it. (Dropped by a read on one of its own threads, it does not wait:
+/// the threads finish and exit after the drop returns.) A `GkReadPool` given its thread pool leaves it running.
 pub struct GkReadPool {
     pool: GkThreadPool,
-    threads: usize,
+    /// Whether this made the thread pool, and so shuts it down.
+    owns: bool,
 }
 
 impl GkReadPool {
+    /// Reads on `pool`, which the application keeps using as it likes: dropping this does not shut it down. Reads it
+    /// takes run even if it is shut down while they are queued; those handed to it afterwards end with
+    /// [`GkSqliteErrorEnum::ReadNotRun`](crate::GkSqliteErrorEnum::ReadNotRun). How many threads read, and so how many
+    /// read connections each database gets, is the pool's own setting: threads that exit when idle
+    /// (`keep_alive`) close their connections and open new ones when they come back.
+    pub fn from_threadpool(pool: GkThreadPool) -> Self {
+        Self { pool, owns: false }
+    }
+
+    /// The thread pool the reads run on, to share it with other work: clone it, or spawn on it.
+    pub fn get_threadpool(&self) -> &GkThreadPool {
+        &self.pool
+    }
+
     /// Starts `threads` threads named `gk-read-{n}`. `queue_capacity` is the room each spawning thread's queue starts
     /// with (the thread pool's `queue_capacity`, rounded up to a power of two, 2 to 65536); a burst beyond it doubles
     /// that queue, which keeps its largest size until the pool drops.
@@ -118,13 +135,13 @@ impl GkReadPool {
         }
         Ok(Self {
             pool: builder.build()?,
-            threads,
+            owns: true,
         })
     }
 
-    /// How many threads the pool has.
+    /// How many threads the thread pool has now.
     pub fn threads(&self) -> usize {
-        self.threads
+        self.pool.stats().threads
     }
 }
 
@@ -144,13 +161,17 @@ impl GkDbAsyncRead for GkReadPool {
 impl fmt::Debug for GkReadPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GkReadPool")
-            .field("threads", &self.threads)
+            .field("threads", &self.threads())
             .finish()
     }
 }
 
 impl Drop for GkReadPool {
     fn drop(&mut self) {
+        // BRANCH: a pool the application gave is the application's to shut down
+        if !self.owns {
+            return;
+        }
         // Every read was spawned mandatory, so the threads run what is queued, then exit; this waits for all of that.
         // It does not wait when called on one of the pool's own threads (a read held the last owner of the pool),
         // which cannot wait for itself: the threads finish and exit after this returns.

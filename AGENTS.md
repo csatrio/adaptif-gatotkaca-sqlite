@@ -52,8 +52,9 @@ README; rules for working on the code belong here.
 - Tests and benchmarks use no `Mutex` either. Give each thread its own state instead of sharing it behind a lock.
 - The crate starts one `std::thread`, the writer, and no other of its own accord; reads run on the calling thread,
   or on a thread of the `GkDbAsyncRead` the caller hands them to. `GkReadPool` (`read_pool.rs`) is the one pool the
-  crate has: a fixed `GkThreadPool` (`adaptif-gatotkaca-threadpool`) the application asks for, with no bound of its
-  own: a read waits in the thread pool's queue. A `GkThreadPool` is `Send + Sync` (0.2.0): `GkReadPool` holds one and every thread spawns on it, the library keeping each spawning
+  crate has: on a `GkThreadPool` (`adaptif-gatotkaca-threadpool`), a fixed one it builds or one the application passes
+  in (`from_threadpool`; only a pool it built is shut down when it drops), with no bound of its own: a read waits in the
+  thread pool's queue. A `GkThreadPool` is `Send + Sync` (0.2.0): `GkReadPool` holds one and every thread spawns on it, the library keeping each spawning
   thread's queue lane in its own thread-local (freed when the thread exits, or when it spawns on another new pool; the last handle's
   dropper frees its own at once). Don't add a handle cache, a lock or a map of handles around it. A read handed to `GkReadPool` waits for the executor, always: it is never handed back
   or run elsewhere (the owner's decision). Waiting belongs to the channel and the thread pool, tuned through their
