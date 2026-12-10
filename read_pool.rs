@@ -78,8 +78,9 @@ impl<P: GkDbAsyncRead> GkDbAsyncRead for &P {
 /// the threads finish and exit after the drop returns.) A `GkReadPool` given its thread pool leaves it running.
 pub struct GkReadPool {
     pool: GkThreadPool,
-    /// Whether this made the thread pool, and so shuts it down.
-    owns: bool,
+    /// `true`: this made the thread pool, and shuts it down when dropped. `false`: the application's pool, which is
+    /// never shut down here.
+    is_my_pool: bool,
 }
 
 impl GkReadPool {
@@ -90,7 +91,10 @@ impl GkReadPool {
     /// read connections each database gets, is the pool's own setting: threads that exit when idle
     /// (`keep_alive`) close their connections and open new ones when they come back.
     pub fn from_threadpool(pool: GkThreadPool) -> Self {
-        Self { pool, owns: false }
+        Self {
+            pool,
+            is_my_pool: false,
+        }
     }
 
     /// The thread pool the reads run on, to share it with other work: clone it, or spawn on it.
@@ -136,7 +140,7 @@ impl GkReadPool {
         }
         Ok(Self {
             pool: builder.build()?,
-            owns: true,
+            is_my_pool: true,
         })
     }
 
@@ -170,7 +174,7 @@ impl fmt::Debug for GkReadPool {
 impl Drop for GkReadPool {
     fn drop(&mut self) {
         // BRANCH: a pool the application gave is the application's to shut down
-        if !self.owns {
+        if !self.is_my_pool {
             return;
         }
         // Every read was spawned mandatory, so the threads run what is queued, then exit; this waits for all of that.
