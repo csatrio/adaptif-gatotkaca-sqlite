@@ -8,7 +8,7 @@
 // ============================================================================
 
 use adaptif_gatotkaca_sqlite::{
-    GkMemoryBudget, GkRefCounted, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, gk_named_params,
+    GkArc, GkMemoryBudget, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, gk_named_params,
     gk_params, gk_params_from_iter, rusqlite,
 };
 use rusqlite::{DropBehavior, TransactionBehavior};
@@ -20,7 +20,7 @@ use std::thread;
 // Helpers
 // ============================================================================
 
-fn open() -> (tempfile::TempDir, GkRefCounted<GkSqliteDb>) {
+fn open() -> (tempfile::TempDir, GkArc<GkSqliteDb>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("api.db");
     let db = GkSqliteDb::open(path.to_str().unwrap(), GkSqliteConfig::default()).unwrap();

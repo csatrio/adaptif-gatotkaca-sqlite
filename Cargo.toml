@@ -15,7 +15,8 @@ include = ["/*.rs", "/tests/*.rs", "/README.md", "/CHANGELOG.md", "/LICENSE-APAC
 
 [dependencies]
 crossbeam-utils = "0.8.23"
-adaptif-gatotkaca-utils = "0.18.1"
+adaptif-gatotkaca-utils = "0.19.0"
+adaptif-gatotkaca-threadpool = "0.1.0"
 compact_str = "0.10.0"
 log = "0.4.35"
 # Not pinned on purpose: always the latest rusqlite. (crates.io refuses "*", so this is a floor with no ceiling.)

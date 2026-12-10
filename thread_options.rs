@@ -3,7 +3,7 @@
 // ============================================================================
 
 use crate::erased::erased_closure;
-use adaptif_gatotkaca_utils::GkRefCounted;
+use adaptif_gatotkaca_threadpool::GkArc;
 use std::fmt;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -39,8 +39,8 @@ erased_closure!(
 pub struct GkThreadOptions {
     prefix: String,
     stack_size: Option<usize>,
-    on_start: Option<GkRefCounted<GkThreadHook>>,
-    on_stop: Option<GkRefCounted<GkThreadHook>>,
+    on_start: Option<GkArc<GkThreadHook>>,
+    on_stop: Option<GkArc<GkThreadHook>>,
 }
 
 impl Default for GkThreadOptions {
@@ -107,6 +107,22 @@ impl GkThreadOptions {
         self.stack_size
     }
 
+    /// Runs the start hook, if any, on the calling thread, for a thread another pool started.
+    pub(crate) fn run_on_start(&self, index: usize) {
+        // BRANCH: a start hook was configured
+        if let Some(hook) = &self.on_start {
+            hook.call(index);
+        }
+    }
+
+    /// Runs the stop hook, if any, on the calling thread, for a thread another pool started.
+    pub(crate) fn run_on_stop(&self, index: usize) {
+        // BRANCH: a stop hook was configured
+        if let Some(hook) = &self.on_stop {
+            hook.call(index);
+        }
+    }
+
     /// Spawns thread number `index` running `f`: named `"{prefix}-{index}"`, with the configured stack size, `on_start`
     /// before `f` and `on_stop` after it.
     pub fn spawn_thread<F: FnOnce() + Send + 'static>(
@@ -145,7 +161,7 @@ impl GkThreadOptions {
 
 /// Runs the stop hook when the thread's work ends, normally or by unwinding.
 struct GkStopGuard {
-    hook: Option<GkRefCounted<GkThreadHook>>,
+    hook: Option<GkArc<GkThreadHook>>,
     index: usize,
 }
 

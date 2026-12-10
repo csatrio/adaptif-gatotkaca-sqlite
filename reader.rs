@@ -8,7 +8,7 @@ use crate::counter::GkSqliteParams;
 use crate::error::{GkPanicError, GkSqliteErrorEnum};
 use crate::refcount::intrusive_refcount;
 use crate::setup::GkSetupList;
-use adaptif_gatotkaca_utils::GkRefCounted;
+use adaptif_gatotkaca_threadpool::{GkArc, GkCount};
 use rusqlite::{Connection, OpenFlags, Params, Row, Rows};
 use smallvec::SmallVec;
 use std::{
@@ -72,12 +72,12 @@ static CLOSED_DATABASES: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct GkThreadSlot {
     /// Touched by the owning thread while the slot is open, then by the one that closed it.
     owned: UnsafeCell<GkSlotOwned>,
-    registry: GkRefCounted<GkSlotRegistry>,
+    registry: GkArc<GkSlotRegistry>,
     /// The next slot in the registry.
     next: AtomicPtr<GkThreadSlot>,
     /// The owning thread's [`GkCallerId`](crate::GkCallerId).
     caller: u64,
-    refs: AtomicU32,
+    refs: GkCount,
     state: AtomicU8,
 }
 
@@ -169,7 +169,7 @@ impl Drop for GkSlotUse<'_> {
 /// that the database closes whole when it drops.
 pub(crate) struct GkSlotRegistry {
     head: AtomicPtr<GkThreadSlot>,
-    refs: AtomicU32,
+    refs: GkCount,
     /// Slots closed while linked, which the writer has not unlinked yet.
     closed: AtomicU32,
 }
@@ -177,10 +177,10 @@ pub(crate) struct GkSlotRegistry {
 intrusive_refcount!(GkSlotRegistry);
 
 impl GkSlotRegistry {
-    pub(crate) fn new() -> GkRefCounted<Self> {
+    pub(crate) fn new() -> GkArc<Self> {
         Self {
             head: AtomicPtr::new(ptr::null_mut()),
-            refs: AtomicU32::new(0),
+            refs: GkCount::new(),
             closed: AtomicU32::new(0),
         }
         .into_counted()
@@ -193,8 +193,8 @@ impl GkSlotRegistry {
     }
 
     /// Links a slot, which the registry holds one count of until it unlinks it.
-    fn link(&self, slot: &GkRefCounted<GkThreadSlot>) {
-        let raw = slot.clone().into_raw().cast_mut();
+    fn link(&self, slot: &GkArc<GkThreadSlot>) {
+        let raw = GkArc::into_raw(slot.clone()).cast_mut();
         let mut head = self.head.load(Ordering::Acquire);
         loop {
             // SAFETY: `raw` is not published yet: this thread alone touches it.
@@ -241,7 +241,7 @@ impl GkSlotRegistry {
             };
             if unlinked {
                 // SAFETY: the count `link` gave the list; the slot is unreachable from the list now.
-                drop(unsafe { GkRefCounted::from_raw(node) });
+                drop(unsafe { GkArc::from_raw(node) });
                 node = next;
             } else {
                 // A thread pushed in front of it: start again from the new head.
@@ -255,16 +255,15 @@ impl GkSlotRegistry {
     ///
     /// # Safety
     /// As [`prune`](Self::prune): called on the writer thread only.
-    pub(crate) unsafe fn find(&self, caller: u64) -> Option<GkRefCounted<GkThreadSlot>> {
+    pub(crate) unsafe fn find(&self, caller: u64) -> Option<GkArc<GkThreadSlot>> {
         let mut node = self.head.load(Ordering::Acquire);
         // SAFETY: as in `prune`: nothing else unlinks.
         while let Some(current) = unsafe { node.as_ref() } {
             if current.caller == caller && current.is_open() {
-                // SAFETY: the count the list holds keeps it alive while a new one is made.
-                let found = unsafe { GkRefCounted::from_raw(node) };
-                let clone = found.clone();
-                let _ = found.into_raw();
-                return Some(clone);
+                // SAFETY: the count the list holds keeps it alive while a new one is made. `ManuallyDrop`: the
+                // list's share is only borrowed here, never given back.
+                let found = std::mem::ManuallyDrop::new(unsafe { GkArc::from_raw(node) });
+                return Some(GkArc::clone(&found));
             }
             node = current.next.load(Ordering::Acquire);
         }
@@ -282,7 +281,7 @@ impl GkSlotRegistry {
             let next = current.next.load(Ordering::Acquire);
             current.close();
             // SAFETY: the count `link` gave the list, given up once.
-            drop(unsafe { GkRefCounted::from_raw(node) });
+            drop(unsafe { GkArc::from_raw(node) });
             node = next;
         }
         self.closed.store(0, Ordering::Release);
@@ -296,14 +295,14 @@ impl Drop for GkSlotRegistry {
         let mut node = *self.head.get_mut();
         while !node.is_null() {
             // SAFETY: the list's count of each linked slot, given up once; nobody else holds the registry.
-            let slot = unsafe { GkRefCounted::from_raw(node) };
+            let slot = unsafe { GkArc::from_raw(node) };
             node = slot.next.load(Ordering::Acquire);
         }
     }
 }
 
 /// A thread's hold on its slot. Dropping it, when the thread exits, closes the slot.
-struct GkSlotHandle(GkRefCounted<GkThreadSlot>);
+struct GkSlotHandle(GkArc<GkThreadSlot>);
 
 impl Drop for GkSlotHandle {
     fn drop(&mut self) {
@@ -323,7 +322,7 @@ pub(crate) struct GkReaderTarget<'a> {
     pub(crate) path: &'a str,
     pub(crate) options: &'a GkConnectionOptions,
     pub(crate) setup: &'a GkSetupList,
-    pub(crate) registry: &'a GkRefCounted<GkSlotRegistry>,
+    pub(crate) registry: &'a GkArc<GkSlotRegistry>,
     pub(crate) id: u64,
 }
 
@@ -331,7 +330,7 @@ pub(crate) struct GkReaderTarget<'a> {
 /// the thread is exiting, or a read callback holds the slots.
 pub(crate) fn with_slot<R>(
     id: u64,
-    registry: &GkRefCounted<GkSlotRegistry>,
+    registry: &GkArc<GkSlotRegistry>,
     f: impl FnOnce(&mut GkSlotOwned, bool) -> R,
 ) -> Option<R> {
     SLOTS
@@ -348,7 +347,7 @@ pub(crate) fn with_slot<R>(
 /// `None` goes back to the database's: the reader closes, and the next read opens one with the database's settings.
 pub(crate) fn set_thread_memory(
     id: u64,
-    registry: &GkRefCounted<GkSlotRegistry>,
+    registry: &GkArc<GkSlotRegistry>,
     budget: Option<GkMemoryBudget>,
 ) -> Result<(), GkSqliteErrorEnum> {
     let applied = with_slot(id, registry, |owned, _| {
@@ -394,7 +393,7 @@ fn sweep_closed(map: &mut SqliteFastU64Map<GkSlotHandle>) {
 fn slot_in<'m>(
     map: &'m mut SqliteFastU64Map<GkSlotHandle>,
     id: u64,
-    registry: &GkRefCounted<GkSlotRegistry>,
+    registry: &GkArc<GkSlotRegistry>,
 ) -> (GkSlotUse<'m>, bool) {
     sweep_closed(map);
     let usable = map.get(&id).is_some_and(|handle| handle.0.is_open());
@@ -418,7 +417,7 @@ fn slot_in<'m>(
 }
 
 /// A new open slot of the database `registry` belongs to, linked into it.
-fn new_slot(registry: &GkRefCounted<GkSlotRegistry>) -> GkSlotHandle {
+fn new_slot(registry: &GkArc<GkSlotRegistry>) -> GkSlotHandle {
     let slot = GkThreadSlot {
         owned: UnsafeCell::new(GkSlotOwned {
             reader: None,
@@ -429,7 +428,7 @@ fn new_slot(registry: &GkRefCounted<GkSlotRegistry>) -> GkSlotHandle {
         registry: registry.clone(),
         next: AtomicPtr::new(ptr::null_mut()),
         caller: crate::GkCallerId::current().raw(),
-        refs: AtomicU32::new(0),
+        refs: GkCount::new(),
         state: AtomicU8::new(SLOT_OPEN),
     }
     .into_counted();

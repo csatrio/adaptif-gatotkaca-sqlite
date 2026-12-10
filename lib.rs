@@ -23,9 +23,10 @@ pub mod sqltext;
 mod sync_api;
 pub mod thread_options;
 mod transaction_api;
+mod u64map;
 pub mod writer;
 
-pub use adaptif_gatotkaca_utils::{FastU64Map, GkRefCounted, SqliteFastU64Map};
+pub use adaptif_gatotkaca_threadpool::{GkArc, GkCount, Intrusive};
 pub use async_api::GkSqliteFuture;
 pub use async_transaction::{
     GkAsyncSavepoint, GkAsyncTransaction, GkBeginFuture, GkRowFuture, GkRowsFuture,
@@ -44,11 +45,12 @@ pub use smallvec;
 pub use sqltext::{GkSqlString, GkSqlText};
 pub use thread_options::GkThreadOptions;
 pub use transaction_api::{GkSavepoint, GkTransaction};
+pub use u64map::{FastU64Map, GkBuildU64Hasher, GkU64Hasher, SqliteFastU64Map};
 pub use writer::*;
 
 use queue::{GkWriterQueueConfig, GkWriterTx};
 use refcount::intrusive_refcount;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 static DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -155,7 +157,7 @@ fn gives_each_connection_its_own(path: &str) -> bool {
 /// Automatically routes read queries to thread-local connections and write
 /// statements to a single dedicated writer thread.
 ///
-/// It counts its own owners: [`open`](Self::open) returns a `GkRefCounted<GkSqliteDb>`, cloning that is cheap, and the
+/// It counts its own owners: [`open`](Self::open) returns a `GkArc<GkSqliteDb>`, cloning that is cheap, and the
 /// writer stops with the last clone.
 pub struct GkSqliteDb {
     config: GkSqliteConfig,
@@ -163,16 +165,16 @@ pub struct GkSqliteDb {
     writer: GkSqliteWriterHandle,
     path: Box<str>,
     id: u64,
-    committed: GkRefCounted<GkSqliteCommitCounter>,
+    committed: GkArc<GkSqliteCommitCounter>,
     /// Registrations made at run time, which each reader applies before its next use.
-    setup: GkRefCounted<setup::GkSetupList>,
+    setup: GkArc<setup::GkSetupList>,
     /// Each thread's slot of this database (its reader, its last write), closed all at once when the database drops.
-    slots: GkRefCounted<reader::GkSlotRegistry>,
+    slots: GkArc<reader::GkSlotRegistry>,
     /// The box this lives in, as `Box::into_raw` gave it: the pointer a handle made from `&self` must hold, since one
     /// made from the reference could only read, and the last handle frees the box through its pointer. Set once by
     /// `open`, before the database is shared.
     this: AtomicPtr<GkSqliteDb>,
-    refs: AtomicU32,
+    refs: GkCount,
 }
 
 intrusive_refcount!(GkSqliteDb);
@@ -210,6 +212,8 @@ impl GkSqliteDb {
         };
         // A thread that reads but no longer writes gives back the sender slabs of databases that dropped.
         queue::sweep_thread_senders();
+        // And its handles of read pools that dropped.
+        read_pool::sweep_thread_pool_handles();
         let mut created = false;
         let result = GkSqliteReader::with_setup(&target, &mut created, f);
         self.slot_made(created);
@@ -235,10 +239,7 @@ impl GkSqliteDb {
     }
 
     /// Opens or creates a new SQLite database in WAL mode with read/write routing.
-    pub fn open(
-        path: &str,
-        config: GkSqliteConfig,
-    ) -> Result<GkRefCounted<Self>, GkSqliteErrorEnum> {
+    pub fn open(path: &str, config: GkSqliteConfig) -> Result<GkArc<Self>, GkSqliteErrorEnum> {
         config.validate()?;
         // BRANCH: SQLite would give the writer and every reader a database of its own
         if gives_each_connection_its_own(path) {
@@ -299,7 +300,7 @@ impl GkSqliteDb {
         }
 
         let db = Self {
-            refs: AtomicU32::new(0),
+            refs: GkCount::new(),
             this: AtomicPtr::new(std::ptr::null_mut()),
             id,
             path: normalized_path,
@@ -311,21 +312,32 @@ impl GkSqliteDb {
             slots,
         }
         .into_counted();
+        // The share goes out and comes back at once, so that `this` holds a pointer `into_raw` gave, as `from_raw`
+        // in `counted` asks.
+        let raw = GkArc::into_raw(db);
+        // SAFETY: `raw` is from `into_raw` just above, taken back once, here.
+        let db = unsafe { GkArc::from_raw(raw) };
         // Relaxed: the database is published to other threads only through a handle sent after this.
-        db.this.store(db.as_ptr().cast_mut(), Ordering::Relaxed);
+        db.this.store(raw.cast_mut(), Ordering::Relaxed);
         Ok(db)
     }
 
     /// A handle of its own to this database, for work that outlives the call: a pooled read, an async transaction.
-    pub(crate) fn counted(&self) -> GkRefCounted<Self> {
-        use adaptif_gatotkaca_utils::GkIntrinsicRefCounted;
-        // Relaxed, as a clone of a handle: the caller borrows through a live handle, so the count is not 0 and cannot
-        // reach it meanwhile.
-        self.inc_ref_count(Ordering::Relaxed);
-        // SAFETY: a `GkSqliteDb` is made only by `open`, which stores in `this` the pointer of the box `into_counted`
-        // made, with the provenance `Box::into_raw` gave it; the box lives until its last handle drops (no handle gives
-        // the database away by value), and the count now includes the handle made here.
-        unsafe { GkRefCounted::from_raw(self.this.load(Ordering::Relaxed)) }
+    ///
+    /// `None` when this database no longer lives in the box `open` made for it: an application took it out by value
+    /// (`GkArc::try_unwrap`, `GkArc::into_inner`) or swapped it through `GkArc::get_mut`. No handle can reach it then.
+    pub(crate) fn counted(&self) -> Option<GkArc<Self>> {
+        let this = self.this.load(Ordering::Relaxed);
+        // BRANCH: moved out of its box: `this` names memory this database no longer lives in
+        if !std::ptr::eq(this, self) {
+            return None;
+        }
+        // SAFETY: `this` is from `GkArc::into_raw` in `open`, and the box it names is where `self` lives (checked
+        // above), so it is alive and its count includes at least the handle the caller borrows through. The handle
+        // made here only borrows that share: `ManuallyDrop` never gives it back, so `from_raw` takes nothing.
+        let borrowed = std::mem::ManuallyDrop::new(unsafe { GkArc::from_raw(this) });
+        // The clone adds this handle's own share.
+        Some(GkArc::clone(&borrowed))
     }
 
     #[inline(always)]
@@ -424,14 +436,14 @@ impl GkSqliteDb {
     }
 
     #[inline(always)]
-    pub fn writer_sender(&self) -> GkRefCounted<GkWriterTx<GkSqliteMsg>> {
+    pub fn writer_sender(&self) -> GkArc<GkWriterTx<GkSqliteMsg>> {
         self.writer.sender().clone()
     }
 
     /// Closes the calling thread's reader and, when `this` is the only handle, flushes and stops the writer.
-    pub fn close(this: &mut GkRefCounted<Self>) -> Result<(), GkSqliteErrorEnum> {
+    pub fn close(this: &mut GkArc<Self>) -> Result<(), GkSqliteErrorEnum> {
         GkSqliteReader::close_thread_reader(this.id);
-        if let Some(db) = GkRefCounted::get_mut(this) {
+        if let Some(db) = GkArc::get_mut(this) {
             // This is the only handle: no thread uses a reader of it.
             db.writer.close_slots(&db.slots);
             db.writer.shutdown()?;

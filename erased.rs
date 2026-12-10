@@ -10,7 +10,7 @@
 /// Defines a struct that holds any closure of one signature, with `new(closure)` and `call(args)`.
 ///
 /// `Fn` gives a `Send + Sync` holder that can be called any number of times, and `new` returns it already shared, as
-/// `GkRefCounted<Self>`; `FnOnce` gives a `Send` holder that `call` consumes. The methods have the visibility of the
+/// `GkArc<Self>`; `FnOnce` gives a `Send` holder that `call` consumes. The methods have the visibility of the
 /// struct.
 macro_rules! erased_closure {
     // The fields and `Drop`: the same for both kinds, apart from the fields in braces.
@@ -44,7 +44,7 @@ macro_rules! erased_closure {
 
     ($(#[$meta:meta])* $vis:vis struct $name:ident: Fn($($arg:ident: $ty:ty),*) -> $ret:ty) => {
         erased_closure!(@holder $(#[$meta])* $vis $name ($($arg: $ty),*) -> $ret,
-            {refs: ::std::sync::atomic::AtomicU32});
+            {refs: ::adaptif_gatotkaca_threadpool::GkCount});
         $crate::refcount::intrusive_refcount!($name);
 
         // SAFETY: the only thing held is an `F`, which `new` requires to be `Send + Sync`.
@@ -53,7 +53,7 @@ macro_rules! erased_closure {
         unsafe impl Sync for $name {}
 
         impl $name {
-            $vis fn new<F>(f: F) -> ::adaptif_gatotkaca_utils::GkRefCounted<Self>
+            $vis fn new<F>(f: F) -> ::adaptif_gatotkaca_threadpool::GkArc<Self>
             where
                 F: Fn($($ty),*) -> $ret + Send + Sync + 'static,
             {
@@ -69,7 +69,7 @@ macro_rules! erased_closure {
                 }
                 erased_closure!(@drop_fn);
                 Self {
-                    refs: ::std::sync::atomic::AtomicU32::new(0),
+                    refs: ::adaptif_gatotkaca_threadpool::GkCount::new(),
                     data: ::std::ptr::NonNull::from(Box::leak(Box::new(f))).cast(),
                     call_fn: call_erased::<F>,
                     drop_fn: drop_erased::<F>,

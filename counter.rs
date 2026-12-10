@@ -5,14 +5,14 @@
 pub use compact_str::CompactString;
 pub type GkCompactStr = CompactString;
 use crate::refcount::intrusive_refcount;
-use adaptif_gatotkaca_utils::GkRefCounted;
+use adaptif_gatotkaca_threadpool::{GkArc, GkCount};
 use rusqlite::types::{
     FromSql, FromSqlError, FromSqlResult, Null, ToSql, ToSqlOutput, Value, ValueRef,
 };
 use rusqlite::{ParamsFromIter, Statement, params_from_iter};
 use smallvec::SmallVec;
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // ============================================================================
 // Concrete SQL Parameter Values
@@ -514,19 +514,19 @@ pub struct GkSqliteWriteOutcome {
 // ============================================================================
 
 /// Atomic counter tracking the highest sequence number whose COMMIT has returned. The database and the writer thread
-/// share it as `GkRefCounted<GkSqliteCommitCounter>`.
+/// share it as `GkArc<GkSqliteCommitCounter>`.
 #[derive(Debug)]
 pub struct GkSqliteCommitCounter {
-    refs: AtomicU32,
+    refs: GkCount,
     value: AtomicU64,
 }
 
 intrusive_refcount!(GkSqliteCommitCounter);
 
 impl GkSqliteCommitCounter {
-    pub fn new(initial: u64) -> GkRefCounted<Self> {
+    pub fn new(initial: u64) -> GkArc<Self> {
         Self {
-            refs: AtomicU32::new(0),
+            refs: GkCount::new(),
             value: AtomicU64::new(initial),
         }
         .into_counted()

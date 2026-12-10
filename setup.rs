@@ -20,7 +20,7 @@ use crate::GkConnectionRole;
 use crate::counter::GkCompactStr;
 use crate::erased::erased_closure;
 use crate::refcount::intrusive_refcount;
-use adaptif_gatotkaca_utils::GkRefCounted;
+use adaptif_gatotkaca_threadpool::{GkArc, GkCount};
 use rusqlite::Connection;
 use smallvec::SmallVec;
 use std::{
@@ -42,7 +42,7 @@ erased_closure!(
 struct GkSetupNode {
     /// What it sets, when a later registration of the same key replaces it; `None`: kept for good.
     key: Option<GkCompactStr>,
-    setup: GkRefCounted<GkConnectionSetup>,
+    setup: GkArc<GkConnectionSetup>,
     /// The one made before it that is still in the list, or null.
     older: AtomicPtr<GkSetupNode>,
     /// How many were made before it.
@@ -72,7 +72,7 @@ pub(crate) struct GkSetupList {
     walking: [AtomicU32; 2],
     /// The current epoch, 0 or 1: which of `walking` a reader counts itself in on. Changed by the writer thread alone.
     epoch: AtomicU32,
-    refs: AtomicU32,
+    refs: GkCount,
 }
 
 intrusive_refcount!(GkSetupList);
@@ -95,7 +95,7 @@ impl Drop for GkWalking<'_> {
 }
 
 impl GkSetupList {
-    pub(crate) fn new() -> GkRefCounted<Self> {
+    pub(crate) fn new() -> GkArc<Self> {
         Self {
             retired: UnsafeCell::new(GkRetired {
                 current: Vec::new(),
@@ -105,7 +105,7 @@ impl GkSetupList {
             count: AtomicU64::new(0),
             walking: [AtomicU32::new(0), AtomicU32::new(0)],
             epoch: AtomicU32::new(0),
-            refs: AtomicU32::new(0),
+            refs: GkCount::new(),
         }
         .into_counted()
     }
@@ -121,11 +121,7 @@ impl GkSetupList {
     ///
     /// # Safety
     /// Called on the writer thread only (from a job), so that one thread at a time changes the links and `retired`.
-    pub(crate) unsafe fn push(
-        &self,
-        key: Option<GkCompactStr>,
-        setup: GkRefCounted<GkConnectionSetup>,
-    ) {
+    pub(crate) unsafe fn push(&self, key: Option<GkCompactStr>, setup: GkArc<GkConnectionSetup>) {
         // SAFETY: the caller's contract: this thread alone touches `retired`.
         let retired = unsafe { &mut *self.retired.get() };
         // Where the node goes: at the head, or, replacing an earlier one of the same key (there is at most one), in its
@@ -296,7 +292,7 @@ impl Drop for GkSetupList {
 mod tests {
     use super::*;
 
-    fn logging(n: i64) -> GkRefCounted<GkConnectionSetup> {
+    fn logging(n: i64) -> GkArc<GkConnectionSetup> {
         GkConnectionSetup::new(move |conn: &mut Connection, _| {
             conn.execute("INSERT INTO log VALUES (?1)", [n]).map(drop)
         })

@@ -22,7 +22,7 @@ use crate::{
     sqlscan::{push_identifier, push_sql_literal},
     writer::{GkSqliteMsg, GkTransactionBody},
 };
-use adaptif_gatotkaca_utils::GkRefCounted;
+use adaptif_gatotkaca_threadpool::GkArc;
 use rusqlite::{Connection, InterruptHandle, Row, config::DbConfig};
 use std::time::Duration;
 
@@ -71,7 +71,7 @@ impl GkSqliteDb {
 
     /// A private in-memory database with the default configuration, as rusqlite's `Connection::open_in_memory`. All
     /// of its connections share it.
-    pub fn open_in_memory() -> Result<GkRefCounted<Self>, GkSqliteErrorEnum> {
+    pub fn open_in_memory() -> Result<GkArc<Self>, GkSqliteErrorEnum> {
         Self::open(":memory:", GkSqliteConfig::default())
     }
 
@@ -168,7 +168,7 @@ impl GkSqliteDb {
     fn register(
         &self,
         key: Option<GkCompactStr>,
-        setup: GkRefCounted<GkConnectionSetup>,
+        setup: GkArc<GkConnectionSetup>,
     ) -> Result<(), GkSqliteErrorEnum> {
         let list = self.setup.clone();
         self.writer_setting(move |conn| {

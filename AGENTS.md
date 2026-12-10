@@ -45,15 +45,18 @@ README; rules for working on the code belong here.
 - No `Mutex`, `RwLock`, `Condvar`, `parking_lot` or `once_cell` on the read or write path. Concurrency uses atomics,
   the Treiber channel and `reply_channel`.
 - No `std::sync::Arc`, in the crate or its tests. Shared ownership is intrusive: the shared struct has its own
-  `refs: AtomicU32` field, implements the count with `intrusive_refcount!` (`refcount.rs`) and is held as
-  `GkRefCounted<ThatStruct>`. Don't add a generic counted box, or a handle struct whose only field is the counted
+  `refs: GkCount` field, implements the count with `intrusive_refcount!` (`refcount.rs`) and is held as
+  `GkArc<ThatStruct>` (`adaptif-gatotkaca-threadpool`). Don't add a generic counted box, or a handle struct whose only field is the counted
   pointer. Tests rarely need either: use a `static` or `thread::scope`. The exception is a signature the standard
   library fixes, such as `Wake`, which takes an `Arc`.
 - Tests and benchmarks use no `Mutex` either. Give each thread its own state instead of sharing it behind a lock.
 - The crate starts one `std::thread`, the writer, and no other of its own accord; reads run on the calling thread,
   or on a thread of the `GkDbAsyncRead` the caller hands them to. `GkReadPool` (`read_pool.rs`) is the one pool the
-  crate has: plain `std` threads the application asks for, each with its own bounded `std::sync::mpsc::sync_channel`,
-  no shared queue and no lock. `GkWhenFull::Wait` is the one blocking wait reachable from the async API, and only when
+  crate has: a fixed `GkThreadPool` (`adaptif-gatotkaca-threadpool`) the application asks for, bounded by an atomic
+  count of the reads it holds. A `GkThreadPool` handle is `!Sync` but cheap to clone, each clone with its own
+  queue lane: a spawning thread clones its own once per pool (from the pool's root handle, taken with a
+  compare-exchange for that clone) and keeps it in a thread-local keyed by pool id, swept when a pool drops
+  (`sweep_closed`, `read_pool.rs`). `GkWhenFull::Wait` is the one blocking wait reachable from the async API, and only when
   the application picks it. A plain synchronous
   write may run on the calling thread too, through the writer's seat (`GkWriterSeat` in `writer.rs`): only the thread
   holding the seat touches the writer's state; the writer lends it only while it sleeps with no transaction, session,
@@ -121,7 +124,8 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `async_transaction.rs`: `GkAsyncTransaction` and `GkAsyncSavepoint`, the async guards, and `GkBeginFuture`. A
   future dropped before its answer must leave no session holding the writer (`GkBeginTicket` in `writer.rs`), and a
   guard's undo sent from `Drop` must not be overtaken by its next message.
-- `read_pool.rs`: `GkDbAsyncRead`, `GkReadJob` and `GkReadPool`.
+- `read_pool.rs`: `GkDbAsyncRead`, `GkReadJob` and `GkReadPool` (on `adaptif-gatotkaca-threadpool`'s `GkThreadPool`).
+- `u64map.rs`: `FastU64Map` / `SqliteFastU64Map`, the identity-hashed `u64` map of the thread-local registries.
 - `sqltext.rs`: `GkSqlText`.
 - `sqlscan.rs`: byte-level and SIMD string helpers (blanks and comments, words, whole-word search, UTF-8, quoted
   identifiers). String work on the read and write paths goes through it; measure before changing its thresholds.

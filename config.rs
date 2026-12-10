@@ -8,7 +8,7 @@ use crate::{
     pragma::{GkLockingMode, GkSqlitePragmas},
     thread_options::GkThreadOptions,
 };
-use adaptif_gatotkaca_utils::GkRefCounted;
+use adaptif_gatotkaca_threadpool::GkArc;
 use rusqlite::Connection;
 use std::{
     fmt,
@@ -201,7 +201,7 @@ fn check_idle_transaction_timeout(timeout: Duration) -> Result<(), GkSqliteError
 pub struct GkConnectionOptions {
     pub pragmas: GkSqlitePragmas,
     pub busy_timeout: Duration,
-    pub hook: Option<GkRefCounted<GkConnectionHook>>,
+    pub hook: Option<GkArc<GkConnectionHook>>,
     pub role: GkConnectionRole,
 }
 
@@ -280,7 +280,7 @@ pub struct GkSqliteConfig {
     /// `i32::MAX`; `i32::MAX` leaves the cache a quarter of the map however large. A fixed budget is not capped.
     pub max_auto_cache_kib: i64,
     /// Runs on every new connection after its pragmas.
-    pub on_connection_open: Option<GkRefCounted<GkConnectionHook>>,
+    pub on_connection_open: Option<GkArc<GkConnectionHook>>,
     /// Whether the writer thread and blocked callers wait awake a few microseconds before they sleep (default: both
     /// do). Waiting awake trades CPU for throughput while writes keep coming, about two cores for one thread writing
     /// back to back and none when idle. [`GkSpinOptions::OFF`] puts every wait to sleep at once: the least CPU, for

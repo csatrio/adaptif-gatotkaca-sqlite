@@ -5,9 +5,9 @@
 use adaptif_gatotkaca_sqlite::crossbeam_utils::Backoff;
 use adaptif_gatotkaca_sqlite::smallvec::SmallVec;
 use adaptif_gatotkaca_sqlite::{
-    FastU64Map, GkCompactStr, GkSavepointAction, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
-    GkSqliteMsg, GkSqliteParams, GkSqliteReader, GkSqliteRowRecord, GkSqliteValue,
-    SqliteFastU64Map, rusqlite,
+    FastU64Map, GkArc, GkBuildU64Hasher, GkCompactStr, GkCount, GkSavepointAction, GkSqliteConfig,
+    GkSqliteDb, GkSqliteErrorEnum, GkSqliteMsg, GkSqliteParams, GkSqliteReader, GkSqliteRowRecord,
+    GkSqliteValue, GkU64Hasher, SqliteFastU64Map, rusqlite,
 };
 
 // The paths below are the ones the main repository's Python glue (src/ffi/python/{sqlite,security}) imports from this crate.
@@ -31,7 +31,14 @@ fn public_paths_used_by_the_python_glue_resolve() {
         name_of::<GkSqliteValue>(),
         name_of::<SqliteFastU64Map<u8>>(),
         name_of::<FastU64Map<u8>>(),
+        name_of::<GkArc<GkSqliteDb>>(),
+        name_of::<GkCount>(),
+        name_of::<GkU64Hasher>(),
+        name_of::<GkBuildU64Hasher>(),
     ];
+    // `GkArc` (from `adaptif-gatotkaca-threadpool`) is what `open` returns, and `Intrusive` what it needs.
+    fn intrusive<T: adaptif_gatotkaca_sqlite::Intrusive>() {}
+    intrusive::<GkSqliteDb>();
     assert!(names.iter().all(|n| !n.is_empty()));
 
     // BRANCH: GkSqliteErrorEnum::SqliteError wraps a rusqlite error (used as a map_err function in the glue)

@@ -4,7 +4,7 @@
 // ==== Import Definition ====
 
 use adaptif_gatotkaca_sqlite::{
-    GkConnectionRole, GkPanicError, GkRefCounted, GkSpinOptions, GkSqliteConfig, GkSqliteDb,
+    GkArc, GkConnectionRole, GkPanicError, GkSpinOptions, GkSqliteConfig, GkSqliteDb,
     GkSqliteErrorEnum, GkSqliteMsg, GkSqlitePragmas, GkSqliteValue, GkThreadOptions,
     pragma::GkSynchronous, rusqlite, writer::CTL_SHUTDOWN,
 };
@@ -64,7 +64,7 @@ fn watchdog() {
     });
 }
 
-fn open_with(config: GkSqliteConfig) -> (tempfile::TempDir, GkRefCounted<GkSqliteDb>) {
+fn open_with(config: GkSqliteConfig) -> (tempfile::TempDir, GkArc<GkSqliteDb>) {
     watchdog();
     let dir = tempfile::tempdir().unwrap();
     let db = GkSqliteDb::open(dir.path().join("f.db").to_str().unwrap(), config).unwrap();
@@ -508,7 +508,7 @@ fn writes_queued_behind_an_open_session_are_answered_when_the_db_closes() {
 }
 
 /// One row with id 1, for statements that collide with it.
-fn open_seeded() -> (tempfile::TempDir, GkRefCounted<GkSqliteDb>) {
+fn open_seeded() -> (tempfile::TempDir, GkArc<GkSqliteDb>) {
     let (dir, db) = open_with(GkSqliteConfig::default());
     db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
         .unwrap();
@@ -792,7 +792,7 @@ fn a_batch_is_split_the_way_sqlite_splits_it() {
 // ==== Transaction control in SQL ====
 
 /// How many ids another thread sees: only what is committed.
-fn committed_ids(db: &GkRefCounted<GkSqliteDb>) -> Vec<i64> {
+fn committed_ids(db: &GkArc<GkSqliteDb>) -> Vec<i64> {
     thread::scope(|scope| scope.spawn(|| ids(db)).join().unwrap())
 }
 
@@ -2020,6 +2020,178 @@ mod pooled_reads {
         release.send(()).unwrap();
         assert_eq!(block_on(read).unwrap(), 5);
     }
+
+    /// Waits until the pool holds no read: a read answers its future before it gives its place back.
+    fn wait_until_empty(pool: &GkReadPool) {
+        let deadline = std::time::Instant::now() + LIMIT;
+        while pool.in_flight() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pool still holds {} reads",
+                pool.in_flight()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn reads_from_many_threads_all_run_and_the_pool_gives_every_place_back() {
+        const THREADS: usize = 8;
+        const READS: usize = 200;
+        let (_dir, db) = open_seeded();
+        let pool = pool(2, 3, GkWhenFull::Wait);
+        let ran = AtomicUsize::new(0);
+        let (db_ref, pool_ref, ran_ref): (&GkSqliteDb, &GkReadPool, &AtomicUsize) =
+            (&db, &pool, &ran);
+        thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(move || {
+                    // Several in flight from each thread, so spawning threads meet in the pool's seats.
+                    for _ in 0..READS / 4 {
+                        let reads: Vec<_> = (0..4)
+                            .map(|_| {
+                                db_ref.query_row_on(pool_ref, "SELECT id FROM t", (), |r| {
+                                    r.get::<_, i64>(0)
+                                })
+                            })
+                            .collect();
+                        for read in reads {
+                            assert_eq!(block_on(read).unwrap(), 1);
+                            ran_ref.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(ran.load(Ordering::Relaxed), THREADS * READS);
+        wait_until_empty(&pool);
+    }
+
+    #[test]
+    fn the_pool_holds_no_more_reads_than_its_bound() {
+        let (_dir, db) = open_seeded();
+        // One thread, one queued: two reads at most.
+        let pool = pool(1, 1, GkWhenFull::Wait);
+        let (release, _) = occupy(&db, &pool);
+        let queued = db.read_on(&pool, |_| Ok(thread_name()));
+        assert_eq!(pool.in_flight(), 2);
+        struct GkTry<'a>(&'a GkReadPool, &'a AtomicUsize);
+        impl GkDbAsyncRead for GkTry<'_> {
+            fn spawn_read(&self, job: GkReadJob) {
+                if let Err(job) = self.0.try_spawn(job) {
+                    self.1.fetch_add(1, Ordering::Relaxed);
+                    job.run();
+                }
+            }
+        }
+        let refused = AtomicUsize::new(0);
+        let here = block_on(db.read_on(&GkTry(&pool, &refused), |_| Ok(thread_name()))).unwrap();
+        assert_eq!(
+            refused.load(Ordering::Relaxed),
+            1,
+            "the third read was refused"
+        );
+        assert!(!here.starts_with("gk-read-"), "{here}");
+        release.send(()).unwrap();
+        assert!(block_on(queued).unwrap().starts_with("gk-read-"));
+        wait_until_empty(&pool);
+    }
+
+    #[test]
+    fn a_database_taken_out_of_its_gkarc_refuses_reads_that_would_outlive_the_call() {
+        let (_dir, db) = open_seeded();
+        let pool = pool(1, 4, GkWhenFull::Wait);
+        // The only handle: the database comes out by value, and no longer lives where its handles pointed.
+        let owned = GkArc::try_unwrap(db).ok().expect("the only handle");
+        let read = block_on(owned.read_on(&pool, |_| Ok(1)));
+        assert!(
+            matches!(read, Err(GkSqliteErrorEnum::InvalidInput(_))),
+            "{read:?}"
+        );
+        let begun = block_on(owned.transaction_async());
+        assert!(
+            matches!(begun, Err(GkSqliteErrorEnum::InvalidInput(_))),
+            "{:?}",
+            begun.err()
+        );
+        // Everything that runs on the calling thread still works, and the database closes as usual.
+        assert_eq!(
+            owned
+                .query_row("SELECT id FROM t", (), |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        drop(owned);
+        assert_eq!(pool.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_waiting_spawn_refuses_to_block_a_task_that_forbids_it() {
+        let (_dir, db) = open_seeded();
+        let pool = pool(1, 0, GkWhenFull::Wait);
+        let (release, _) = occupy(&db, &pool);
+        let db_ref: &GkSqliteDb = &db;
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
+                db_ref.read_on(&pool, |_| Ok(())).await
+            }))
+        }));
+        assert!(panicked.is_err(), "a full pool would have blocked the task");
+        release.send(()).unwrap();
+        wait_until_empty(&pool);
+    }
+}
+
+// ==== Async API under gk_forbid_blocking ====
+
+#[test]
+fn the_async_api_never_blocks_a_task_that_forbids_it() {
+    let (_dir, db) = open_seeded();
+    let pool = adaptif_gatotkaca_sqlite::GkReadPool::new(
+        std::num::NonZeroUsize::new(2).unwrap(),
+        4,
+        adaptif_gatotkaca_sqlite::GkWhenFull::RunHere,
+    )
+    .unwrap();
+    let db_ref: &GkSqliteDb = &db;
+    let total = block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
+        db_ref
+            .execute_async("INSERT INTO t VALUES (?1)", (2,))
+            .await
+            .unwrap();
+        let mut txn = db_ref.transaction_async().await.unwrap();
+        txn.execute("INSERT INTO t VALUES (3)", ()).await.unwrap();
+        txn.commit().await.unwrap();
+        let pooled = db_ref
+            .query_row_on(&pool, "SELECT count(*) FROM t", (), |r| r.get::<_, i64>(0))
+            .await
+            .unwrap();
+        let here = db_ref
+            .query_row_async("SELECT sum(id) FROM t", (), |r| r.get::<_, i64>(0))
+            .await
+            .unwrap();
+        (pooled, here)
+    }));
+    assert_eq!(total, (3, 6));
+}
+
+#[test]
+fn a_blocking_reply_wait_refuses_to_block_a_task_that_forbids_it() {
+    let (reply, answer) = adaptif_gatotkaca_sqlite::reply::reply_channel::<u8>();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
+            answer.wait()
+        }))
+    }));
+    assert!(panicked.is_err(), "the wait would have blocked the task");
+    // A value already there is taken without waiting.
+    let (reply_b, answer_b) = adaptif_gatotkaca_sqlite::reply::reply_channel::<u8>();
+    reply_b.send(7);
+    let got = block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
+        answer_b.wait()
+    }));
+    assert_eq!(got, Ok(7));
+    drop(reply);
 }
 
 // ==== Async transaction guards ====
@@ -2030,7 +2202,7 @@ mod async_guards {
     use std::time::Instant;
 
     /// A database that would hold an abandoned session for a minute, so that a test sees one left behind.
-    fn open_strict() -> (tempfile::TempDir, GkRefCounted<GkSqliteDb>) {
+    fn open_strict() -> (tempfile::TempDir, GkArc<GkSqliteDb>) {
         let (dir, db) = open_with(
             GkSqliteConfig::builder()
                 .busy_timeout(Duration::from_secs(10))

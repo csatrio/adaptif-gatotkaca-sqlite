@@ -1,47 +1,29 @@
-//! [`intrusive_refcount!`]: makes a struct count its own owners, so it is shared as `GkRefCounted<ThatStruct>`.
+//! [`intrusive_refcount!`]: makes a struct count its own owners, so it is shared as `GkArc<ThatStruct>`.
 
 // ============================================================================
 // Macro Definition
 // ============================================================================
 
-/// Implements `GkIntrinsicRefCounted` for a struct with a `refs: AtomicU32` field, and gives it a private
-/// `into_counted`, which moves it to the heap and returns the first handle. A generic struct names its parameters
-/// first: `intrusive_refcount!(impl[T: Send] Queue<T>)`.
+/// Implements `Intrusive` (from `adaptif-gatotkaca-threadpool`) for a struct with a `refs: GkCount` field, and gives
+/// it a private `into_counted`, which moves it to the heap and returns the first `GkArc`. A generic struct names its
+/// parameters first: `intrusive_refcount!(impl[T: Send] Queue<T>)`.
+///
+/// `GkArc` aborts the process on a count that would overflow, and frees the value with the last owner.
 macro_rules! intrusive_refcount {
     (impl[$($generics:tt)*] $name:ty) => {
-        impl<$($generics)*> ::adaptif_gatotkaca_utils::GkIntrinsicRefCounted for $name {
+        // SAFETY: `gk_count` returns the inline `refs` field on every call, and no code replaces it through `&self`
+        // (`GkCount` has no operation that could).
+        unsafe impl<$($generics)*> ::adaptif_gatotkaca_threadpool::Intrusive for $name {
             #[inline]
-            fn set_ref_count(&self, val: u32, ordering: ::std::sync::atomic::Ordering) {
-                self.refs.store(val, ordering);
-            }
-
-            #[inline]
-            fn inc_ref_count(&self, ordering: ::std::sync::atomic::Ordering) -> u32 {
-                let previous = self.refs.fetch_add(1, ordering);
-                // BRANCH: handles leaked in a loop would wrap the count and free a value still in use
-                if previous >= u32::MAX / 2 {
-                    ::std::process::abort();
-                }
-                previous
-            }
-
-            #[inline]
-            fn dec_ref_count(&self, ordering: ::std::sync::atomic::Ordering) -> u32 {
-                self.refs.fetch_sub(1, ordering)
-            }
-
-            #[inline]
-            fn get_ref_count(&self, ordering: ::std::sync::atomic::Ordering) -> u32 {
-                self.refs.load(ordering)
+            fn gk_count(&self) -> &::adaptif_gatotkaca_threadpool::GkCount {
+                &self.refs
             }
         }
 
         impl<$($generics)*> $name {
-            fn into_counted(self) -> ::adaptif_gatotkaca_utils::GkRefCounted<Self> {
-                let ptr = Box::into_raw(Box::new(self));
-                // SAFETY: the pointer is fresh from `Box::into_raw`, which the default `release` undoes, and nothing
-                // else manages it.
-                unsafe { ::adaptif_gatotkaca_utils::GkRefCounted::new(ptr) }
+            #[inline]
+            fn into_counted(self) -> ::adaptif_gatotkaca_threadpool::GkArc<Self> {
+                ::adaptif_gatotkaca_threadpool::GkArc::new(self)
             }
         }
     };
@@ -60,13 +42,14 @@ pub(crate) use intrusive_refcount;
 // These need no SQLite, so Miri can run them: `cargo +nightly miri test --lib`.
 #[cfg(test)]
 mod tests {
+    use adaptif_gatotkaca_threadpool::{GkArc, GkCount};
     use std::{
-        sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+        sync::atomic::{AtomicUsize, Ordering},
         thread,
     };
 
     struct GkCountsDrops<'a> {
-        refs: AtomicU32,
+        refs: GkCount,
         drops: &'a AtomicUsize,
     }
 
@@ -82,7 +65,7 @@ mod tests {
     fn the_struct_is_dropped_once_with_the_last_handle() {
         let drops = AtomicUsize::new(0);
         let first = GkCountsDrops {
-            refs: AtomicU32::new(0),
+            refs: GkCount::new(),
             drops: &drops,
         }
         .into_counted();
@@ -92,7 +75,7 @@ mod tests {
                 scope.spawn(move || drop(handle.clone()));
             }
         });
-        assert_eq!(first.refs.load(Ordering::SeqCst), 1);
+        assert_eq!(GkArc::strong_count(&first), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         drop(first);
         assert_eq!(drops.load(Ordering::SeqCst), 1);

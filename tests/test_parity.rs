@@ -2,8 +2,8 @@
 //! databases and temporary tables, parameters of every kind, and rows that look the same on either path.
 
 use adaptif_gatotkaca_sqlite::{
-    GkJournalMode, GkOptionalExtension, GkRefCounted, GkSqliteConfig, GkSqliteDb,
-    GkSqliteErrorEnum, GkSqliteParams, GkSqliteValue, gk_named_params, gk_params, rusqlite,
+    GkArc, GkJournalMode, GkOptionalExtension, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
+    GkSqliteParams, GkSqliteValue, gk_named_params, gk_params, rusqlite,
 };
 use std::{
     thread,
@@ -13,7 +13,7 @@ use tempfile::TempDir;
 
 /// A database in a directory of its own, which goes when this does.
 struct GkScratch {
-    db: GkRefCounted<GkSqliteDb>,
+    db: GkArc<GkSqliteDb>,
     dir: TempDir,
 }
 

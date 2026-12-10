@@ -18,7 +18,7 @@ set -euo pipefail
 
 REPO=adaptif-gatotkaca-sqlite
 CLOSURE=()                            # sibling repositories this repo declares a dependency on
-EXTERNAL_OK="adaptif-gatotkaca-utils" # crates.io packages named adaptif-gatotkaca-* that may appear in the graph
+EXTERNAL_OK="adaptif-gatotkaca-utils adaptif-gatotkaca-threadpool" # crates.io packages named adaptif-gatotkaca-* that may appear in the graph
 # Stray-reference allow-list: "file|extended regex" pairs (file relative to the repo root, regex matched against the hit line).
 STRAY_ALLOW=('README.md|\.\./adaptif-gatotkaca')
 

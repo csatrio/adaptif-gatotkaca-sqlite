@@ -12,7 +12,7 @@ use crate::spin::wait_for_reply;
 use crate::{GkSqliteErrorEnum, GkSqliteRowRecord, GkSqliteRows, GkSqliteWriteOutcome};
 use adaptif_gatotkaca_utils::{
     GkOneshotPool, GkOneshotReceiver, GkOneshotSender, GkTaskThreadWaiter, GkTreiberChannelError,
-    GkTreiberPoolConfig, gk_oneshot,
+    GkTreiberPoolConfig, gk_blocking_forbidden, gk_oneshot,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -123,7 +123,22 @@ impl<T> GkReplyReceiver<T> {
     /// The sender unparks the calling thread, so a stray unpark token may remain after
     /// return; code that parks the same thread later must tolerate spurious wakeups (as
     /// `std::thread::park` always requires).
+    ///
+    /// # Panics
+    /// Inside a task wrapped by `adaptif_gatotkaca_utils::gk_forbid_blocking`, when the value is not there yet: the
+    /// wait would hold up every other task of the thread. `.await` the receiver there instead. (The oneshot's own
+    /// blocking receive, under [`wait_asleep`](Self::wait_asleep) and [`wait_timeout`](Self::wait_timeout), does the
+    /// same.)
     pub fn wait(mut self) -> Result<T, GkReplyError> {
+        // BRANCH: a task that must not block: only a value already there may be taken (before the spin, which is a
+        // wait too)
+        if gk_blocking_forbidden() {
+            match self.0.try_recv() {
+                Ok(Some(reply)) => return Ok(reply),
+                Err(e) => return Err(e.into()),
+                Ok(None) => blocking_forbidden("GkReplyReceiver::wait", ".await on the receiver"),
+            }
+        }
         if let Some(reply) = wait_for_reply(|| self.0.try_recv().transpose()) {
             return Ok(reply?);
         }
@@ -151,6 +166,16 @@ impl<T> Future for GkReplyReceiver<T> {
             .poll(cx)
             .map_err(GkReplyError::from)
     }
+}
+
+/// Panics as `adaptif-gatotkaca-utils`' own blocking calls do inside a task wrapped by `gk_forbid_blocking`.
+#[cold]
+#[inline(never)]
+pub(crate) fn blocking_forbidden(call: &'static str, instead: &'static str) -> ! {
+    panic!(
+        "{call} would block this thread inside a task wrapped by gk_forbid_blocking: every other task of the thread \
+         would wait with it. Use {instead}; or, where blocking is meant, run the call inside gk_allow_blocking."
+    );
 }
 
 /// Runs `f` with this thread's waiter. Creating a waiter allocates, so each thread keeps one; a thread whose

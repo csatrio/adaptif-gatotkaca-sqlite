@@ -4,25 +4,25 @@
 
 use crate::counter::GkCompactStr;
 use crate::refcount::intrusive_refcount;
-use adaptif_gatotkaca_utils::GkRefCounted;
-use std::{fmt, ops::Deref, sync::atomic::AtomicU32};
+use adaptif_gatotkaca_threadpool::{GkArc, GkCount};
+use std::{fmt, ops::Deref};
 
 // ============================================================================
 // Shared SQL String Definition
 // ============================================================================
 
-/// Heap SQL text that counts its own owners, shared as `GkRefCounted<GkSqlString>`.
+/// Heap SQL text that counts its own owners, shared as `GkArc<GkSqlString>`.
 pub struct GkSqlString {
-    refs: AtomicU32,
+    refs: GkCount,
     text: Box<str>,
 }
 
 intrusive_refcount!(GkSqlString);
 
 impl GkSqlString {
-    pub fn new(text: impl Into<Box<str>>) -> GkRefCounted<Self> {
+    pub fn new(text: impl Into<Box<str>>) -> GkArc<Self> {
         Self {
-            refs: AtomicU32::new(0),
+            refs: GkCount::new(),
             text: text.into(),
         }
         .into_counted()
@@ -52,7 +52,7 @@ pub enum GkSqlText {
     Owned(GkCompactStr),
     /// Heap SQL, shared between its clones: two allocations (the text and the struct that counts its owners), then
     /// none per clone.
-    Shared(GkRefCounted<GkSqlString>),
+    Shared(GkArc<GkSqlString>),
 }
 
 impl GkSqlText {
@@ -114,9 +114,9 @@ impl From<String> for GkSqlText {
     }
 }
 
-impl From<GkRefCounted<GkSqlString>> for GkSqlText {
+impl From<GkArc<GkSqlString>> for GkSqlText {
     #[inline]
-    fn from(sql: GkRefCounted<GkSqlString>) -> Self {
+    fn from(sql: GkArc<GkSqlString>) -> Self {
         Self::Shared(sql)
     }
 }

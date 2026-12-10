@@ -1,6 +1,6 @@
 //! Writer queue: the gatotkaca Treiber MPSC channel.
 //!
-//! [`writer_queue`] returns a cloneable, `Send + Sync` producing end (`GkRefCounted<`[`GkWriterTx`]`>`) and a single
+//! [`writer_queue`] returns a cloneable, `Send + Sync` producing end (`GkArc<`[`GkWriterTx`]`>`) and a single
 //! receiving end ([`GkWriterRx`]). The message type is generic, and the send path is a direct call into the channel.
 //!
 //! # Senders
@@ -46,16 +46,16 @@
 
 use crate::SqliteFastU64Map;
 use crate::refcount::intrusive_refcount;
+use adaptif_gatotkaca_threadpool::{GkArc, GkCount};
 use adaptif_gatotkaca_utils::{
-    GkReceiver, GkRefCounted, GkSender, GkTreiberChannel, GkTreiberChannelConfig,
-    GkTreiberChannelError,
+    GkReceiver, GkSender, GkTreiberChannel, GkTreiberChannelConfig, GkTreiberChannelError,
 };
 use std::{
     any::TypeId,
     cell::{Cell, RefCell},
     fmt,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -178,7 +178,7 @@ struct GkQueueShared {
     id: u64,
     /// Messages sent and not yet [`taken`](GkWriterRx::taken) by the consumer.
     queued: AtomicUsize,
-    refs: AtomicU32,
+    refs: GkCount,
     /// Set when the receiver drops; the thread-local sweep frees senders of closed queues.
     closed: AtomicBool,
 }
@@ -189,17 +189,17 @@ intrusive_refcount!(GkQueueShared);
 // Producing End State Definition
 // ============================================================================
 
-/// The producing end of a writer queue, held as `GkRefCounted<GkWriterTx<T>>`: `Clone + Send + Sync`, usable from any
+/// The producing end of a writer queue, held as `GkArc<GkWriterTx<T>>`: `Clone + Send + Sync`, usable from any
 /// thread. Dropping the last handle closes the queue.
 pub struct GkWriterTx<T: 'static> {
     /// Sends the end marker (`None`). Only `drop` touches it.
     closer: GkSender<Option<T>>,
     channel: GkTreiberChannel<Option<T>>,
-    shared: GkRefCounted<GkQueueShared>,
+    shared: GkArc<GkQueueShared>,
     /// [`send_end_marker`], picked where `T: Send` is known. Neither this struct nor its `GkIntrinsicRefCounted` may ask
     /// for `T: Send`: the compiler then overflows on a message type that holds a handle to its own queue.
     close: fn(&mut GkSender<Option<T>>),
-    refs: AtomicU32,
+    refs: GkCount,
 }
 
 intrusive_refcount!(impl[T: 'static] GkWriterTx<T>);
@@ -227,17 +227,14 @@ fn send_end_marker<T: Send>(closer: &mut GkSender<Option<T>>) {
 /// pointer, with the message type's id and the destructor compiled for it.
 struct GkTlsSender {
     message: TypeId,
-    shared: GkRefCounted<GkQueueShared>,
+    shared: GkArc<GkQueueShared>,
     /// The leaked `Box<GkSender<Option<T>>>`.
     sender: NonNull<()>,
     drop_sender: unsafe fn(NonNull<()>),
 }
 
 impl GkTlsSender {
-    fn new<T: Send + 'static>(
-        shared: GkRefCounted<GkQueueShared>,
-        sender: GkSender<Option<T>>,
-    ) -> Self {
+    fn new<T: Send + 'static>(shared: GkArc<GkQueueShared>, sender: GkSender<Option<T>>) -> Self {
         /// # Safety
         /// `sender` is a leaked `Box<GkSender<Option<T>>>`, and is not used again.
         unsafe fn drop_boxed<T: Send + 'static>(sender: NonNull<()>) {
@@ -440,7 +437,7 @@ pub struct GkWriterRx<T: Send + 'static> {
     receiver: GkReceiver<Option<T>>,
     /// The end marker arrived: every [`GkWriterTx`] is gone.
     ended: bool,
-    shared: GkRefCounted<GkQueueShared>,
+    shared: GkArc<GkQueueShared>,
 }
 
 impl<T: Send + 'static> GkWriterRx<T> {
@@ -519,13 +516,13 @@ impl<T: Send + 'static> fmt::Debug for GkWriterRx<T> {
 /// receiver.
 pub fn writer_queue<T: Send + 'static>(
     config: &GkWriterQueueConfig,
-) -> Result<(GkRefCounted<GkWriterTx<T>>, GkWriterRx<T>), GkQueueError> {
+) -> Result<(GkArc<GkWriterTx<T>>, GkWriterRx<T>), GkQueueError> {
     // BRANCH: a queue that holds nothing can never accept a message
     if config.capacity == 0 {
         return Err(GkQueueError::INVALID_CONFIG);
     }
     let shared = GkQueueShared {
-        refs: AtomicU32::new(0),
+        refs: GkCount::new(),
         id: QUEUE_ID.fetch_add(1, Ordering::Relaxed),
         queued: AtomicUsize::new(0),
         closed: AtomicBool::new(false),
@@ -538,7 +535,7 @@ pub fn writer_queue<T: Send + 'static>(
     let closer = channel.sender()?;
     let receiver = channel.receiver()?;
     let tx = GkWriterTx {
-        refs: AtomicU32::new(0),
+        refs: GkCount::new(),
         channel,
         shared: shared.clone(),
         closer,

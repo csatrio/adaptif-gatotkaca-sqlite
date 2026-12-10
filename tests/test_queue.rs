@@ -2,7 +2,7 @@
 // Import Definition
 // ============================================================================
 
-use adaptif_gatotkaca_sqlite::GkRefCounted;
+use adaptif_gatotkaca_sqlite::GkArc;
 use adaptif_gatotkaca_sqlite::queue::{
     GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx, writer_queue,
 };
@@ -25,7 +25,7 @@ const LIMIT: Duration = Duration::from_secs(20);
 // ============================================================================
 
 /// Both ends of one queue.
-type GkEnds<T> = (GkRefCounted<GkWriterTx<T>>, GkWriterRx<T>);
+type GkEnds<T> = (GkArc<GkWriterTx<T>>, GkWriterRx<T>);
 
 fn queue<T: Send + 'static>(capacity: usize) -> GkEnds<T> {
     writer_queue(&GkWriterQueueConfig::default().with_capacity(capacity)).expect("queue is created")
@@ -437,7 +437,7 @@ thread_local! {
 
 /// Sends from a thread-local destructor, when the thread's own sender map may already be destroyed.
 struct GkAtExit {
-    tx: GkRefCounted<GkWriterTx<u32>>,
+    tx: GkArc<GkWriterTx<u32>>,
 }
 
 impl Drop for GkAtExit {
@@ -461,7 +461,7 @@ fn sending_while_thread_locals_are_destroyed_still_delivers() {
 
 /// Sends again from its own destructor (a re-entrant send while senders are swept or released).
 struct GkEcho {
-    tx: Option<GkRefCounted<GkWriterTx<GkEcho>>>,
+    tx: Option<GkArc<GkWriterTx<GkEcho>>>,
     drops: &'static AtomicUsize,
 }
 

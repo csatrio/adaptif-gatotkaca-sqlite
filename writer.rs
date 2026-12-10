@@ -24,7 +24,7 @@ use crate::{
     sqltext::GkSqlText,
     thread_options::GkThreadOptions,
 };
-use adaptif_gatotkaca_utils::GkRefCounted;
+use adaptif_gatotkaca_threadpool::{GkArc, GkCount};
 use crossbeam_utils::Backoff;
 use rusqlite::{
     Batch, CachedStatement, Connection, InterruptHandle, OpenFlags, Row, Statement,
@@ -38,7 +38,7 @@ use std::{
     ops::Deref,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::NonNull,
-    sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU8, AtomicU64, Ordering},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -95,7 +95,7 @@ enum GkInternal {
     BeginSession {
         caller: GkCallerId,
         behavior: TransactionBehavior,
-        ticket: GkRefCounted<GkBeginTicket>,
+        ticket: GkArc<GkBeginTicket>,
         reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
     },
     /// Savepoints of a session whose guards were dropped unended: each is rolled back to and released, innermost
@@ -111,7 +111,7 @@ impl GkInternalMsg {
     pub(crate) fn begin_session(
         caller: GkCallerId,
         behavior: TransactionBehavior,
-        ticket: GkRefCounted<GkBeginTicket>,
+        ticket: GkArc<GkBeginTicket>,
         reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
     ) -> Self {
         Self(GkInternal::BeginSession {
@@ -135,7 +135,7 @@ impl GkInternalMsg {
 pub(crate) struct GkBeginTicket {
     /// The session's id, once started.
     id: AtomicU64,
-    refs: AtomicU32,
+    refs: GkCount,
     state: AtomicU8,
 }
 
@@ -146,10 +146,10 @@ const TICKET_STARTED: u8 = 1;
 const TICKET_ABANDONED: u8 = 2;
 
 impl GkBeginTicket {
-    pub(crate) fn new() -> GkRefCounted<Self> {
+    pub(crate) fn new() -> GkArc<Self> {
         Self {
             id: AtomicU64::new(0),
-            refs: AtomicU32::new(0),
+            refs: GkCount::new(),
             state: AtomicU8::new(TICKET_WAITING),
         }
         .into_counted()
@@ -185,19 +185,19 @@ impl GkBeginTicket {
 // Message & Command Definitions
 // ============================================================================
 
-/// The column names of one result set, shared by its rows as `GkRefCounted<GkColumnNames>`. A name of up to 24 bytes
+/// The column names of one result set, shared by its rows as `GkArc<GkColumnNames>`. A name of up to 24 bytes
 /// is held inline, so most result sets cost one allocation for their names, not one per column.
 pub struct GkColumnNames {
-    refs: AtomicU32,
+    refs: GkCount,
     names: Box<[GkCompactStr]>,
 }
 
 intrusive_refcount!(GkColumnNames);
 
 impl GkColumnNames {
-    pub fn new(names: Box<[GkCompactStr]>) -> GkRefCounted<Self> {
+    pub fn new(names: Box<[GkCompactStr]>) -> GkArc<Self> {
         Self {
-            refs: AtomicU32::new(0),
+            refs: GkCount::new(),
             names,
         }
         .into_counted()
@@ -229,7 +229,7 @@ pub struct GkSqliteRows {
 
 #[derive(Clone)]
 pub struct GkSqliteRowRecord {
-    pub column_names: GkRefCounted<GkColumnNames>,
+    pub column_names: GkArc<GkColumnNames>,
     pub values: SmallVec<[GkSqliteValue; 8]>,
 }
 
@@ -257,7 +257,7 @@ type GkPendingSession = (
     GkReplySender<Result<u64, GkSqliteErrorEnum>>,
     Instant,
     &'static str,
-    Option<GkRefCounted<GkBeginTicket>>,
+    Option<GkArc<GkBeginTicket>>,
 );
 
 /// Identifies the thread a message comes from. A transaction opened with `BEGIN` or `SAVEPOINT` belongs to it, as it
@@ -507,7 +507,7 @@ pub enum GkSqliteMsg {
 struct GkWriterFlags {
     /// The [`GkCallerId`] holding a transaction, or 0.
     holder: AtomicU64,
-    refs: AtomicU32,
+    refs: GkCount,
     /// Autocommit mode: 1 on, 0 off.
     autocommit: AtomicU8,
     /// Whether writes of different callers may share a transaction: 1 yes, 0 no.
@@ -535,7 +535,7 @@ const SEAT_CLOSED: u8 = 3;
 /// `owner` says who may touch `writer`: only the thread that set it to [`SEAT_WRITER`] or [`SEAT_CALLER`].
 struct GkWriterSeat {
     writer: UnsafeCell<Option<GkWriter>>,
-    refs: AtomicU32,
+    refs: GkCount,
     owner: AtomicU8,
 }
 
@@ -548,10 +548,10 @@ unsafe impl Sync for GkWriterSeat {}
 
 impl GkWriterSeat {
     /// Held by the writer thread, which fills it.
-    fn new() -> GkRefCounted<Self> {
+    fn new() -> GkArc<Self> {
         Self {
             writer: UnsafeCell::new(None),
-            refs: AtomicU32::new(0),
+            refs: GkCount::new(),
             owner: AtomicU8::new(SEAT_WRITER),
         }
         .into_counted()
@@ -633,21 +633,21 @@ pub struct GkSqliteWriterHandle {
     thread: Option<JoinHandle<()>>,
     /// Interrupts what the writer connection is running.
     interrupt: InterruptHandle,
-    sender: GkRefCounted<GkWriterTx<GkSqliteMsg>>,
-    committed: GkRefCounted<GkSqliteCommitCounter>,
-    flags: GkRefCounted<GkWriterFlags>,
-    seat: GkRefCounted<GkWriterSeat>,
+    sender: GkArc<GkWriterTx<GkSqliteMsg>>,
+    committed: GkArc<GkSqliteCommitCounter>,
+    flags: GkArc<GkWriterFlags>,
+    seat: GkArc<GkWriterSeat>,
     /// Whether a blocked caller waits awake for its reply before it sleeps.
     caller_spin: bool,
 }
 
 /// What the writer shares with the database that owns it.
 pub(crate) struct GkWriterShared {
-    pub(crate) committed: GkRefCounted<GkSqliteCommitCounter>,
+    pub(crate) committed: GkArc<GkSqliteCommitCounter>,
     /// The slots of the threads that use the database: the writer unlinks those of threads that exited.
-    pub(crate) slots: GkRefCounted<GkSlotRegistry>,
+    pub(crate) slots: GkArc<GkSlotRegistry>,
     /// The run-time registrations: the writer frees the ones replaced.
-    pub(crate) setup: GkRefCounted<GkSetupList>,
+    pub(crate) setup: GkArc<GkSetupList>,
 }
 
 impl GkSqliteWriterHandle {
@@ -665,7 +665,7 @@ impl GkSqliteWriterHandle {
         let path_string = path.to_string();
         let committed = shared.committed.clone();
         let flags = GkWriterFlags {
-            refs: AtomicU32::new(0),
+            refs: GkCount::new(),
             autocommit: AtomicU8::new(1),
             autobatch: AtomicU8::new(1),
             holder: AtomicU64::new(0),
@@ -742,7 +742,7 @@ impl GkSqliteWriterHandle {
     }
 
     #[inline(always)]
-    pub fn sender(&self) -> &GkRefCounted<GkWriterTx<GkSqliteMsg>> {
+    pub fn sender(&self) -> &GkArc<GkWriterTx<GkSqliteMsg>> {
         &self.sender
     }
 
@@ -1016,7 +1016,7 @@ struct GkWriter {
     acks: Vec<GkSqlitePendingAck>,
     /// Callers whose transaction ended without their asking, until they acknowledge it or their thread exits (its
     /// slot closes).
-    aborted: Vec<(GkCallerId, GkRefCounted<GkThreadSlot>)>,
+    aborted: Vec<(GkCallerId, GkArc<GkThreadSlot>)>,
     batch_start: Instant,
     busy_timeout: Duration,
     /// A transaction or session unused this long is rolled back.
@@ -1025,13 +1025,13 @@ struct GkWriter {
     /// queued must not run on its own. Forgotten once the queue has been found empty, when nothing of theirs is left.
     departed: Vec<GkCallerId>,
     /// The slot of the thread holding the writer, to roll its transaction back as soon as the thread exits.
-    lease_slot: Option<GkRefCounted<GkThreadSlot>>,
-    slots: GkRefCounted<GkSlotRegistry>,
-    setup: GkRefCounted<GkSetupList>,
-    committed: GkRefCounted<GkSqliteCommitCounter>,
+    lease_slot: Option<GkArc<GkThreadSlot>>,
+    slots: GkArc<GkSlotRegistry>,
+    setup: GkArc<GkSetupList>,
+    committed: GkArc<GkSqliteCommitCounter>,
     /// The last sequence number handed out; ahead of `committed` while a transaction is open.
     seq: u64,
-    flags: GkRefCounted<GkWriterFlags>,
+    flags: GkArc<GkWriterFlags>,
     max_batch: usize,
     /// Writes taken into the open batch, failed ones included. 0: no batch is open.
     batch_len: usize,
@@ -1647,7 +1647,7 @@ impl GkWriter {
         id: u64,
         reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
         begin: &'static str,
-        ticket: Option<GkRefCounted<GkBeginTicket>>,
+        ticket: Option<GkArc<GkBeginTicket>>,
     ) -> bool {
         // BRANCH: nobody waits for it any more: not begun
         if ticket.as_ref().is_some_and(|t| t.abandoned()) {
@@ -1714,7 +1714,7 @@ impl GkWriter {
         caller: GkCallerId,
         behavior: TransactionBehavior,
         reply: GkReplySender<Result<u64, GkSqliteErrorEnum>>,
-        ticket: Option<GkRefCounted<GkBeginTicket>>,
+        ticket: Option<GkArc<GkBeginTicket>>,
     ) {
         let begin = begin_sql(behavior);
         // BRANCH: waiting for a transaction the caller holds would never end
@@ -2017,7 +2017,7 @@ struct GkWriterSetup {
     options: GkConnectionOptions,
     shared: GkWriterShared,
     idle_limit: Duration,
-    flags: GkRefCounted<GkWriterFlags>,
+    flags: GkArc<GkWriterFlags>,
     /// Whether the writer stays awake a moment for the next message before it sleeps.
     spin: bool,
 }
@@ -2518,13 +2518,13 @@ pub(crate) fn records_from_conn(
     Ok(records)
 }
 
-fn column_names_of(stmt: &Statement<'_>) -> GkRefCounted<GkColumnNames> {
+fn column_names_of(stmt: &Statement<'_>) -> GkArc<GkColumnNames> {
     GkColumnNames::new(stmt.column_names().map(GkCompactStr::new).collect())
 }
 
 fn record_from_row(
     row: &Row<'_>,
-    column_names: GkRefCounted<GkColumnNames>,
+    column_names: GkArc<GkColumnNames>,
 ) -> Result<GkSqliteRowRecord, GkSqliteErrorEnum> {
     let mut values = SmallVec::with_capacity(column_names.len());
     for column in 0..column_names.len() {

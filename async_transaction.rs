@@ -28,7 +28,7 @@ use crate::{
         GkSqliteWriteCommand,
     },
 };
-use adaptif_gatotkaca_utils::GkRefCounted;
+use adaptif_gatotkaca_threadpool::GkArc;
 use rusqlite::{Row, TransactionBehavior};
 use smallvec::SmallVec;
 use std::{
@@ -46,7 +46,7 @@ use std::{
 struct GkAsyncSession {
     /// Savepoints whose guards were dropped unended, innermost first: undone ahead of the session's next message.
     unwind: SmallVec<[GkCompactStr; 2]>,
-    db: GkRefCounted<GkSqliteDb>,
+    db: GkArc<GkSqliteDb>,
     id: u64,
 }
 
@@ -500,7 +500,7 @@ enum GkBeginState {
     /// Sent to the writer; the ticket settles who ends the session if this future is dropped first.
     Sent(
         GkReplyReceiver<Result<u64, GkSqliteErrorEnum>>,
-        GkRefCounted<GkBeginTicket>,
+        GkArc<GkBeginTicket>,
     ),
     /// Could not be sent.
     Failed(Option<GkSqliteErrorEnum>),
@@ -516,7 +516,8 @@ enum GkBeginState {
 #[must_use = "futures do nothing unless polled; a dropped one begins no transaction"]
 pub struct GkBeginFuture {
     state: GkBeginState,
-    db: GkRefCounted<GkSqliteDb>,
+    /// `None` only with the state `Failed`: the database was not in a `GkArc` to hold.
+    db: Option<GkArc<GkSqliteDb>>,
 }
 
 impl Unpin for GkBeginFuture {}
@@ -542,7 +543,10 @@ impl Future for GkBeginFuture {
         let this = self.get_mut();
         // BRANCH: the first poll: the `BEGIN` goes now
         if let GkBeginState::Unsent(behavior) = this.state {
-            this.state = this.db.send_begin(behavior);
+            this.state = match &this.db {
+                Some(db) => db.send_begin(behavior),
+                None => GkBeginState::Failed(Some(NOT_IN_A_GKARC)),
+            };
         }
         let reply = match &mut this.state {
             GkBeginState::Unsent(_) => unreachable!("sent above"),
@@ -562,18 +566,20 @@ impl Future for GkBeginFuture {
         };
         // Answered: from here the transaction, if any, is the guard's to end, not this future's.
         this.state = GkBeginState::Done;
-        Poll::Ready(match reply {
-            Ok(Ok(id)) => Ok(GkAsyncTransaction {
+        Poll::Ready(match (reply, &this.db) {
+            (Ok(Ok(id)), Some(db)) => Ok(GkAsyncTransaction {
                 session: GkAsyncSession {
                     unwind: SmallVec::new(),
-                    db: this.db.clone(),
+                    db: db.clone(),
                     id,
                 },
                 depth: 0,
                 done: false,
             }),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(GkSqliteErrorEnum::WriterDead),
+            // Only `Sent` has a reply, and only a future with a database is sent.
+            (Ok(Ok(_)), None) => unreachable!("a BEGIN was sent without a database"),
+            (Ok(Err(e)), _) => Err(e),
+            (Err(_), _) => Err(GkSqliteErrorEnum::WriterDead),
         })
     }
 }
@@ -582,10 +588,11 @@ impl Drop for GkBeginFuture {
     fn drop(&mut self) {
         // BRANCH: dropped unanswered, and the writer had already begun the session: it is rolled back
         if let GkBeginState::Sent(_, ticket) = &self.state
+            && let Some(db) = &self.db
             && let Some(id) = ticket.abandon()
         {
             // `Err`: the writer is gone, and the session with it.
-            let _ = self.db.writer.sender().send(GkSqliteMsg::EndSession {
+            let _ = db.writer.sender().send(GkSqliteMsg::EndSession {
                 session_id: id,
                 commit: false,
                 reply: None,
@@ -597,6 +604,11 @@ impl Drop for GkBeginFuture {
 // ============================================================================
 // Constructors Definition
 // ============================================================================
+
+/// The error of an async transaction begun on a database taken out of its `GkArc`.
+const NOT_IN_A_GKARC: GkSqliteErrorEnum = GkSqliteErrorEnum::InvalidInput(
+    "this database was taken out of its GkArc; an async transaction needs it in one",
+);
 
 impl GkSqliteDb {
     /// Begins a transaction for async code, `BEGIN DEFERRED` as [`unchecked_transaction`](Self::unchecked_transaction):
@@ -610,9 +622,14 @@ impl GkSqliteDb {
 
     /// [`transaction_async`](Self::transaction_async), starting with the `BEGIN` of `behavior`.
     pub fn transaction_async_with_behavior(&self, behavior: TransactionBehavior) -> GkBeginFuture {
+        let db = self.counted();
         GkBeginFuture {
-            state: GkBeginState::Unsent(behavior),
-            db: self.counted(),
+            // BRANCH: taken out of its `GkArc`: the guard could not hold the database open
+            state: match db {
+                Some(_) => GkBeginState::Unsent(behavior),
+                None => GkBeginState::Failed(Some(NOT_IN_A_GKARC)),
+            },
+            db,
         }
     }
 

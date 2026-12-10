@@ -383,8 +383,14 @@ impl GkSqliteDb {
                  inside it",
             )));
         }
+        // BRANCH: taken out of its `GkArc`: a read on another thread cannot hold this database open
+        let Some(db) = self.counted() else {
+            return GkSqliteFuture::ready(Err(GkSqliteErrorEnum::InvalidInput(
+                "this database was taken out of its GkArc; a pooled read needs it in one",
+            )));
+        };
         let (reply, answer) = reply_channel();
-        pool.spawn_read(GkReadJob::new(self.counted(), reply, read));
+        pool.spawn_read(GkReadJob::new(db, reply, read));
         GkSqliteFuture::from_writer(Ok(answer))
     }
 
