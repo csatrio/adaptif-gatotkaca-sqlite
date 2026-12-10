@@ -64,9 +64,9 @@ fn begin_sql(behavior: TransactionBehavior) -> &'static str {
 }
 const SQL_COMMIT: &str = "COMMIT";
 const SQL_ROLLBACK: &str = "ROLLBACK";
-const SQL_SAVEPOINT: &str = "SAVEPOINT gk_sp";
-const SQL_RELEASE: &str = "RELEASE gk_sp";
-const SQL_ROLLBACK_TO: &str = "ROLLBACK TO gk_sp";
+const SQL_SAVEPOINT: &str = "SAVEPOINT _gk_writer";
+const SQL_RELEASE: &str = "RELEASE _gk_writer";
+const SQL_ROLLBACK_TO: &str = "ROLLBACK TO _gk_writer";
 const SQL_CHECKPOINT: &str = "PRAGMA wal_checkpoint(PASSIVE)";
 
 pub const CTL_COMMIT: u32 = 1;
@@ -99,6 +99,11 @@ enum GkInternal {
         names: SmallVec<[GkCompactStr; 2]>,
         session_id: u64,
     },
+    /// Rolls a session back as lost: what a guard in it was to undo may still be there.
+    AbandonSession {
+        reply: GkCounterReply,
+        session_id: u64,
+    },
 }
 
 impl GkInternalMsg {
@@ -120,6 +125,11 @@ impl GkInternalMsg {
     /// Undoes and releases the savepoints `names` (innermost first) of session `session_id`.
     pub(crate) fn session_unwind(session_id: u64, names: SmallVec<[GkCompactStr; 2]>) -> Self {
         Self(GkInternal::SessionUnwind { names, session_id })
+    }
+
+    /// Rolls session `session_id` back, if it still is, and tells its next message that it was lost.
+    pub(crate) fn abandon_session(session_id: u64, reply: GkCounterReply) -> Self {
+        Self(GkInternal::AbandonSession { reply, session_id })
     }
 }
 
@@ -1088,9 +1098,9 @@ fn sp_release(conn: &Connection) -> rusqlite::Result<()> {
     exec_cached(conn, SQL_RELEASE)
 }
 
-/// Undoes the writes since `sp_begin`. If that cannot be done on its own, the whole transaction goes: `settle` then
-/// fails the batch, instead of committing a write that is reported as failed.
-fn sp_rollback(conn: &Connection) {
+/// Undoes the writes since `sp_begin`. `false`: that could not be done on its own, and the whole transaction is gone:
+/// rolled back here (or by SQLite already), rather than committing a write that is reported as failed.
+fn sp_rollback(conn: &Connection) -> bool {
     let undone = exec_cached(conn, SQL_ROLLBACK_TO).and_then(|()| sp_release(conn));
     // BRANCH: still in a transaction that holds the failed write (SQLite may have ended it itself)
     if let Err(e) = undone
@@ -1100,7 +1110,9 @@ fn sp_rollback(conn: &Connection) {
         if let Err(e) = exec_cached(conn, SQL_ROLLBACK) {
             log::error!("SQLite ROLLBACK failed: {e:?}");
         }
+        return false;
     }
+    !conn.is_autocommit()
 }
 
 /// Runs one write command atomically inside the open transaction.
@@ -1127,7 +1139,7 @@ fn execute_write_isolated(
         }
         // BRANCH: Multi-statement command failed, undo its partial effects
         Err(e) => {
-            sp_rollback(conn);
+            let _ = sp_rollback(conn);
             Err(e)
         }
     }
@@ -1353,11 +1365,41 @@ impl GkWriter {
         (result, end)
     }
 
+    /// [`run_guarded`](Self::run_guarded) for a closure inside the transaction a caller holds, in a savepoint of its
+    /// own: what it did is undone when it fails, and the rest of the transaction stays.
+    fn run_in_holder(
+        &mut self,
+        body: GkTransactionBody,
+        on_panic: GkPanicError,
+    ) -> (Result<(), GkSqliteErrorEnum>, GkClosureEnd) {
+        if let Err(e) = sp_begin(&self.conn) {
+            discard(body);
+            return (Err(e.into()), GkClosureEnd::Kept);
+        }
+        let (result, mut end) = self.run_guarded(body, on_panic);
+        match (end, &result) {
+            // A savepoint left open is committed with the transaction.
+            (GkClosureEnd::Kept, Ok(())) => {
+                let _ = sp_release(&self.conn);
+            }
+            // BRANCH: it could not be undone alone (the closure ended a savepoint around it): the holder lost it all
+            (GkClosureEnd::Kept, Err(_)) => {
+                if !sp_rollback(&self.conn) {
+                    end = GkClosureEnd::Lost;
+                }
+            }
+            // What it began after its commit is kept only if it succeeded.
+            (GkClosureEnd::Committed, Err(_)) => self.rollback(),
+            _ => {}
+        }
+        (result, end)
+    }
+
     /// Runs a closure on the connection and answers with the commit counter.
     fn on_connection(&mut self, body: GkTransactionBody, reply: GkCounterReply) {
         // Only inside the holder's transaction is there one to lose: on its own, what the closure does is its own.
         let (mut result, end) = if self.lease.is_some() {
-            self.run_guarded(body, GkPanicError::CONNECTION_CLOSURE)
+            self.run_in_holder(body, GkPanicError::CONNECTION_CLOSURE)
         } else {
             let result = run_body(body, &mut self.conn, GkPanicError::CONNECTION_CLOSURE);
             (result, GkClosureEnd::Kept)
@@ -1379,10 +1421,6 @@ impl GkWriter {
         } else {
             // BRANCH: the closure committed the holder's transaction itself: published, as a body's commit is
             if end == GkClosureEnd::Committed {
-                // What it began since is kept only if it succeeded.
-                if result.is_err() {
-                    self.rollback();
-                }
                 self.seq += 1;
                 self.committed.store(self.seq, Ordering::Release);
             }
@@ -1402,9 +1440,10 @@ impl GkWriter {
         let Some(index) = self.aborted.iter().position(|(id, _)| *id == caller) else {
             return Some(job);
         };
-        // BRANCH: a read does no harm, nor a closure on the connection, which never joins a transaction by itself
+        // BRANCH: a read does no harm, nor a setting. A closure on the connection may write, which would commit on its
+        // own: refused as a write is
         if matches!(&job, GkJob::Rows(cmd, _) if !self.writes(cmd))
-            || matches!(job, GkJob::Connection(..) | GkJob::Setting(..))
+            || matches!(job, GkJob::Setting(..))
         {
             return Some(job);
         }
@@ -1459,26 +1498,7 @@ impl GkWriter {
             }
             GkJob::Closure(body, reply) => {
                 let before = self.conn.total_changes();
-                let (result, end) = match sp_begin(&self.conn) {
-                    Ok(()) => {
-                        let (result, end) = self.run_guarded(body, GkPanicError::TRANSACTION_BODY);
-                        match (end, &result) {
-                            // A savepoint left open is committed with the transaction.
-                            (GkClosureEnd::Kept, Ok(())) => {
-                                let _ = sp_release(&self.conn);
-                            }
-                            (GkClosureEnd::Kept, Err(_)) => sp_rollback(&self.conn),
-                            // What it began after its commit is kept only if it succeeded.
-                            (GkClosureEnd::Committed, Err(_)) => self.rollback(),
-                            _ => {}
-                        }
-                        (result, end)
-                    }
-                    Err(e) => {
-                        discard(body);
-                        (Err(e.into()), GkClosureEnd::Kept)
-                    }
-                };
+                let (result, end) = self.run_in_holder(body, GkPanicError::TRANSACTION_BODY);
                 self.look_for_private_schema();
                 self.seq += 1;
                 // BRANCH: the body committed the transaction itself
@@ -1715,7 +1735,7 @@ impl GkWriter {
                 Ok((rows, self.conn.last_insert_rowid()))
             }
             Err(e) => {
-                sp_rollback(&self.conn);
+                let _ = sp_rollback(&self.conn);
                 Err(e)
             }
         };
@@ -1949,6 +1969,14 @@ impl GkWriter {
         }
     }
 
+    /// Rolls session `id` back as lost, if it holds the writer.
+    fn abandon_session(&mut self, id: u64) {
+        if self.holds_session(id) {
+            self.release(true);
+            self.drain_pending();
+        }
+    }
+
     /// Rolls back to and releases the savepoints `names` of session `id`, innermost first, stopping at the first that
     /// fails: a release after a failed `ROLLBACK TO` would keep what was to be undone. Sent ahead of the next message
     /// of the session's guard, which has no way to wait for it in `Drop`.
@@ -1967,8 +1995,7 @@ impl GkWriter {
                 log::error!(
                     "a dropped savepoint {name} could not be undone ({e}); rolling the session back"
                 );
-                self.release(true);
-                self.drain_pending();
+                self.abandon_session(id);
                 return;
             }
         }
@@ -2542,6 +2569,10 @@ fn run_writer_loop(
                 } => writer.begin_session(caller, behavior, reply, Some(ticket)),
                 GkInternal::SessionUnwind { names, session_id } => {
                     writer.unwind_session(session_id, &names);
+                }
+                GkInternal::AbandonSession { reply, session_id } => {
+                    writer.abandon_session(session_id);
+                    reply.send(Ok(writer.committed.load(Ordering::Acquire)));
                 }
             },
             GkSqliteMsg::Control { cmd, arg, reply } => match cmd {

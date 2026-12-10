@@ -3089,3 +3089,135 @@ fn what_a_closure_runs_after_its_commit_is_its_own() {
         assert_eq!(ids(&db), [1, 2, 3, 5, 6, 7], "autocommit = {autocommit}");
     }
 }
+
+fn failed() -> GkSqliteErrorEnum {
+    GkSqliteErrorEnum::InvalidInput("by the test")
+}
+
+/// Inside the thread's own transaction a connection closure is atomic, as a `transaction` closure is.
+#[test]
+fn a_failing_connection_closure_keeps_nothing_in_the_threads_transaction() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    db.execute_batch("BEGIN; INSERT INTO t VALUES (1)").unwrap();
+    let outcome: Result<(), _> = db.writer_connection(|conn| {
+        conn.execute("INSERT INTO t VALUES (2)", [])?;
+        Err(failed())
+    });
+    assert!(outcome.is_err());
+    let outcome: Result<(), _> = db.writer_connection(|conn| {
+        conn.execute("INSERT INTO t VALUES (3)", [])?;
+        panic!("expected by the test")
+    });
+    assert!(outcome.is_err());
+    db.execute_batch("COMMIT").unwrap();
+    assert_eq!(ids(&db), [1]);
+}
+
+/// A closure that rolls back past its own savepoint and fails takes the thread's transaction with it: the thread is
+/// told.
+#[test]
+fn a_closure_that_cannot_be_undone_alone_aborts_the_threads_transaction() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    db.execute_batch("BEGIN; INSERT INTO t VALUES (1); SAVEPOINT a")
+        .unwrap();
+    let outcome: Result<(), _> = db.transaction(|conn| {
+        conn.execute("INSERT INTO t VALUES (2)", [])?;
+        conn.execute_batch("ROLLBACK TO a")?;
+        Err(failed())
+    });
+    assert!(outcome.is_err());
+    assert!(matches!(
+        db.execute("INSERT INTO t VALUES (3)", ()),
+        Err(GkSqliteErrorEnum::TransactionAborted)
+    ));
+    db.execute_batch("ROLLBACK").unwrap();
+    assert!(ids(&db).is_empty());
+}
+
+#[test]
+fn a_closures_savepoint_is_not_the_writers() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let outcome: Result<(), _> = db.transaction(|conn| {
+        conn.execute("INSERT INTO t VALUES (1)", [])?;
+        conn.execute_batch("SAVEPOINT gk_sp")?;
+        conn.execute("INSERT INTO t VALUES (2)", [])?;
+        Err(failed())
+    });
+    assert!(outcome.is_err());
+    assert!(ids(&db).is_empty());
+}
+
+#[test]
+fn a_connection_closure_after_a_lost_transaction_is_refused_until_acknowledged() {
+    let config = GkSqliteConfig {
+        idle_transaction_timeout: Duration::from_millis(50),
+        ..GkSqliteConfig::default()
+    };
+    let (_dir, db) = open_with(config);
+    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    db.execute_batch("BEGIN; INSERT INTO t VALUES (1)").unwrap();
+    thread::sleep(Duration::from_millis(300));
+    let outcome = db.writer_connection(|conn| Ok(conn.execute("INSERT INTO t VALUES (2)", [])?));
+    assert!(
+        matches!(outcome, Err(GkSqliteErrorEnum::TransactionAborted)),
+        "{outcome:?}"
+    );
+    db.execute_batch("ROLLBACK").unwrap();
+    db.writer_connection(|conn| Ok(conn.execute("INSERT INTO t VALUES (3)", [])?))
+        .unwrap();
+    assert_eq!(ids(&db), [3]);
+}
+
+/// A savepoint guard that cannot undo its writes when dropped takes the transaction with it, rather than leave them
+/// for `commit`.
+#[cfg(feature = "hooks")]
+#[test]
+fn a_dropped_savepoint_that_cannot_be_undone_is_never_committed() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Savepoint {
+            operation: TransactionOperation::Rollback,
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))
+    .unwrap();
+    let mut transaction = db.unchecked_transaction().unwrap();
+    {
+        let savepoint = transaction.savepoint().unwrap();
+        savepoint.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    }
+    let committed = transaction.commit();
+    assert!(
+        matches!(committed, Err(GkSqliteErrorEnum::TransactionAborted)),
+        "{committed:?}"
+    );
+    assert!(ids(&db).is_empty());
+}
+
+/// A WAL hook runs after the commit: its failure must not report committed writes as lost.
+#[cfg(feature = "hooks")]
+#[test]
+fn a_failing_wal_hook_does_not_fail_committed_writes() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    db.wal_hook(Some(|_: &mut rusqlite::hooks::Wal, _: std::ffi::c_int| {
+        Err(rusqlite::Error::InvalidQuery)
+    }))
+    .unwrap();
+    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    db.transaction(|conn| Ok(conn.execute("INSERT INTO t VALUES (2)", [])?))
+        .unwrap();
+    assert_eq!(ids(&db), [1, 2]);
+}

@@ -34,6 +34,12 @@
 - A closure that committed its transaction and then returned `Err` did not publish the commit, and outside autocommit mode a closure's `COMMIT` failed the writes batched with it although they were committed. With `hooks`, a closure now has a transaction of its own also outside autocommit mode, and a failure after its `COMMIT` no longer fails the call or refuses what it runs next.
 - Writes that a thread had queued before it exited holding a transaction could run on their own, committed, while other threads kept the writer busy.
 - Dropping the database could commit writes that waited behind a transaction, which should fail.
+- Inside a thread's own transaction, a `writer_connection` closure that failed or panicked left its writes in it. It now runs in a savepoint, as a `transaction` closure does.
+- A closure that could not be undone alone (it had rolled back or released a savepoint around it) took the thread's transaction with it without saying so; the thread now gets `TransactionAborted`.
+- A savepoint guard whose rollback failed when dropped left its writes for `commit`; the whole transaction is rolled back instead.
+- A `writer_connection` closure ran, and committed on its own, for a thread whose transaction had been lost and not yet acknowledged. It is refused with `TransactionAborted`, as a write is.
+- A `wal_hook` that failed made committed writes look failed.
+- A closure's own `SAVEPOINT gk_sp` collided with the writer's, keeping writes of a closure that failed. The writer's is now `_gk_writer`.
 - `execute_many` of a statement that changes no row reported an earlier write's count.
 - `backup` of a WAL database never finished while writes went on: it copies one snapshot now.
 - `serialize` and the schema lookups failed for, or answered stale about, a schema named with an SQL keyword.

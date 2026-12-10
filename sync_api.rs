@@ -14,7 +14,7 @@ use crate::{
     router::{self, is_explicit_transaction_sql},
     sqlscan::push_quoted_identifier,
     writer::{
-        GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, GkTransactionBody,
+        GkInternalMsg, GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, GkTransactionBody,
         records_from_conn,
     },
 };
@@ -505,6 +505,14 @@ impl GkSqliteDb {
             action,
             reply,
         })
+    }
+
+    /// Rolls session `session_id` back as lost: its next call fails with `TransactionAborted`.
+    pub(crate) fn abandon_session(&self, session_id: u64) {
+        // `Err`: the writer is gone, and the session with it.
+        let _ = self
+            .writer
+            .call(|reply| GkSqliteMsg::Internal(GkInternalMsg::abandon_session(session_id, reply)));
     }
 
     pub fn end_session(

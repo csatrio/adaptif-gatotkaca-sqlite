@@ -36,7 +36,7 @@ Callers see a unified connection-like handle (`GkSqliteDb`) with two APIs, a syn
   - The verdict is remembered per thread, keyed by SQL text (`router::cached_readonly`, capped at 4096 entries). A repeated statement is classified with one hash lookup: no parse and no borrow of the reader connection. The map hashes with foldhash rather than SipHash, and keeps keys of up to 24 bytes inline.
 - **Prepared Statements Everywhere**:
   - Reader and writer connections keep 256 cached statements (`STATEMENT_CACHE_CAPACITY`; rusqlite's default of 16 thrashes quickly).
-  - The writer's control statements (`BEGIN IMMEDIATE`, `COMMIT`, and `SAVEPOINT`/`RELEASE`/`ROLLBACK TO` for multi-statement commands) run through that cache with constant SQL text (the savepoint is always `gk_sp`). A single `Execute` runs without a savepoint: SQLite already undoes a failed single statement.
+  - The writer's control statements (`BEGIN IMMEDIATE`, `COMMIT`, and `SAVEPOINT`/`RELEASE`/`ROLLBACK TO` for multi-statement commands) run through that cache with constant SQL text (the savepoint is always `_gk_writer`; names that start with `_gk_` are the crate's). A single `Execute` runs without a savepoint: SQLite already undoes a failed single statement.
   - `execute_many`, `RETURNING` writes and the writer-side reads use `prepare_cached`.
   - SQL keyword checks (`BEGIN`/`COMMIT`/..., `PRAGMA ...`) work on bytes, compare ASCII case-insensitively in place, and read a statement's first keyword once per check. `RETURNING` is detected from the prepared statement's column count, not by scanning the text.
   - Searches over a whole text use SIMD (`sqlscan.rs`): `memchr` for comment ends, quotes and keywords in a batch (the text folded to lowercase, then one search per keyword), `simdutf8` for the UTF-8 of text values from 32 bytes. Shorter text goes byte by byte, which is faster there. A batch's statements are read back from SQLite (a copy each) only when the batch holds a keyword that needs it.
@@ -451,6 +451,8 @@ The writer enforces the rules above with a commit hook and a rollback hook of it
 - one set on the connection inside `on_connection_open` is replaced by the writer's;
 - one set on it later (in `writer_connection` or `apply_to_connections`) takes the writer's away, and with it the protection: a closure whose transaction was rolled back can then be answered `Ok`.
 
+An error your `wal_hook` returns is logged and not given to the writers: SQLite runs the hook after the commit.
+
 Your commit hook is asked once for each commit, which may carry the writes of many callers; returning `true` rolls all of them back.
 
 ## Async API
@@ -574,6 +576,8 @@ Small gaps that are noted rather than closed:
 - `busy_handler` and `PRAGMA busy_timeout=...` change the connections, not how long queued work waits behind a transaction: use `busy_timeout`.
 - `backup` of a database that is not in WAL mode (`:memory:`, a rollback journal) starts over whenever the writer commits, so under steady writes it may not end.
 - `backup` and `serialize` refuse the `temp` schema: each connection has its own.
+- Inside your own `BEGIN`, a batch that ends it and begins another (`execute_batch("COMMIT; BEGIN; ...")`) and then has SQLite roll the new one back returns the error, but your thread is not marked as having lost a transaction: what it sends next commits on its own, as on a plain connection.
+- A write with `RETURNING` through `query_*` whose returned value cannot be read (text that is not UTF-8) returns that error, although the write was made.
 - A full writer queue makes a send wait. Inside `gk_forbid_blocking` that is a panic, also for the async methods.
 
 ## Benchmarks

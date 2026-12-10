@@ -12,6 +12,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::writer::GkCallerId;
 #[cfg(feature = "hooks")]
 use crate::writer::{set_commit_hook, set_rollback_hook};
 use crate::{
@@ -89,7 +90,7 @@ impl GkSqliteDb {
         F: FnOnce(&mut Connection) -> Result<R, GkSqliteErrorEnum> + Send + 'static,
         R: Send + 'static,
     {
-        self.on_writer(false, f)
+        self.on_writer(self.caller(), false, f)
     }
 
     /// [`writer_connection`](Self::writer_connection) for a closure that only reads or changes settings of the
@@ -100,10 +101,15 @@ impl GkSqliteDb {
         F: FnOnce(&mut Connection) -> Result<R, GkSqliteErrorEnum> + Send + 'static,
         R: Send + 'static,
     {
-        self.on_writer(true, f)
+        self.on_writer(self.caller(), true, f)
     }
 
-    fn on_writer<F, R>(&self, setting: bool, f: F) -> Result<R, GkSqliteErrorEnum>
+    fn on_writer<F, R>(
+        &self,
+        caller: GkCallerId,
+        setting: bool,
+        f: F,
+    ) -> Result<R, GkSqliteErrorEnum>
     where
         F: FnOnce(&mut Connection) -> Result<R, GkSqliteErrorEnum> + Send + 'static,
         R: Send + 'static,
@@ -121,7 +127,6 @@ impl GkSqliteDb {
             slot.put(f(conn)?);
             Ok(())
         });
-        let caller = self.caller();
         let waiting = GkNoUnwind;
         let answered = self.writer.call(|reply| GkSqliteMsg::Connection {
             caller,
@@ -558,7 +563,15 @@ impl GkSqliteDb {
     where
         F: FnOnce(&mut Connection) -> Result<bool, GkSqliteErrorEnum> + Send + 'static,
     {
-        self.on_writer(!self.config.committed_schema_only, f)
+        let setting = !self.config.committed_schema_only;
+        // It only reads: outside a transaction of the thread's it goes as nobody's, so that a transaction the thread
+        // lost does not refuse it as it would a closure that may write.
+        let caller = if setting || self.in_transaction() {
+            self.caller()
+        } else {
+            GkCallerId::NOBODY
+        };
+        self.on_writer(caller, setting, f)
     }
 
     /// Whether column `column` of `table` exists, as rusqlite's `column_exists`; asked as
@@ -960,12 +973,24 @@ impl GkSqliteDb {
     }
 
     /// Called after each commit of the writer writes to the WAL, as rusqlite's `wal_hook`. `None` removes it.
+    ///
+    /// The commit has been made when it runs, so an error it returns is logged, not given to the writers.
     pub fn wal_hook<F>(&self, hook: Option<F>) -> Result<(), GkSqliteErrorEnum>
     where
         F: FnMut(&mut rusqlite::hooks::Wal, std::ffi::c_int) -> rusqlite::Result<()>
             + Send
             + 'static,
     {
+        // SQLite runs it after the commit, yet gives its error as the `COMMIT`'s: callers would be told that writes which
+        // are there had failed, and send them again.
+        let hook = hook.map(|mut hook| {
+            move |wal: &mut rusqlite::hooks::Wal, pages: std::ffi::c_int| {
+                if let Err(e) = hook(wal, pages) {
+                    log::error!("the SQLite wal_hook failed, after the commit: {e}");
+                }
+                Ok(())
+            }
+        });
         self.writer_setting(move |conn| Ok(conn.wal_hook(hook)?))
     }
 

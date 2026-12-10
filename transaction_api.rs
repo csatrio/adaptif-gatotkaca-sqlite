@@ -313,8 +313,13 @@ impl<'a> GkSavepoint<'a> {
         if self.owns_session {
             return self.db.end_session(self.session, false).map(drop);
         }
-        self.rollback()?;
-        self.release()
+        let undone = self.rollback().and_then(|()| self.release());
+        // BRANCH: what was to be undone may still be there, and a drop could not say so: the whole transaction goes,
+        // and its next call fails with `TransactionAborted`
+        if undone.is_err() {
+            self.db.abandon_session(self.session);
+        }
+        undone
     }
 
     /// Releases the savepoint, and ends its session when it holds one.
