@@ -3,6 +3,15 @@
 ## Unreleased
 
 ### Breaking
+- rusqlite's behaviour wins everywhere it can (see `RUSQLITE_PARITY.md`):
+  - `GkTransaction` and `GkSavepoint` are the calling thread's own `BEGIN` and `SAVEPOINT`, not sessions: its other calls join them, errors are SQLite's, they are `!Send`, and `session_id()` is gone. `DropBehavior::Panic` leaves the transaction open.
+  - `execute_batch` commits statement by statement; a failure keeps what ran before it.
+  - `idle_transaction_timeout` is `Option<Duration>`, off by default (was 15 s).
+  - After SQLite rolls a transaction back, the thread's next write runs on its own instead of returning `TransactionAborted`.
+  - `GkSqliteErrorEnum::Timeout` is gone: a caller that waited `busy_timeout` behind a transaction gets SQLite's `database is locked` (`SQLITE_BUSY`). `PRAGMA busy_timeout` sets that wait too.
+  - A write batched with one that lost the shared commit is no longer failed with it: it runs again, alone. While a writer hook is registered, writes share no commit, and a `wal_hook`'s error is the write's.
+  - `transaction` closures begin `DEFERRED`.
+  - `writer_connection` puts nothing around its closure, and a transaction it leaves open is the calling thread's.
 - `transaction` closures behave as code holding a rusqlite `Transaction` (see `RUSQLITE_PARITY.md`, new). `Ok` from the closure issues `COMMIT`, and its error is the call's: a closure that ended the transaction itself, or ignored that SQLite rolled it back, used to get `Ok` and now gets `cannot commit - no transaction is active`. What it committed, or ran afterwards, stays. Inside your own `BEGIN` it behaves as a `Savepoint`.
 - A `transaction` closure has a transaction of its own also with `autocommit_mode` off: it no longer shares a commit with other callers' writes.
 - `adaptif-gatotkaca-utils` 0.19.0, which removed `GkRefCounted`, `GkIntrinsicRefCounted` and `FastU64Map`. Shared ownership is now `GkArc<T>` from `adaptif-gatotkaca-threadpool` (re-exported at the root with `GkCount` and `Intrusive`) instead of `GkRefCounted<T>`: `GkSqliteDb::open`, `open_in_memory`, `writer_sender`, `GkSqliteCommitCounter::new`, `GkSqlString::new`, `GkColumnNames::new`, the hooks in `GkSqliteConfig` and `GkConnectionOptions`, `GkSqliteRowRecord::column_names` and `GkSqliteDb::close` name it. Its functions are associated, as `Arc`'s are: `GkArc::as_ptr(&h)`, `GkArc::into_raw(h)`, `GkArc::get_mut(&mut h)`. `GkRefCounted` and `GkIntrinsicRefCounted` are no longer exported.
@@ -33,10 +42,7 @@
 - A panicking destructor of a replaced registration could stop the writer.
 - Writes that a thread had queued before it exited holding a transaction could run on their own, committed, while other threads kept the writer busy.
 - Dropping the database could commit writes that waited behind a transaction, which should fail.
-- Inside a thread's own transaction, a `writer_connection` closure that failed or panicked left its writes in it. It now runs in a savepoint, as a `transaction` closure does.
-- A savepoint guard whose rollback failed when dropped left its writes for `commit`; the whole transaction is rolled back instead.
 - A `writer_connection` closure ran, and committed on its own, for a thread whose transaction had been lost and not yet acknowledged. It is refused with `TransactionAborted`, as a write is.
-- A `wal_hook` that failed made committed writes look failed.
 - A closure's own `SAVEPOINT gk_sp` collided with the writer's, keeping writes of a closure that failed. The writer's is now `_gk_writer`.
 - `execute_many` of a statement that changes no row reported an earlier write's count.
 - `backup` of a WAL database never finished while writes went on: it copies one snapshot now.

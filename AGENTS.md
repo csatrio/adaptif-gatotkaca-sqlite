@@ -75,7 +75,9 @@ README; rules for working on the code belong here.
 - Transactions and commits behave as rusqlite's do. Don't invent a rule of the crate's own: check what rusqlite does
   with a case in `tests/test_transaction_parity.rs`, and list a difference that has to stay, with its reason, in
   `RUSQLITE_PARITY.md`. The `hooks` feature only adds the methods that register hooks; it changes no behaviour.
-- A write error is final. Don't add retries to the write path. The crate never retries reads itself.
+- A write's own error is final: don't add retries to the write path, and the crate never retries reads. The one
+  re-run: when a shared commit is lost, the writes that did not cause it run again, each alone (`run_again` in
+  `writer.rs`), and only when they are certainly not committed.
 - `rusqlite` is not pinned, on purpose: the requirement has a floor and no ceiling (`>=`), so the latest release is
   used. Don't add a ceiling or pin it. When a new release breaks the build, fix the code and raise the floor.
 - The writer wraps writes in a transaction and the readers are other connections. A statement about the connection

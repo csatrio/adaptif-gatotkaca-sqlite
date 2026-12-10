@@ -271,8 +271,8 @@ pub struct GkSqliteConfig {
     /// The memory map and page cache of the writer (default: sized from the database).
     pub writer_memory: GkMemorySizing,
     pub busy_timeout: Duration,
-    /// How long a transaction opened with `BEGIN` or `SAVEPOINT`, or a session, may go unused before the writer rolls
-    /// it back (default 15 s). Nothing else ends one whose owner forgot it, and every other write waits for it.
+    /// A transaction or session unused this long is rolled back (default: `None`, as on a connection, where it stays
+    /// open until it is ended). While one is open every other write waits.
     pub idle_transaction_timeout: Option<Duration>,
     /// Capacity of the writer queue (per producing thread).
     pub writer_queue_size: usize,
@@ -292,7 +292,7 @@ pub struct GkSqliteConfig {
     /// Once the writer connection has a temporary table or an attached database, they ask it about what the reader
     /// does not find. Off, it answers at once, inside whatever transaction is open on it: a table another caller has
     /// created and not committed is reported, and is gone again if that transaction rolls back. On, the question waits
-    /// its turn behind that transaction instead, and fails with `Timeout` after `busy_timeout`; so it does behind a
+    /// its turn behind that transaction instead, and fails with `database is locked` after `busy_timeout`; so it does behind a
     /// session or a transaction guard the calling thread itself holds (ask through the guard's own queries then).
     pub committed_schema_only: bool,
     pub autocommit_mode: bool,
@@ -300,13 +300,12 @@ pub struct GkSqliteConfig {
     ///
     /// On, the writer takes every write waiting in its queue into one transaction and commits them with one `COMMIT`:
     /// one sync of the WAL for many writes, which is where most of the write throughput under concurrency comes from
-    /// (see the benchmarks in the README). The price is a shared fate: writes in one batch are committed together, and
-    /// a failure that ends the transaction (SQLite's own rollback after `INSERT OR ROLLBACK` or a full disk, a commit
-    /// hook that says no, a `COMMIT` that fails) fails every write in it. A `transaction` closure never
-    /// shares one: it has a transaction of its own.
+    /// (see the benchmarks in the README). Each caller is still answered as on a connection of its own: when a failure
+    /// loses the shared transaction, the writes that did not cause it run again, each alone. A `transaction` closure
+    /// never shares one, and while a writer hook is registered no write does.
     ///
-    /// Off, every write has a transaction of its own, committed before the next begins: what one caller does never
-    /// decides another's outcome. The price is one `COMMIT`, and with `synchronous`
+    /// Off, every write has a transaction of its own, committed before the next begins, and none is ever run twice.
+    /// The price is one `COMMIT`, and with `synchronous`
     /// above `NORMAL` one sync, per write: under many concurrent writers, expect throughput to fall toward that of
     /// writes run one at a time. A lone write in autocommit mode is unaffected: it never shared a transaction.
     /// [`GkSqliteDb::set_autobatch`](crate::GkSqliteDb::set_autobatch) changes it at run time.

@@ -1,26 +1,27 @@
 # Parity with rusqlite: transactions and commits
 
-The rule for this crate's transaction behaviour: **do what `rusqlite` does.** Where it cannot, or deliberately does not,
-the difference is listed here with its reason. A new difference needs a reason of the same weight.
+The rule for this crate's transaction behaviour: **do what `rusqlite` does**, as a program with one connection per
+caller would see it. Where the two cannot be made the same, the difference is listed under
+[What cannot be the same](#what-cannot-be-the-same). A difference that merely seems safer is not kept.
 
-`tests/test_transaction_parity.rs` runs the same code through a plain `rusqlite::Connection` and through this crate and
-compares what the caller was told and what is in the table. The tables below are what those tests check.
+`tests/test_transaction_parity.rs` runs the same code through plain `rusqlite` and through this crate and compares what
+the caller was told and what is in the table. What follows is what those tests check.
 
 ## What plays which part
 
 | rusqlite | this crate |
 |---|---|
+| a connection | a thread's use of a `GkSqliteDb` |
 | `conn.transaction()`, work, then `commit()` on success or drop on failure | `db.transaction(\|conn\| ..)`: returning `Ok` is `commit()`, `Err` or a panic is the drop |
 | `conn.savepoint()` inside an open transaction | `db.transaction(\|conn\| ..)` while your thread is inside `BEGIN` |
-| `conn.unchecked_transaction()`, `Transaction`, `Savepoint`, `DropBehavior` | `db.unchecked_transaction()`, `GkTransaction`, `GkSavepoint`, the same `DropBehavior` |
+| `conn.unchecked_transaction()`, `Transaction`, `Savepoint`, `DropBehavior` | `db.unchecked_transaction()`, `GkTransaction`, `GkSavepoint`, the same `DropBehavior`; `!Send`, as there |
 | `conn.execute("BEGIN")` and friends | `db.execute("BEGIN")` and friends; the transaction belongs to the calling thread |
 | `&mut Connection` | `db.writer_connection(\|conn\| ..)` |
 
 ## Closures: `transaction` against rusqlite's `Transaction`
 
-A closure may do anything to its transaction that code holding a `Transaction` may. The crate then issues a real
-`COMMIT`, and that `COMMIT`'s own error is the answer. The results are the same in both `autocommit_mode` settings and
-with the `hooks` feature on or off.
+A closure may do anything to its transaction that code holding a `Transaction` may. It begins `DEFERRED`; the crate
+then issues a real `COMMIT`, and that `COMMIT`'s own error is the answer.
 
 | The closure | Caller is told | Rows kept |
 |---|---|---|
@@ -34,75 +35,49 @@ with the `hooks` feature on or off.
 | ignores a rollback by SQLite | `cannot commit - no transaction is active` | none |
 | ignores it, then writes | `cannot commit - no transaction is active` | **the later writes**: they ran in autocommit |
 | sends `COMMIT` | `cannot commit - no transaction is active` | **what it committed** |
-| sends `COMMIT`, then writes | `cannot commit - no transaction is active` | all: the later writes ran in autocommit |
+| sends `COMMIT`, then writes | `cannot commit - no transaction is active` | all |
 | sends `COMMIT`, then returns `Err` | its error | what it committed |
 | sends `ROLLBACK` | `cannot commit - no transaction is active` | none |
 | sends `ROLLBACK`, then writes | `cannot commit - no transaction is active` | the later writes |
 | sends `COMMIT; BEGIN` or `ROLLBACK; BEGIN`, writes, returns `Ok` | `Ok` | what the first `COMMIT` kept, and the new transaction |
-| sends `COMMIT; BEGIN`, writes, returns `Err` | its error | what was committed; the new transaction is rolled back |
+| sends `COMMIT; BEGIN`, writes, returns `Err` | its error | what was committed |
 
-**An error from `transaction` does not always mean nothing was written.** A closure that ends its own transaction can
-leave rows behind, exactly as with `rusqlite`. Return `Ok` or `Err` and leave `COMMIT` and `ROLLBACK` to the crate, and
-an error means nothing was kept.
+**An error from `transaction` does not always mean nothing was written**: a closure that ends its own transaction can
+leave rows behind, as with `rusqlite`. Leave `COMMIT` and `ROLLBACK` to the crate, and an error means nothing was kept.
 
-### Inside your own `BEGIN`
+Inside your own `BEGIN` the closure is rusqlite's `savepoint()`, and ends and fails as a `Savepoint` does.
 
-The closure is rusqlite's `savepoint()`. The rows above hold with these changes, as they do for a `Savepoint`:
+## Everything else
 
-- A closure that ends the transaction is told `no such savepoint: _gk_writer` (rusqlite names its own `_rusqlite_sp`).
-- After `COMMIT; BEGIN` or `ROLLBACK; BEGIN`, you are left inside the new transaction, with the closure's writes in it,
-  also when the call failed.
-- If the closure's failure cannot be undone because it ended a savepoint around its own, what it left stays in your
-  transaction.
+- **Guards** end, drop and fail as rusqlite's do, with SQLite's own errors. A statement run beside an open guard on the
+  same thread joins its transaction. `DropBehavior::Panic` panics and leaves the transaction open.
+- **SQL**: `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` get SQLite's own answers.
+- **`execute_batch`** commits statement by statement; a failure keeps what ran before it.
+- **After SQLite rolls a transaction back**, the next statement runs on its own.
+- **A transaction stays open** until it is ended, its thread exits, or the database closes.
+- **Another caller** behind a transaction waits up to `busy_timeout` (set by `busy_timeout` or `PRAGMA busy_timeout`),
+  then gets `database is locked`. Its own `COMMIT` or `ROLLBACK` with nothing open is answered at once.
+- **`writer_connection`** is the connection: no transaction or savepoint is put around the closure, and one it leaves
+  open is your thread's.
+- **Writer hooks** are asked, and told, once per write. A `wal_hook`'s error is the write's, although the write is made.
+- **Writes that share a commit** (`autobatch`, an optimisation of this crate) are each answered as on a connection of
+  its own: when the shared transaction is lost, those that did not cause it run again, each alone.
 
-## Transaction guards and SQL
-
-Guards behave as rusqlite's: a drop rolls back (or does what `set_drop_behavior` says), `commit` after a `COMMIT` sent
-through the guard is an error, a dropped savepoint is undone.
-
-Transaction control sent as SQL gets SQLite's own answers: `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`,
-`RELEASE`, `ROLLBACK TO`; `COMMIT` without `BEGIN`; `BEGIN` twice; a `COMMIT` refused by a deferred foreign key, which
-leaves the transaction open to be mended; a batch or statement that fails inside `BEGIN`, which leaves it open too.
-
-## Differences, and why
-
-### Because one writer serves every thread
-
-| rusqlite (a connection per thread) | this crate | Why |
-|---|---|---|
-| A statement run beside an open `Transaction` on the same connection joins it | While a guard or session is open, `db.execute` waits and fails with `Timeout`; use the guard's methods | A guard may move between threads; the database's own methods cannot tell whose it is |
-| Another connection's write fails with `SQLITE_BUSY` after `busy_timeout` | It queues, then fails with `Timeout` after `busy_timeout` | The wait is in the writer's queue, not in SQLite |
-| A transaction left open stays open | Rolled back after `idle_transaction_timeout` (15 s); the next call gets `TransactionAborted` | It holds up every other writer |
-| `writer_connection` has no counterpart: you hold the connection | Outside your `BEGIN`, a transaction the closure leaves open is rolled back and the call fails | It would carry over into other callers' writes |
-| (the same) | Inside your `BEGIN`, a closure that fails or panics has its writes undone; it may still `COMMIT` or `ROLLBACK` your transaction | The closure is a unit that failed |
-| `busy_handler` and `PRAGMA busy_timeout` govern the wait | They change the connections, not how long queued work waits | As above |
-
-### Because writes share commits (`autobatch`, on by default)
+## What cannot be the same
 
 | rusqlite | this crate | Why |
 |---|---|---|
-| A rollback by SQLite, or a failed `COMMIT`, concerns your statement only | It fails every plain write batched with it; each caller is told, and none of them is kept | One `COMMIT` for many writes is where the throughput under concurrency comes from |
-| A commit hook is asked once per write | Once per batch; `true` rolls all of it back | (the same) |
-| A `wal_hook` error is the `COMMIT`'s error, although the commit is made | It is logged | Many callers would be told that committed writes failed, and send them again |
+| `busy_handler` decides how long to wait for a lock | It is set on the connections, but work queued behind a transaction waits `busy_timeout` | The wait is in the writer's queue; a handler that sleeps would stop the writer |
+| Every read on a connection sees its open transaction | `query_*` do; `read(..)` does not, and `*_async` and pooled reads refuse while your thread holds one | Those run on other connections, and a `read` closure cannot be sent to the writer |
+| `random()`, `now` and other functions are evaluated once per write | Again for a write that is run again after another lost their shared commit | Nothing of the first run was committed; `autobatch(false)` avoids it |
+| (no counterpart) | A hook set on the writer's `Connection` itself, not through `GkSqliteDb`, leaves writes sharing commits | The crate cannot see it |
 
-`autobatch(false)` removes the first two. A `transaction` closure never shares its commit.
+## Beyond rusqlite
 
-### Chosen for safety
+These have no counterpart, and so no behaviour to copy:
 
-| rusqlite | this crate |
-|---|---|
-| `execute_batch` without transaction control commits statement by statement, so a failure keeps the earlier ones | The batch is one transaction: a failure keeps nothing |
-| After SQLite rolls your `BEGIN` back, the next statement commits on its own | The thread's writes, and `writer_connection`, are refused with `TransactionAborted` until it sends `ROLLBACK`, `COMMIT`, `RELEASE` or `BEGIN`. `ROLLBACK` succeeds, where rusqlite says there is no transaction |
-| A `Savepoint` that cannot be undone when dropped is left in place, and a later `commit` keeps its writes | The whole transaction is rolled back, and `commit` gets `TransactionAborted` |
-
-The refusal in the second row applies when your thread already held the transaction before the message that lost it. One
-batch that ends your transaction, begins another and has SQLite roll that back (`COMMIT; BEGIN; INSERT OR ROLLBACK
-..`) only returns its error, as rusqlite does.
-
-### Smaller ones
-
-- A `transaction` closure begins with `BEGIN IMMEDIATE` (rusqlite's default is `DEFERRED`): the writer is the only
-  connection that writes, so it takes the lock it will need at once. Guards and `BEGIN` sent as SQL keep their own kind.
-- Reads run on other connections: a read does not see another caller's uncommitted writes, nor, outside the
-  transaction's own methods, your own.
-- Sessions and the async guards have no rusqlite counterpart.
+- **Sessions** (`begin_session`) and the **async guards** (`transaction_async`): a transaction held by an id, not by a
+  thread. A plain call on the thread waits behind it. It ends when its transaction ends.
+- **`idle_transaction_timeout`**, off unless set: a transaction unused that long is rolled back, and whoever held it
+  gets `TransactionAborted` until it acknowledges.
+- **`execute_many`**: all rows or none.
