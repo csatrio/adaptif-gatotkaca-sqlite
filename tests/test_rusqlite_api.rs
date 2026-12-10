@@ -1352,3 +1352,39 @@ fn the_temp_schema_is_not_copied_and_an_empty_database_serializes() {
     let memory = GkSqliteDb::open_in_memory().unwrap();
     assert!(memory.serialize("main").unwrap().is_empty());
 }
+
+/// The writer's own hooks, which fail a closure whose transaction was rolled back, call the application's.
+#[cfg(feature = "hooks")]
+#[test]
+fn registered_hooks_keep_a_rolled_back_closure_from_succeeding() {
+    static ROLLBACKS: AtomicU64 = AtomicU64::new(0);
+    static COMMITS: AtomicU64 = AtomicU64::new(0);
+    let (_dir, db) = open();
+    db.rollback_hook(Some(|| {
+        ROLLBACKS.fetch_add(1, Ordering::Relaxed);
+    }))
+    .unwrap();
+    db.commit_hook(Some(|| {
+        COMMITS.fetch_add(1, Ordering::Relaxed);
+        false
+    }))
+    .unwrap();
+    for hooks_kept in [true, false] {
+        let outcome = db.transaction(|conn| {
+            let sql = "INSERT OR ROLLBACK INTO t (id) VALUES (1)";
+            conn.execute(sql, [])?;
+            conn.execute(sql, []).unwrap_err();
+            Ok(())
+        });
+        assert!(
+            matches!(outcome, Err(GkSqliteErrorEnum::TransactionAborted)),
+            "hooks kept = {hooks_kept}: {outcome:?}"
+        );
+        // Removing them leaves the writer's own.
+        db.rollback_hook(None::<fn()>).unwrap();
+        db.commit_hook(None::<fn() -> bool>).unwrap();
+    }
+    assert_eq!(ROLLBACKS.load(Ordering::Relaxed), 1);
+    db.execute("INSERT INTO t (id) VALUES (2)", ()).unwrap();
+    assert_eq!(COMMITS.load(Ordering::Relaxed), 0);
+}

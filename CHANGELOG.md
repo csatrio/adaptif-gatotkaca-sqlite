@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Breaking
+- A closure whose transaction is rolled back while it runs, by SQLite or by a `ROLLBACK` of its own, fails with `TransactionAborted` (or its own error), also when it returns `Ok`, and nothing it runs afterwards is committed. It used to be answered `Ok` as if it had committed. This holds for `transaction`, and for `writer_connection` inside a held transaction.
+- The writer has its own `rollback_hook` and `commit_hook`, which call those registered with `GkSqliteDb::rollback_hook` / `commit_hook`. One set on the connection itself in `on_connection_open` is replaced by them; one set there later (`writer_connection`, `apply_to_connections`) takes the writer's away. rusqlite's `hooks` feature is now always built.
 - `adaptif-gatotkaca-utils` 0.19.0, which removed `GkRefCounted`, `GkIntrinsicRefCounted` and `FastU64Map`. Shared ownership is now `GkArc<T>` from `adaptif-gatotkaca-threadpool` (re-exported at the root with `GkCount` and `Intrusive`) instead of `GkRefCounted<T>`: `GkSqliteDb::open`, `open_in_memory`, `writer_sender`, `GkSqliteCommitCounter::new`, `GkSqlString::new`, `GkColumnNames::new`, the hooks in `GkSqliteConfig` and `GkConnectionOptions`, `GkSqliteRowRecord::column_names` and `GkSqliteDb::close` name it. Its functions are associated, as `Arc`'s are: `GkArc::as_ptr(&h)`, `GkArc::into_raw(h)`, `GkArc::get_mut(&mut h)`. `GkRefCounted` and `GkIntrinsicRefCounted` are no longer exported.
 - `FastU64Map` and `SqliteFastU64Map` are defined in this crate (`u64map.rs`), with the same identity hash, on the new `GkU64Hasher` / `GkBuildU64Hasher` instead of `nohash_hasher`: `into_inner` and `Deref` name the new hasher type.
 - `GkReadPool` runs on `GkThreadPool` (`adaptif-gatotkaca-threadpool`) instead of one `std::sync::mpsc::sync_channel` per thread: any free thread takes the next read, so a read no longer waits behind a long one on a thread that was picked in turn. Each thread that spawns reads clones its own handle of the thread pool once (its own lock-free lane), kept until the pool drops; spawning threads share no write path. Threads are named `{prefix}-{n}` by the thread pool; the hooks get an index `0..threads` in the order the threads start.
@@ -28,6 +30,7 @@
 - `backup("temp", ..)` returned `Ok` with an empty copy; `backup` and `serialize` now refuse `temp`. `serialize` of an empty database failed with `out of memory`.
 - `set_reader_memory` under an authorizer that denies pragmas returned `Ok` and then broke every read.
 - A panicking destructor of a replaced registration could stop the writer.
+- A closure that committed its transaction and then returned `Err` did not publish the commit, and outside autocommit mode a closure's `COMMIT` failed the writes batched with it although they were committed.
 - `backup` of a WAL database never finished while writes went on: it copies one snapshot now.
 - `serialize` and the schema lookups failed for, or answered stale about, a schema named with an SQL keyword.
 - A batch refused with `TransactionAborted` could still change a flag setting of the writer connection.

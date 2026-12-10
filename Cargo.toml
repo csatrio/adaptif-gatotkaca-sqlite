@@ -20,7 +20,8 @@ adaptif-gatotkaca-threadpool = "0.2.0"
 compact_str = "0.10.0"
 log = "0.4.35"
 # Not pinned on purpose: always the latest rusqlite. (crates.io refuses "*", so this is a floor with no ceiling.)
-rusqlite = { version = ">=0.43", features = ["bundled", "fallible_uint"] }
+# `hooks`: the writer's rollback and commit hooks, which keep a closure from reporting writes that were rolled back.
+rusqlite = { version = ">=0.43", features = ["bundled", "fallible_uint", "hooks"] }
 smallvec = "1.16.5"
 simdutf8 = "0.1.5"
 memchr = "2.8.4"

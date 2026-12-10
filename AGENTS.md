@@ -71,6 +71,7 @@ README; rules for working on the code belong here.
   runtime, not even as a dev-dependency, or a blocking wait to the async API.
 - A closure passed to `transaction`, `read` or the `*_async` methods must not call back into the same
   `GkSqliteDb`, and a row callback must not read from it again. Writer-side closures use the `conn` they receive.
+- The writer's `rollback_hook` and `commit_hook` are the crate's (`set_rollback_hook` / `set_commit_hook` in `writer.rs`), and chain the application's. Never call rusqlite's on the writer connection directly: a closure whose transaction was rolled back would be answered `Ok`.
 - A write error is final. Don't add retries to the write path. The crate never retries reads itself.
 - `rusqlite` is not pinned, on purpose: the requirement has a floor and no ceiling (`>=`), so the latest release is
   used. Don't add a ceiling or pin it. When a new release breaks the build, fix the code and raise the floor.

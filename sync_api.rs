@@ -320,10 +320,13 @@ impl GkSqliteDb {
     /// They must also NOT call back into this database (`execute`, `query_*`, `transaction`, ...): that waits for the
     /// writer thread, which is the thread running the closure, and deadlocks. Use the connection passed in.
     ///
-    /// The closure should not end the transaction it runs in (`COMMIT`, `END`, `ROLLBACK`). Alone in it (autocommit
-    /// mode, or `autobatch` off), what it did stands and this call returns its result. Sharing it with other callers'
-    /// writes (outside autocommit mode, with `autobatch` on), it fails them, and this call: the writer cannot tell
-    /// afterwards whether they were kept.
+    /// The closure should not end the transaction it runs in (`COMMIT`, `END`, `ROLLBACK`). One it commits stands, with
+    /// the writes of other callers that share it (outside autocommit mode, with `autobatch` on), and this call returns
+    /// the closure's result.
+    ///
+    /// If the transaction is rolled back while the closure runs, by SQLite (`OR ROLLBACK`, `RAISE(ROLLBACK)`, a full
+    /// disk) or by the closure, the call fails with `TransactionAborted` (or the closure's own error) even if the
+    /// closure ignored the failure, and nothing it runs afterwards is committed.
     pub fn transaction<F, R>(&self, f: F) -> Result<R, GkSqliteErrorEnum>
     where
         F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteErrorEnum> + Send + 'static,

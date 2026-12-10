@@ -190,6 +190,7 @@ let total: i64 = db.transaction(|conn| {
 
 - A panic in the closure is caught: its writes are rolled back, the call returns `Panic(GkPanicError::TRANSACTION_BODY)` and the writer goes on. This needs unwinding: with `panic = "abort"` in your profile the process ends instead.
 - Inside the closure, `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` nest as usual. Don't `COMMIT` or `ROLLBACK` the closure's transaction: return `Ok` or `Err`.
+- If the transaction is rolled back while the closure runs, by SQLite (`INSERT OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk) or by a `ROLLBACK` of its own, the call fails with `TransactionAborted` even if the closure ignored the error and returned `Ok`, and nothing the closure runs afterwards is committed. Inside your own `BEGIN` the transaction is lost as after any other rollback (below). The same holds for `writer_connection` inside a transaction you hold. The writer notices through its own `rollback_hook` and `commit_hook`: register yours with `GkSqliteDb::rollback_hook` and `commit_hook`, which are called as well; one set on the connection itself in `on_connection_open` is replaced by the writer's, and one set there later takes the writer's away, and with it this check.
 
 ### BEGIN, COMMIT and savepoints in SQL
 
@@ -363,12 +364,12 @@ The writer commits the writes waiting in its queue together: one transaction, on
 **With batching on**, writes in one batch share a fate:
 
 - A failure that ends the transaction fails every write in it: SQLite's own rollback (`INSERT OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk), a commit hook that says no, a `COMMIT` that fails. Each caller gets the error, and none of the batch is kept. A write that fails on its own (a constraint, say) is undone alone, through a savepoint, and the others are kept.
-- Outside autocommit mode (`autocommit_mode = false`), a `transaction` closure joins the batch too. A closure that ends the transaction itself (`COMMIT`, `END`, `ROLLBACK` run on its connection) then fails the other writes of its batch, whether they were kept or not: the writer cannot tell afterwards which statement ended it. Don't end the closure's transaction: return `Ok` or `Err`. In autocommit mode a closure has a transaction of its own, and this cannot happen.
+- Outside autocommit mode (`autocommit_mode = false`), a `transaction` closure joins the batch too. A closure that rolls the transaction back (or has SQLite do it) then fails the other writes of its batch; one that commits it (`COMMIT`, `END`) commits theirs too, and they succeed. Don't end the closure's transaction: return `Ok` or `Err`. In autocommit mode a closure has a transaction of its own, and this cannot happen.
 
 **With batching off** (`GkSqliteConfig::builder().autobatch(false)`, or `db.set_autobatch(false)`), every write and every closure has a transaction of its own, committed before the next one begins:
 
 - What one caller does never decides another's outcome.
-- A closure that ends its own transaction is answered as on a connection of its own: what it did stands, its commit is published (`last_committed`), and the call returns the closure's result.
+- A closure that commits its own transaction is answered as on a connection of its own: what it did stands, its commit is published (`last_committed`), and the call returns the closure's result. One that rolls it back gets `TransactionAborted`, or the error it returned.
 - The price is one `COMMIT` per write, and with `synchronous = FULL` one sync per write. A lone writer loses little: with nothing else queued, its write never shared a transaction anyway. Under many concurrent writers, expect throughput to fall toward that of writes run one after the other, which can be several times lower; measure with your own workload before turning it off in a write-heavy service.
 
 ### Pragmas
@@ -469,7 +470,7 @@ txn.commit().await?;
 | `SqliteError(rusqlite::Error)` | the statement failed in SQLite |
 | `WriterDead` | the writer thread stopped |
 | `UseTransactionApi` | transaction control (`BEGIN`, `COMMIT`, ...) through a method that can't run it |
-| `TransactionAborted` | this thread's transaction was rolled back without its asking: idle longer than `idle_transaction_timeout`, or by SQLite |
+| `TransactionAborted` | this thread's transaction was rolled back without its asking: idle longer than `idle_transaction_timeout`, or by SQLite; or a closure's transaction was rolled back while it ran |
 | `Panic(GkPanicError)` | something panicked or would have; the one-byte code says what (transaction closure, connection hook, future polled again, thread exiting, writer start) |
 | `Timeout` | a wait exceeded its limit |
 | `NotAutocommit` | a `read` closure left its reader inside a transaction |
@@ -502,7 +503,6 @@ Small gaps that are noted rather than closed:
 - The writer checks for a temporary or attached schema with a query of its own, which an authorizer or trace hook on the writer sees. An authorizer that refuses it only costs speed.
 - `busy_handler` and `PRAGMA busy_timeout=...` change the connections, not how long queued work waits behind a transaction: use `busy_timeout`.
 - `backup` of a database that is not in WAL mode (`:memory:`, a rollback journal) starts over whenever the writer commits, so under steady writes it may not end.
-- A `transaction` closure (or `writer_connection` inside a held transaction) that ignores the error of a statement SQLite answers by rolling the whole transaction back (`INSERT OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk) and returns `Ok` is taken to have committed: the call returns `Ok` with those writes gone, and what the closure ran after the error committed on its own. Return the error (`?`).
 - `backup` and `serialize` refuse the `temp` schema: each connection has its own.
 - A full writer queue makes a send wait. Inside `gk_forbid_blocking` that is a panic, also for the async methods.
 
