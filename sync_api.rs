@@ -10,7 +10,7 @@ use crate::{
     GkSqliteRows, GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
     reader,
-    reply::{GkNoUnwind, GkStackReply},
+    reply::{self, GkNoUnwind, GkStackReply},
     router::{self, is_explicit_transaction_sql},
     sqlscan::push_quoted_identifier,
     writer::{
@@ -328,6 +328,7 @@ impl GkSqliteDb {
         R: Send + 'static,
     {
         // The result comes back on this stack: the acknowledgement of the transaction already orders the threads.
+        reply::refuse_if_blocking_forbidden("GkSqliteDb::transaction", "transaction_async");
         let mut result = None;
         // SAFETY: the writer runs the body, the only place that puts, before it acknowledges the transaction, and
         // never after: the body travels with the acknowledgement's sender until it runs or is dropped. `call` waits

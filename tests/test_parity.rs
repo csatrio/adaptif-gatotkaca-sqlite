@@ -754,3 +754,89 @@ fn transaction_control_later_in_a_batch_is_seen() {
     }
     assert_eq!(int(db, "SELECT count(*) FROM t"), 2);
 }
+
+/// SQLite takes a byte order mark as blank space, as a script saved with one starts.
+#[test]
+fn a_byte_order_mark_does_not_hide_the_keyword() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "\u{FEFF}PRAGMA foreign_keys=OFF");
+    assert_eq!(on_writer(db, "PRAGMA foreign_keys"), 0);
+    db.execute_batch("\u{FEFF}BEGIN; CREATE TABLE b(a); COMMIT;")
+        .unwrap();
+}
+
+#[test]
+fn a_temporary_schema_is_read_where_it_lives() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "CREATE TEMP TABLE tmp(a)");
+    assert_eq!(int(db, "SELECT count(*) FROM pragma_table_info('tmp')"), 1);
+    assert_eq!(int(db, "SELECT count(*) FROM sqlite_temp_schema"), 1);
+    assert_eq!(int(db, "SELECT count(*) FROM sqlite_temp_master"), 1);
+}
+
+#[test]
+fn reading_the_journal_mode_first_does_not_stop_a_batch_changing_it() {
+    let scratch = GkScratch::with(impatient());
+    let db = &scratch.db;
+    run(db, "CREATE TABLE j(a)");
+    assert_eq!(int(db, "SELECT count(*) FROM j"), 0); // opens this thread's reader
+    db.execute_batch("PRAGMA journal_mode; PRAGMA journal_mode=DELETE;")
+        .unwrap();
+}
+
+/// Only the database being read is off limits inside a row callback.
+#[test]
+fn a_row_callback_may_use_another_database() {
+    let (first, second) = (GkScratch::new(), GkScratch::new());
+    run(&second.db, "CREATE TABLE t(a)");
+    let seen = first
+        .db
+        .query_map("SELECT 1", (), |_| {
+            let wrote = second.db.execute("INSERT INTO t VALUES (7)", ()).is_ok();
+            Ok((
+                wrote,
+                second
+                    .db
+                    .query_row("SELECT a FROM t", (), |r| r.get::<_, i64>(0))
+                    .ok(),
+                second.db.changes(),
+                second.db.last_insert_rowid(),
+            ))
+        })
+        .unwrap();
+    assert_eq!(seen, [(true, Some(7), 1, 1)]);
+}
+
+#[test]
+fn a_setting_selected_from_its_pragma_table_is_the_writers() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "PRAGMA cache_size=-1234");
+    run(db, "PRAGMA recursive_triggers=ON");
+    assert_eq!(int(db, "SELECT * FROM pragma_cache_size"), -1234);
+    assert_eq!(
+        int(
+            db,
+            "SELECT recursive_triggers FROM PRAGMA_recursive_triggers()"
+        ),
+        1
+    );
+}
+
+#[test]
+fn a_schema_made_in_a_transaction_closure_can_be_used() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    db.transaction(|conn| {
+        Ok(conn.execute_batch(
+            "ATTACH ':memory:' AS aux; CREATE TABLE aux.t(x); CREATE TEMP TABLE tmp(x);",
+        )?)
+    })
+    .unwrap();
+    run(db, "INSERT INTO aux.t VALUES (1)");
+    run(db, "INSERT INTO tmp VALUES (2)");
+    assert_eq!(int(db, "SELECT x FROM aux.t"), 1);
+    assert_eq!(int(db, "SELECT x FROM tmp"), 2);
+}

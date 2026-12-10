@@ -18,7 +18,7 @@ use crate::{
     config::check_busy_timeout,
     error::GkSqliteErrorEnum,
     reader,
-    reply::{GkNoUnwind, GkStackReply},
+    reply::{self, GkNoUnwind, GkStackReply},
     setup::GkConnectionSetup,
     sqlscan::{push_identifier, push_sql_literal},
     writer::{GkSqliteMsg, GkTransactionBody},
@@ -106,6 +106,10 @@ impl GkSqliteDb {
         F: FnOnce(&mut Connection) -> Result<R, GkSqliteErrorEnum> + Send + 'static,
         R: Send + 'static,
     {
+        reply::refuse_if_blocking_forbidden(
+            "a method that waits for the SQLite writer",
+            "the async API",
+        );
         let mut result = None;
         // SAFETY: the writer runs the closure, the only place that puts, before it answers the message, and never
         // after: the closure travels with the reply's sender until it runs or is dropped. `call` waits for the reply
@@ -148,6 +152,11 @@ impl GkSqliteDb {
     /// [`apply_to_connections`](Self::apply_to_connections) for a setting that a later call of the same `key`
     /// replaces: a reader that has not applied this one yet applies only the latest, and the database keeps only the
     /// latest, however often the setting changes.
+    ///
+    /// The latest takes the place of the one it replaces: a connection opened later applies it where the key was first
+    /// registered, before everything registered since. So `f` must not depend on what was registered after the first
+    /// call of its key (a function, say, that it calls): the writer and the readers already open would accept it, and
+    /// every reader opened later would fail.
     pub fn apply_to_connections_keyed<F>(&self, key: &str, f: F) -> Result<(), GkSqliteErrorEnum>
     where
         F: Fn(&mut Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
@@ -478,6 +487,9 @@ impl GkSqliteDb {
     /// Whether table `table` exists, as rusqlite's `table_exists`. Asked of this thread's reader, then of the writer
     /// when it has attached databases or temporary tables of its own; asked of the writer alone while this thread
     /// holds a transaction, which may have created it.
+    ///
+    /// What only the writer has may include tables of a transaction another caller has not committed yet; set
+    /// [`GkSqliteConfig::committed_schema_only`] to leave those out.
     pub fn table_exists(
         &self,
         schema: Option<&str>,
@@ -495,7 +507,16 @@ impl GkSqliteDb {
             return Ok(false);
         }
         let (schema, table) = (schema.map(str::to_owned), table.to_owned());
-        self.writer_setting(move |conn| Ok(conn.table_exists(schema.as_deref(), &table)?))
+        self.ask_schema(move |conn| Ok(conn.table_exists(schema.as_deref(), &table)?))
+    }
+
+    /// Asks the writer about its schema, as [`GkSqliteConfig::committed_schema_only`] says: at once, or in its turn
+    /// behind a transaction that is not the caller's.
+    fn ask_schema<F>(&self, f: F) -> Result<bool, GkSqliteErrorEnum>
+    where
+        F: FnOnce(&mut Connection) -> Result<bool, GkSqliteErrorEnum> + Send + 'static,
+    {
+        self.on_writer(!self.config.committed_schema_only, f)
     }
 
     /// Whether column `column` of `table` exists, as rusqlite's `column_exists`; asked as
@@ -522,9 +543,7 @@ impl GkSqliteDb {
             table.to_owned(),
             column.to_owned(),
         );
-        self.writer_setting(move |conn| {
-            Ok(conn.column_exists(schema.as_deref(), &table, &column)?)
-        })
+        self.ask_schema(move |conn| Ok(conn.column_exists(schema.as_deref(), &table, &column)?))
     }
 
     /// Interrupts what the writer connection is running, from any thread, as rusqlite's `get_interrupt_handle`. The
@@ -588,7 +607,10 @@ impl GkSqliteDb {
         if let Some(budget) = budget {
             budget.validate()?;
         }
-        reader::set_thread_memory(self.id, &self.slots, budget)
+        let mut created = false;
+        let applied = reader::set_thread_memory(self.id, &self.slots, budget, &mut created);
+        self.slot_made(created);
+        applied
     }
 
     /// Sets the busy timeout of every connection, as rusqlite's `busy_timeout`. It replaces a busy handler.
@@ -596,7 +618,8 @@ impl GkSqliteDb {
         check_busy_timeout(timeout)?;
         self.apply_keyed(GkCompactStr::new("busy"), move |conn, _| {
             conn.busy_timeout(timeout)
-        })
+        })?;
+        self.writer.set_busy_timeout(timeout)
     }
 
     /// Sets the busy handler of every connection, as rusqlite's `busy_handler`; `None` removes it. It replaces the busy

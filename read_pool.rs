@@ -15,7 +15,7 @@
 
 use crate::{
     GkPanicError, GkSqliteDb, erased::erased_closure, error::GkSqliteErrorEnum,
-    reply::GkReplySender, thread_options::GkThreadOptions,
+    reply::GkReplySender, spin::pool_window, thread_options::GkThreadOptions,
 };
 use adaptif_gatotkaca_threadpool::{GkArc, GkThreadPool};
 use std::{
@@ -144,8 +144,8 @@ impl<P: GkDbAsyncRead> GkDbAsyncRead for &P {
 /// fixed set of threads that take reads from per-producer lock-free rings.
 ///
 /// [`spawn_read`](GkDbAsyncRead::spawn_read) never waits: the read waits in the pool's queue for a free thread, and the
-/// caller awaits its future. Any free thread takes the oldest read of a producer's lane. How the threads wait for work
-/// is the thread pool's, set through its builder.
+/// caller awaits its future. Any free thread takes the oldest read of a producer's lane. An idle thread looks for work
+/// for a moment (the thread pool's `spin`) before it sleeps.
 ///
 /// The pool does not hold the databases: a read holds its own. Dropping the pool lets its threads finish every read it
 /// took, then waits for them to exit; the threads' read connections close as they do. (Dropped by a read on one of its
@@ -185,6 +185,7 @@ impl GkReadPool {
             .core_threads(threads)
             .max_threads(threads)
             .keep_alive(None)
+            .spin(pool_window())
             .queue_capacity(queue_capacity)
             .thread_name(options.prefix());
         // BRANCH: a stack size was configured

@@ -65,6 +65,17 @@ mod platform {
 /// How long the writer stays awake with nothing queued. The window slides: it starts again after each message, so the
 /// writer sleeps only when none has come for this long.
 pub(crate) const WRITER_WINDOW: Duration = platform::WRITER_WINDOW;
+/// How long a thread of the read pool looks for its next read before it sleeps (the thread pool's `spin`): a caller
+/// that reads one row at a time then pays no wake-up. Zero on a single CPU, where it would only be in the way.
+pub(crate) fn pool_window() -> Duration {
+    // BRANCH: nobody can send while this thread holds the only CPU
+    if cpus() < 2 {
+        Duration::ZERO
+    } else {
+        WRITER_WINDOW
+    }
+}
+
 /// The start of a window, spent spinning. After it the thread yields between looks.
 const SPIN_PHASE: Duration = Duration::from_micros(5);
 /// A yield that takes this long ran other work for a while: the CPUs are busy.

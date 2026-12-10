@@ -191,6 +191,19 @@ impl GkSlotRegistry {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// How many slots are linked. For tests, from a thread other than the writer while no prune is running.
+    #[cfg(test)]
+    pub(crate) fn linked(&self) -> usize {
+        let mut count = 0;
+        let mut node = self.head.load(Ordering::Acquire);
+        // SAFETY: a linked slot is alive until a prune, and the caller keeps the writer from one.
+        while let Some(current) = unsafe { node.as_ref() } {
+            count += 1;
+            node = current.next.load(Ordering::Acquire);
+        }
+        count
+    }
+
     /// Links a slot, which the registry holds one count of until it unlinks it.
     fn link(&self, slot: &GkArc<GkThreadSlot>) {
         let raw = GkArc::into_raw(slot.clone()).cast_mut();
@@ -326,20 +339,19 @@ pub(crate) struct GkReaderTarget<'a> {
 }
 
 /// Runs `f` on this thread's slot of database `id`, made and linked first if there is none; `created` says so. `None`:
-/// the thread is exiting, or a read callback holds the slots.
+/// the thread is exiting, or a read callback of this database holds the slot.
 pub(crate) fn with_slot<R>(
     id: u64,
     registry: &GkArc<GkSlotRegistry>,
     f: impl FnOnce(&mut GkSlotOwned, bool) -> R,
 ) -> Option<R> {
-    SLOTS
-        .try_with(|cell| {
-            let mut map = cell.try_borrow_mut().ok()?;
-            let (mut slot, created) = slot_in(&mut map, id, registry);
-            Some(f(slot.owned(), created))
-        })
+    // The map is let go before `f`: it may use another database of this thread.
+    let (slot, created) = SLOTS
+        .try_with(|cell| Some(slot_in(&mut *cell.try_borrow_mut().ok()?, id, registry)))
         .ok()
-        .flatten()
+        .flatten()?;
+    let mut slot = slot.enter()?;
+    Some(f(slot.owned(), created))
 }
 
 /// Sets this thread's own memory budget for its reader of database `id`, and applies it to the reader if one is open.
@@ -348,8 +360,10 @@ pub(crate) fn set_thread_memory(
     id: u64,
     registry: &GkArc<GkSlotRegistry>,
     budget: Option<GkMemoryBudget>,
+    created: &mut bool,
 ) -> Result<(), GkSqliteErrorEnum> {
-    let applied = with_slot(id, registry, |owned, _| {
+    let applied = with_slot(id, registry, |owned, made| {
+        *created = made;
         owned.memory = budget;
         match (budget, &owned.reader) {
             (Some(budget), Some(reader)) => {
@@ -374,14 +388,12 @@ pub(crate) fn set_thread_memory(
 
 /// What this thread's slot of database `id` holds, without making one. `None`: it has none.
 pub(crate) fn peek_slot<R>(id: u64, f: impl FnOnce(&GkSlotOwned) -> R) -> Option<R> {
-    SLOTS
-        .try_with(|cell| {
-            let map = cell.try_borrow().ok()?;
-            let mut slot = map.get(&id)?.0.enter()?;
-            Some(f(slot.owned()))
-        })
+    let slot = SLOTS
+        .try_with(|cell| Some(cell.try_borrow().ok()?.get(&id)?.0.clone()))
         .ok()
-        .flatten()
+        .flatten()?;
+    let mut slot = slot.enter()?;
+    Some(f(slot.owned()))
 }
 
 /// Drops the slots of databases that closed since this thread last looked, from its map.
@@ -395,30 +407,24 @@ fn sweep_closed(map: &mut SqliteFastU64Map<GkSlotHandle>) {
     map.retain(|_, handle| handle.0.is_open());
 }
 
-/// The slot of `id` in this thread's map, taken for use, made if missing (or closed), with whether it was made.
-fn slot_in<'m>(
-    map: &'m mut SqliteFastU64Map<GkSlotHandle>,
+/// The slot of `id` in this thread's map, made if missing (or closed), with whether it was made. The caller takes it for
+/// use after letting the map go.
+fn slot_in(
+    map: &mut SqliteFastU64Map<GkSlotHandle>,
     id: u64,
     registry: &GkArc<GkSlotRegistry>,
-) -> (GkSlotUse<'m>, bool) {
+) -> (GkArc<GkThreadSlot>, bool) {
     sweep_closed(map);
-    let usable = map.get(&id).is_some_and(|handle| handle.0.is_open());
-    if !usable {
-        map.insert(id, new_slot(registry));
+    // BRANCH: this thread has an open slot (in use or not)
+    if let Some(handle) = map.get(&id)
+        && handle.0.is_open()
+    {
+        return (handle.0.clone(), false);
     }
-    let handle = map
-        .get_mut(&id)
-        .unwrap_or_else(|| unreachable!("inserted above"));
-    // Open, unless it closed since the look above (nothing closes an open slot of a database in use but its own
-    // thread): then a new one is made.
-    if handle.0.enter().is_none() {
-        *handle = new_slot(registry);
-    }
-    let slot = handle
-        .0
-        .enter()
-        .unwrap_or_else(|| unreachable!("a new slot is open"));
-    (slot, !usable)
+    let handle = new_slot(registry);
+    let slot = handle.0.clone();
+    map.insert(id, handle);
+    (slot, true)
 }
 
 /// A new open slot of the database `registry` belongs to, linked into it.
@@ -461,72 +467,71 @@ impl GkSqliteReader {
     where
         F: FnOnce(&mut Connection) -> Result<R, GkSqliteErrorEnum>,
     {
-        let read = |cell: &RefCell<SqliteFastU64Map<GkSlotHandle>>| {
-            // BRANCH: an outer read on this thread holds the connections
-            let Ok(mut map) = cell.try_borrow_mut() else {
-                return Err(GkSqliteErrorEnum::InvalidInput(
-                    "a read callback must not read from the database again",
-                ));
-            };
-            let (mut slot, made) = slot_in(&mut map, target.id, target.registry);
-            *created = made;
-            let owned = slot.owned();
-            let memory = owned.memory;
-            // Set when the reader is new, or a registration may have set its memory: this thread's own goes over.
-            let mut fresh = owned.reader.is_none();
-            let reader = match &mut owned.reader {
-                Some(reader) => reader,
-                slot @ None => slot.insert(GkReaderConn::open(target.path, target.options)?),
-            };
-            // BRANCH: a callback that panicked left a transaction open
-            if !reader.conn.is_autocommit() {
-                *reader = GkReaderConn::open(target.path, target.options)?;
-                fresh = true;
-            }
-            // BRANCH: registrations made since this reader's last use
-            if reader.applied < target.setup.len() {
-                fresh = true;
-                let GkReaderConn {
-                    conn,
-                    done,
-                    applied,
-                } = reader;
-                catch_unwind(AssertUnwindSafe(|| {
-                    target.setup.catch_up(conn, applied, done)
-                }))
-                .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::REGISTRATION))??;
-            }
-            // BRANCH: this thread's own memory budget, over the database's
-            // A reader the budget could not be applied to goes: the next read opens one and tries again.
-            if fresh
-                && let Some(budget) = memory
-                && let Err(e) = budget.pragmas().apply(&reader.conn)
-            {
-                owned.reader = None;
-                return Err(e);
-            }
-            let conn = &mut reader.conn;
-
-            let result = f(conn);
-
-            // Invariant check: Reader must strictly be in autocommit mode after query
-            if !conn.is_autocommit() {
-                owned.reader = None;
-                // `f`'s own error says more than the open transaction it led to.
-                return result.and(Err(GkSqliteErrorEnum::NotAutocommit));
-            }
-
-            result
+        // The map is let go before `f`: a read callback may use another database of this thread.
+        // `Err`: called from a thread-local destructor, after the readers are gone.
+        let (slot, made) = SLOTS
+            .try_with(|cell| slot_in(&mut cell.borrow_mut(), target.id, target.registry))
+            .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::THREAD_EXITING))?;
+        *created = made;
+        // BRANCH: an outer read of this database on this thread holds the connection
+        let Some(mut slot) = slot.enter() else {
+            return Err(GkSqliteErrorEnum::InvalidInput(
+                "a read callback must not read from the database again",
+            ));
         };
-        // BRANCH: called from a thread-local destructor, after the readers are gone
-        SLOTS
-            .try_with(read)
-            .unwrap_or(Err(GkSqliteErrorEnum::Panic(GkPanicError::THREAD_EXITING)))
+        let owned = slot.owned();
+        let memory = owned.memory;
+        // Set when the reader is new, or a registration may have set its memory: this thread's own goes over.
+        let mut fresh = owned.reader.is_none();
+        let reader = match &mut owned.reader {
+            Some(reader) => reader,
+            slot @ None => slot.insert(GkReaderConn::open(target.path, target.options)?),
+        };
+        // BRANCH: a callback that panicked left a transaction open
+        if !reader.conn.is_autocommit() {
+            *reader = GkReaderConn::open(target.path, target.options)?;
+            fresh = true;
+        }
+        // BRANCH: registrations made since this reader's last use
+        if reader.applied < target.setup.len() {
+            fresh = true;
+            let GkReaderConn {
+                conn,
+                done,
+                applied,
+            } = reader;
+            catch_unwind(AssertUnwindSafe(|| {
+                target.setup.catch_up(conn, applied, done)
+            }))
+            .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::REGISTRATION))??;
+        }
+        // BRANCH: this thread's own memory budget, over the database's
+        // A reader the budget could not be applied to goes: the next read opens one and tries again.
+        if fresh
+            && let Some(budget) = memory
+            && let Err(e) = budget.pragmas().apply(&reader.conn)
+        {
+            owned.reader = None;
+            return Err(e);
+        }
+        let conn = &mut reader.conn;
+
+        let result = f(conn);
+
+        // Invariant check: Reader must strictly be in autocommit mode after query
+        if !conn.is_autocommit() {
+            owned.reader = None;
+            // `f`'s own error says more than the open transaction it led to.
+            return result.and(Err(GkSqliteErrorEnum::NotAutocommit));
+        }
+
+        result
     }
 
     /// Closes this thread's reader of database `db_id`; the next read opens a new one.
     ///
-    /// Does nothing from inside a read callback, or while the thread is exiting (which closes it anyway).
+    /// Does nothing from inside a read callback of that database, or while the thread is exiting (which closes it
+    /// anyway).
     pub fn close_thread_reader(db_id: u64) {
         // This runs from `Drop`, so neither case may panic.
         let _ = SLOTS.try_with(|cell| {
@@ -538,8 +543,8 @@ impl GkSqliteReader {
         });
     }
 
-    /// Closes every reader of this thread; the next read of each database opens a new one. Does nothing from inside
-    /// a read callback, or while the thread is exiting.
+    /// Closes every reader of this thread; the next read of each database opens a new one. A reader a read callback is
+    /// using stays open; does nothing while the thread is exiting.
     pub fn clear_thread_readers() {
         let _ = SLOTS.try_with(|cell| {
             if let Ok(map) = cell.try_borrow_mut() {

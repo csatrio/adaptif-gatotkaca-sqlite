@@ -2261,3 +2261,146 @@ mod async_guards {
         writes_at_once(&db, 7);
     }
 }
+
+// ==== Blocking calls under gk_forbid_blocking ====
+
+/// The wait panics, as documented; it must not take the process with it.
+#[test]
+fn a_blocking_transaction_under_gk_forbid_blocking_is_a_panic_not_an_abort() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    for on_connection in [false, true] {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
+                let slow = |_: &mut rusqlite::Connection| {
+                    thread::sleep(Duration::from_millis(50));
+                    Ok(())
+                };
+                if on_connection {
+                    db.writer_connection(slow)
+                } else {
+                    db.transaction(slow)
+                }
+            }))
+        }));
+        assert!(outcome.is_err());
+    }
+    db.execute_batch("CREATE TABLE still_works(a)").unwrap();
+}
+
+#[test]
+fn dropping_the_last_handle_under_gk_forbid_blocking_does_not_panic() {
+    for _ in 0..20 {
+        let (_dir, db) = open_with(GkSqliteConfig::default());
+        thread::sleep(Duration::from_millis(2));
+        block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async move {
+            drop(db)
+        }));
+    }
+}
+
+#[test]
+fn a_database_attached_through_the_writer_connection_can_be_used() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.writer_connection(|conn| {
+        Ok(conn.execute_batch("ATTACH ':memory:' AS aux; CREATE TABLE aux.t(x);")?)
+    })
+    .unwrap();
+    db.execute("INSERT INTO aux.t VALUES (1)", ()).unwrap();
+    let x: i64 = db
+        .query_row("SELECT x FROM aux.t", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(x, 1);
+    assert!(db.table_exists(Some("aux"), "t").unwrap());
+}
+
+#[test]
+fn a_busy_timeout_set_later_bounds_the_wait_behind_a_transaction() {
+    let (_dir, db) = open_with(
+        GkSqliteConfig::builder()
+            .busy_timeout(Duration::from_millis(50))
+            .build()
+            .unwrap(),
+    );
+    db.execute_batch("CREATE TABLE t(a)").unwrap();
+    db.busy_timeout(Duration::from_secs(30)).unwrap();
+    let transaction = db.unchecked_transaction().unwrap();
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| db.execute("INSERT INTO t VALUES (1)", ()));
+        thread::sleep(Duration::from_millis(300));
+        transaction.commit().unwrap();
+        waiting.join().unwrap().unwrap();
+    });
+}
+
+/// While a caller runs a long statement on its own thread, a writer with something to do sleeps until it ends. Linux
+/// only: the writer's CPU time is read from `/proc`.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_writer_sleeps_while_a_caller_runs_a_long_statement() {
+    /// The user and system ticks (10 ms each) of this process's thread named `name`.
+    fn ticks(name: &str) -> u64 {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("stat")).ok())
+            .find_map(|stat| {
+                let (head, rest) = stat.rsplit_once(") ")?;
+                let mut fields = rest.split(' ').skip(11).map(|f| f.parse::<u64>().ok());
+                head.ends_with(name)
+                    .then(|| Some(fields.next()?? + fields.next()??))?
+            })
+            .expect("the writer thread")
+    }
+    const LONG: &str = "INSERT INTO t SELECT sum(x) FROM (WITH RECURSIVE c(x) AS \
+        (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 20000000) SELECT x FROM c)";
+    let (_dir, db) = open_with(
+        GkSqliteConfig::builder()
+            .writer_thread(GkThreadOptions::default().named("seat-probe"))
+            .busy_timeout(Duration::from_secs(60))
+            .build()
+            .unwrap(),
+    );
+    db.execute("CREATE TABLE t(a)", ()).unwrap();
+    // The writer goes to sleep, and lends its seat.
+    thread::sleep(Duration::from_millis(50));
+    thread::scope(|scope| {
+        let long = scope.spawn(|| {
+            let start = std::time::Instant::now();
+            db.execute(LONG, ()).unwrap();
+            start.elapsed()
+        });
+        thread::sleep(Duration::from_millis(100));
+        let before = ticks("seat-probe-0");
+        // Queued behind the long statement: the writer wakes and wants its seat back.
+        db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+        let burnt = Duration::from_millis(10 * (ticks("seat-probe-0") - before));
+        let long = long.join().unwrap();
+        assert!(
+            burnt < long / 4,
+            "the writer burnt {burnt:?} of a {long:?} statement"
+        );
+    });
+}
+
+#[test]
+fn committed_schema_only_leaves_out_what_another_caller_has_not_committed() {
+    for committed_only in [false, true] {
+        let (_dir, db) = open_with(
+            GkSqliteConfig::builder()
+                .committed_schema_only(committed_only)
+                .build()
+                .unwrap(),
+        );
+        // The writer has a schema of its own: it is asked about what a reader does not find.
+        db.execute("CREATE TEMP TABLE mine(a)", ()).unwrap();
+        let transaction = db.unchecked_transaction().unwrap();
+        transaction.execute("CREATE TABLE theirs(a)", ()).unwrap();
+        let seen = thread::scope(|scope| {
+            let asked = scope.spawn(|| db.table_exists(None, "theirs").unwrap());
+            thread::sleep(Duration::from_millis(100));
+            transaction.rollback().unwrap();
+            asked.join().unwrap()
+        });
+        assert_eq!(seen, !committed_only);
+        assert!(db.table_exists(None, "mine").unwrap());
+    }
+}

@@ -109,7 +109,7 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `reply.rs`: the reply oneshot (the `adaptif-gatotkaca-utils` oneshot, with pooled nodes).
 - `spin.rs`: how the writer and a blocked caller wait awake before sleeping, with the settings per platform. Measure
   throughput and CPU use before changing them (the last section of `bench_vs_rusqlite` prints both). `GkSpinOptions`
-  (`config.rs`) turns either side off; keep the spinning-off test in `tests/test_sqlite_features.rs` passing.
+  (`config.rs`) turns either side off (not the read pool's `pool_window`); keep the spinning-off test in `tests/test_sqlite_features.rs` passing.
 - `counter.rs`: values, parameters, the write outcome and the commit counter.
 - `thread_options.rs`: `GkThreadOptions` (name prefix, stack size), for the writer thread and the read pool.
 - `erased.rs`: `erased_closure!`, which stores a closure without a trait object.

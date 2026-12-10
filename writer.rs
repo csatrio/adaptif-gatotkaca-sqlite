@@ -25,6 +25,7 @@ use crate::{
     thread_options::GkThreadOptions,
 };
 use adaptif_gatotkaca_threadpool::{GkArc, GkCount};
+use adaptif_gatotkaca_utils::gk_allow_blocking;
 use crossbeam_utils::Backoff;
 use rusqlite::{
     Batch, CachedStatement, Connection, InterruptHandle, OpenFlags, Row, Statement,
@@ -39,7 +40,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::NonNull,
     sync::atomic::{AtomicU8, AtomicU64, Ordering},
-    thread::JoinHandle,
+    thread::{JoinHandle, Thread},
     time::{Duration, Instant},
 };
 
@@ -104,6 +105,8 @@ enum GkInternal {
         names: SmallVec<[GkCompactStr; 2]>,
         session_id: u64,
     },
+    /// The new `busy_timeout`, which also bounds the wait behind a held transaction.
+    BusyTimeout(Duration),
 }
 
 impl GkInternalMsg {
@@ -527,6 +530,8 @@ const SEAT_IDLE: u8 = 1;
 const SEAT_CALLER: u8 = 2;
 /// The writer has stopped; nobody takes the seat again.
 const SEAT_CLOSED: u8 = 3;
+/// A calling thread holds it, and the writer thread sleeps until that thread hands it back.
+const SEAT_AWAITED: u8 = 4;
 
 /// The writer's state and connection, lent to a calling thread while the writer thread sleeps with nothing to do. A
 /// write then runs on the caller's thread, as with rusqlite, instead of travelling to the writer thread and back: two
@@ -535,6 +540,8 @@ const SEAT_CLOSED: u8 = 3;
 /// `owner` says who may touch `writer`: only the thread that set it to [`SEAT_WRITER`] or [`SEAT_CALLER`].
 struct GkWriterSeat {
     writer: UnsafeCell<Option<GkWriter>>,
+    /// The writer thread, for a caller to wake. Written once, by `install`, before the first `lend`.
+    thread: UnsafeCell<Option<Thread>>,
     refs: GkCount,
     owner: AtomicU8,
 }
@@ -544,6 +551,7 @@ intrusive_refcount!(GkWriterSeat);
 // SAFETY: `writer` is touched only by the thread that holds the seat. The writer thread holds it from `new` until it
 // lends it, and again once `reclaim` has won it back; a caller holds it from a won `try_claim` until its guard drops.
 // Each hand-over is a `Release` store matched by an `Acquire` exchange, so every touch happens after the last one.
+// `thread` is not written once the seat has been lent, so callers only ever read it.
 unsafe impl Sync for GkWriterSeat {}
 
 impl GkWriterSeat {
@@ -551,6 +559,7 @@ impl GkWriterSeat {
     fn new() -> GkArc<Self> {
         Self {
             writer: UnsafeCell::new(None),
+            thread: UnsafeCell::new(None),
             refs: GkCount::new(),
             owner: AtomicU8::new(SEAT_WRITER),
         }
@@ -562,6 +571,8 @@ impl GkWriterSeat {
     /// # Safety
     /// Called by the writer thread, which holds the seat, before it first lends it.
     unsafe fn install(&self, writer: GkWriter) -> NonNull<GkWriter> {
+        // SAFETY: as below; no caller reads it before the first `lend`, which comes after.
+        unsafe { *self.thread.get() = Some(std::thread::current()) };
         // SAFETY: from the contract, this thread holds the seat: nothing else touches the cell.
         NonNull::from(unsafe { (*self.writer.get()).insert(writer) })
     }
@@ -571,18 +582,38 @@ impl GkWriterSeat {
         self.owner.store(SEAT_IDLE, Ordering::Release);
     }
 
-    /// The writer thread takes the seat back, waiting for a caller that holds it to finish its statement.
+    /// The writer thread takes the seat back, waiting for a caller that holds it to finish its statement: awake for a
+    /// moment if `spin` is set, as most statements are over by then, and asleep after that.
     ///
     /// # Safety
     /// Called by the writer thread after `lend`; a reference to the state it had before is not used again.
-    unsafe fn reclaim(&self) -> NonNull<GkWriter> {
+    unsafe fn reclaim(&self, spin: bool) -> NonNull<GkWriter> {
         let backoff = Backoff::new();
-        while self
-            .owner
-            .compare_exchange_weak(SEAT_IDLE, SEAT_WRITER, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            backoff.snooze();
+        while let Err(held) = self.owner.compare_exchange(
+            SEAT_IDLE,
+            SEAT_WRITER,
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        ) {
+            if spin && !backoff.is_completed() {
+                backoff.snooze();
+                continue;
+            }
+            // BRANCH: the caller is still at it, and now knows to wake this thread. `Err`: it handed the seat back
+            // meanwhile. A wake-up that comes before the park ends it at once, and a stray one is looked past.
+            if held == SEAT_AWAITED
+                || self
+                    .owner
+                    .compare_exchange(
+                        SEAT_CALLER,
+                        SEAT_AWAITED,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                std::thread::park();
+            }
         }
         // SAFETY: this thread holds the seat again, and the `Acquire` above orders it after the caller's last touch.
         let writer = unsafe { (*self.writer.get()).as_mut() };
@@ -644,7 +675,13 @@ impl GkSeatGuard<'_> {
 
 impl Drop for GkSeatGuard<'_> {
     fn drop(&mut self) {
-        self.seat.owner.store(SEAT_IDLE, Ordering::Release);
+        // BRANCH: the writer sleeps until this seat is back
+        if self.seat.owner.swap(SEAT_IDLE, Ordering::Release) == SEAT_AWAITED {
+            // SAFETY: written before the seat was first lent, never since.
+            if let Some(writer) = unsafe { (*self.seat.thread.get()).as_ref() } {
+                writer.unpark();
+            }
+        }
     }
 }
 
@@ -847,11 +884,15 @@ impl GkSqliteWriterHandle {
             unsafe { slots.close_all() };
             return;
         }
-        let asked = self.call(|reply| {
-            GkSqliteMsg::Internal(GkInternalMsg(GkInternal::Control {
-                reply: Some(reply),
-                cmd: CTL_CLOSE_SLOTS,
-            }))
+        // It blocks, as the join in `shutdown` does, also in a task that forbids it: a database drops where its last
+        // handle does, and a destructor must not panic.
+        let asked = gk_allow_blocking(|| {
+            self.call(|reply| {
+                GkSqliteMsg::Internal(GkInternalMsg(GkInternal::Control {
+                    reply: Some(reply),
+                    cmd: CTL_CLOSE_SLOTS,
+                }))
+            })
         });
         // BRANCH: the writer could not be asked; it is stopped and joined first, so that it unlinks nothing meanwhile
         if asked.is_err() {
@@ -859,6 +900,15 @@ impl GkSqliteWriterHandle {
             // SAFETY: the writer has stopped: nothing else unlinks.
             unsafe { slots.close_all() };
         }
+    }
+
+    /// Tells the writer how long queued work may wait from now on.
+    pub(crate) fn set_busy_timeout(&self, timeout: Duration) -> Result<(), GkSqliteErrorEnum> {
+        self.sender
+            .send(GkSqliteMsg::Internal(GkInternalMsg(
+                GkInternal::BusyTimeout(timeout),
+            )))
+            .map_err(|_| GkSqliteErrorEnum::WriterDead)
     }
 
     /// Asks the writer to forget the threads that exited, without waiting.
@@ -1182,6 +1232,7 @@ impl GkWriter {
     /// Runs a closure on the connection and answers with the commit counter.
     fn on_connection(&mut self, body: GkTransactionBody, reply: GkCounterReply) {
         let mut result = run_body(body, &mut self.conn);
+        self.look_for_private_schema();
         if self.lease.is_none() {
             // BRANCH: a transaction the closure left open would carry over into the next batch: undo it
             if !self.conn.is_autocommit() {
@@ -1288,6 +1339,7 @@ impl GkWriter {
                         Err(e.into())
                     }
                 };
+                self.look_for_private_schema();
                 self.seq += 1;
                 // BRANCH: the body committed the transaction itself
                 if result.is_ok() && self.conn.is_autocommit() {
@@ -1402,6 +1454,36 @@ impl GkWriter {
         reply.send(result);
     }
 
+    /// Asks the connection whether it holds a temporary object or an attached database, after a closure that could
+    /// have made one without the writer seeing any SQL. Once it does, nothing more is asked.
+    fn look_for_private_schema(&self) {
+        // BRANCH: known already
+        if self.flags.private_schema.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        // Index 0 is `main` and 1 is `temp`: a name at 2 is an attached database. Asked of the connection itself, as
+        // the table-valued `pragma_database_list` prepares a PRAGMA each time, which a closure would feel.
+        let found = self.conn.db_name(2).is_ok() || {
+            let temporary = self
+                .conn
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema)")
+                .and_then(|mut stmt| stmt.query_row([], |row| row.get(0)));
+            // An answer that cannot be had counts as yes: the cost is a trip to the writer.
+            temporary.unwrap_or(true)
+        };
+        // BRANCH: there is one
+        if found {
+            self.flags.private_schema.store(1, Ordering::Release);
+        }
+    }
+
+    /// [`note_private_schema`](Self::note_private_schema) for a statement sent as a query.
+    fn note_private_schema_of_query(&self, cmd: &GkSqliteReadCommand) {
+        if creates_private_schema(sql_of(cmd)) {
+            self.flags.private_schema.store(1, Ordering::Release);
+        }
+    }
+
     /// Remembers that the connection may now hold something the readers lack.
     fn note_private_schema(&self, cmd: &GkSqliteWriteCommand) {
         let creates = match cmd {
@@ -1443,7 +1525,9 @@ impl GkWriter {
             return;
         }
         let before = self.conn.total_changes();
-        let result = match run_body(body, &mut self.conn) {
+        let ran = run_body(body, &mut self.conn);
+        self.look_for_private_schema();
+        let result = match ran {
             // BRANCH: the body ended the transaction itself (`COMMIT`, `END`, `ROLLBACK`), and it held no other
             // caller's write: what the body did stands, as on a connection of its own, and is published
             Ok(()) if self.conn.is_autocommit() && self.batch_len == 1 => {
@@ -2140,7 +2224,7 @@ fn run_writer_loop(
                         let received = receiver.recv();
                         // SAFETY: the writer thread, after `lend`; the seat is held again until the next lend, and
                         // `writer` is replaced here, its old value unused.
-                        writer = unsafe { seat.reclaim().as_mut() };
+                        writer = unsafe { seat.reclaim(spin).as_mut() };
                         closer.held = true;
                         received
                     }
@@ -2204,6 +2288,7 @@ fn run_writer_loop(
                 writer.dispatch(caller, job);
             }
             GkSqliteMsg::ReadFallback { caller, cmd, reply } => {
+                writer.note_private_schema_of_query(&cmd);
                 writer.dispatch(caller, GkJob::Rows(cmd, reply));
             }
             GkSqliteMsg::BeginSession {
@@ -2224,6 +2309,7 @@ fn run_writer_loop(
                 cmd,
                 reply,
             } => writer.in_session(session_id, reply, |writer| {
+                writer.note_private_schema_of_query(&cmd);
                 let writes = writer.writes(&cmd);
                 let before = writer.conn.total_changes();
                 let records = execute_read_command(&writer.conn, cmd)?;
@@ -2248,6 +2334,7 @@ fn run_writer_loop(
             } => writer.end_session(session_id, commit, reply),
             GkSqliteMsg::Internal(GkInternalMsg(internal)) => match internal {
                 GkInternal::Control { reply, cmd } => writer.control(cmd, 0, reply),
+                GkInternal::BusyTimeout(timeout) => writer.busy_timeout = timeout,
                 GkInternal::BeginSession {
                     caller,
                     behavior,

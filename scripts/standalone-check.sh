@@ -17,7 +17,7 @@
 set -euo pipefail
 
 REPO=adaptif-gatotkaca-sqlite
-CLOSURE=()                            # sibling repositories this repo declares a dependency on
+CLOSURE=()                                                         # sibling repositories this repo declares a dependency on
 EXTERNAL_OK="adaptif-gatotkaca-utils adaptif-gatotkaca-threadpool" # crates.io packages named adaptif-gatotkaca-* that may appear in the graph
 # Stray-reference allow-list: "file|extended regex" pairs (file relative to the repo root, regex matched against the hit line).
 STRAY_ALLOW=('README.md|\.\./adaptif-gatotkaca')
@@ -39,7 +39,8 @@ cleanup() {
 }
 trap cleanup EXIT
 fail() {
-    echo "standalone check FAILED: $*" >&2; exit 1
+    echo "standalone check FAILED: $*" >&2
+    exit 1
 }
 
 # The scratch directory must not sit below any directory that holds the main repo.
@@ -76,7 +77,7 @@ scan_manifests() {
         while IFS= read -r v; do
             [ -n "$v" ] || continue
             # BRANCH: a path that resolves inside this repo is not a sibling
-            resolved="$(cd "$(dirname "$f")" 2>/dev/null && cd "$v" 2>/dev/null && pwd -P || true)"
+            resolved="$(cd "$(dirname "$f")" 2>/dev/null && cd "$v" 2>/dev/null && pwd -P)" || resolved=""
             case "$resolved/" in "$(pwd -P)"/*) continue ;; esac
             case "$v" in
                 ..) continue ;; # a fuzz crate pointing at its parent crate
@@ -101,8 +102,11 @@ scan_manifests() {
 STRAY_RE='adaptif-gatotkaca/|\.\./adaptif-gatotkaca([^-]|$)|/Users/'
 scan_stray() { # $1 = directory name inside the scratch parent; the allow-list applies to $REPO only
     local dir="$1" hits line file text pair afile apat allowed bad=0
-    hits="$(cd "$scratch/$dir" && grep -rInE "$STRAY_RE" . --exclude-dir=target --exclude-dir=.git \
-        --exclude=Cargo.lock --exclude=standalone-check.sh || true)"
+    hits="$(
+        cd "$scratch/$dir" || exit 2
+        grep -rInE "$STRAY_RE" . --exclude-dir=target --exclude-dir=.git \
+            --exclude=Cargo.lock --exclude=standalone-check.sh || true
+    )"
     [ -n "$hits" ] || return 0
     while IFS= read -r line; do
         file="${line%%:*}"

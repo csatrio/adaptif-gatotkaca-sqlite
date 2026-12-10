@@ -286,6 +286,15 @@ pub struct GkSqliteConfig {
     /// back to back and none when idle. [`GkSpinOptions::OFF`] puts every wait to sleep at once: the least CPU, for
     /// battery-powered or CPU-limited hosts, at the cost of a wake-up per write.
     pub spin: GkSpinOptions,
+    /// Whether `table_exists` and `column_exists` report only committed schema, besides the caller's own transaction
+    /// (default: no).
+    ///
+    /// Once the writer connection has a temporary table or an attached database, they ask it about what the reader
+    /// does not find. Off, it answers at once, inside whatever transaction is open on it: a table another caller has
+    /// created and not committed is reported, and is gone again if that transaction rolls back. On, the question waits
+    /// its turn behind that transaction instead, and fails with `Timeout` after `busy_timeout`; so it does behind a
+    /// session or a transaction guard the calling thread itself holds (ask through the guard's own queries then).
+    pub committed_schema_only: bool,
     pub autocommit_mode: bool,
     /// Whether the writes of different callers may share one transaction, committed together (default: yes).
     ///
@@ -322,6 +331,7 @@ impl Default for GkSqliteConfig {
             on_connection_open: None,
             writer_thread: GkThreadOptions::default().named("sqlite-writer"),
             spin: GkSpinOptions::ON,
+            committed_schema_only: false,
         }
     }
 }
@@ -440,6 +450,13 @@ pub struct GkSqliteConfigBuilder {
 impl GkSqliteConfigBuilder {
     pub fn from_config(config: GkSqliteConfig) -> Self {
         Self { config }
+    }
+
+    /// Whether `table_exists` and `column_exists` leave out what others have not committed. See
+    /// [`GkSqliteConfig::committed_schema_only`].
+    pub fn committed_schema_only(mut self, v: bool) -> Self {
+        self.config.committed_schema_only = v;
+        self
     }
 
     pub fn busy_timeout(mut self, v: Duration) -> Self {

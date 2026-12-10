@@ -168,6 +168,14 @@ impl<T> Future for GkReplyReceiver<T> {
     }
 }
 
+/// Panics, as [`blocking_forbidden`] does, if the calling task forbids blocking. For a call that holds a [`GkNoUnwind`]
+/// over its wait: it must refuse here, before it lends anything, since a panic in the wait would abort the process.
+pub(crate) fn refuse_if_blocking_forbidden(call: &'static str, instead: &'static str) {
+    if gk_blocking_forbidden() {
+        blocking_forbidden(call, instead);
+    }
+}
+
 /// Panics as `adaptif-gatotkaca-utils`' own blocking calls do inside a task wrapped by `gk_forbid_blocking`.
 #[cold]
 #[inline(never)]

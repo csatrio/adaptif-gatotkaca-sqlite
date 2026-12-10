@@ -42,8 +42,8 @@ fn is_word_byte(byte: u8) -> bool {
 // Statement Start Definition
 // ============================================================================
 
-/// `sql` without leading whitespace and comments, and without empty statements when `semicolons` is set. A comment
-/// that is not closed runs to the end.
+/// `sql` without leading whitespace, byte order marks and comments (all blank to SQLite), and without empty statements
+/// when `semicolons` is set. A comment that is not closed runs to the end.
 pub(crate) fn skip_blank(sql: &str, semicolons: bool) -> &str {
     let bytes = sql.as_bytes();
     let mut at = 0;
@@ -53,7 +53,12 @@ pub(crate) fn skip_blank(sql: &str, semicolons: bool) -> &str {
         {
             at += 1;
         }
-        // Every index here is just after an ASCII byte, or the end: a character boundary.
+        // BRANCH: a byte order mark
+        if bytes[at..].starts_with("\u{FEFF}".as_bytes()) {
+            at += '\u{FEFF}'.len_utf8();
+            continue;
+        }
+        // Every index here is just after an ASCII byte or a whole mark, or the end: a character boundary.
         at = match bytes.get(at..at + 2) {
             Some(b"--") => {
                 memchr(b'\n', &bytes[at + 2..]).map_or(bytes.len(), |end| at + 2 + end + 1)

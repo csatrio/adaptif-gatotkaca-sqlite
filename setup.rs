@@ -233,15 +233,23 @@ impl GkSetupList {
         let listed = self.count.load(Ordering::Acquire);
         let mut node = self.newest.load(Ordering::SeqCst);
         let mut missing: SmallVec<[&GkSetupNode; 4]> = SmallVec::new();
+        // Of `done`, what is still listed: a replaced number is forgotten, also while a registration keeps failing.
+        let mut still_done: SmallVec<[u64; 4]> = SmallVec::new();
         // A replacement takes the place of the one it replaced, so the numbers are not in order along the list: the
         // whole list is walked. It holds one node per key, and is walked only when something changed.
         // SAFETY: a node reached while counted in stays alive until counted out, and only its `older` changes.
         while let Some(current) = unsafe { node.as_ref() } {
-            if current.seq >= *applied && !done.contains(&current.seq) {
-                missing.push(current);
+            if current.seq >= *applied {
+                if done.contains(&current.seq) {
+                    still_done.push(current.seq);
+                } else {
+                    missing.push(current);
+                }
             }
             node = current.older.load(Ordering::SeqCst);
         }
+        done.clear();
+        done.extend(still_done);
         for current in missing.into_iter().rev() {
             current.setup.call(conn, GkConnectionRole::Reader)?;
             done.push(current.seq);
@@ -335,6 +343,28 @@ mod tests {
             .unwrap();
         assert_eq!((list.len(), applied), (3, 3));
         assert_eq!(logged(&conn), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_failing_registration_does_not_grow_what_a_reader_remembers() {
+        let list = GkSetupList::new();
+        let key = || Some(GkCompactStr::new("busy"));
+        let failing = GkConnectionSetup::new(|_: &mut Connection, _| {
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        });
+        // SAFETY: this test is the one thread that pushes.
+        unsafe {
+            list.push(key(), logging(0));
+            list.push(None, failing);
+        }
+        let mut conn = log_table();
+        let (mut applied, mut done) = (0, SmallVec::new());
+        for n in 1..=100 {
+            // SAFETY: as above.
+            unsafe { list.push(key(), logging(n)) };
+            assert!(list.catch_up(&mut conn, &mut applied, &mut done).is_err());
+        }
+        assert_eq!(done.len(), 1);
     }
 
     #[test]

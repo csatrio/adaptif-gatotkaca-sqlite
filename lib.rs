@@ -380,7 +380,7 @@ impl GkSqliteDb {
         }
         // BRANCH: about a schema the writer may have and readers lack (a temporary table, an attached database). Before
         // the cache: the answer changed when the writer got one.
-        if self.writer.has_private_schema() && router::is_schema_pragma(sql) {
+        if self.writer.has_private_schema() && router::reads_schema(sql) {
             return Ok(false);
         }
         if let Some(readonly) = router::cached_readonly(sql) {
@@ -447,5 +447,31 @@ impl GkSqliteDb {
             db.writer.shutdown()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+    use std::thread;
+
+    /// A thread whose only use of a database is its memory budget makes a slot too: it must be pruned.
+    #[test]
+    fn threads_that_only_set_their_memory_leave_no_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slots.db");
+        let db = GkSqliteDb::open(path.to_str().unwrap(), GkSqliteConfig::default()).unwrap();
+        for _ in 0..100 {
+            thread::scope(|scope| {
+                scope
+                    .spawn(|| db.set_thread_reader_memory(None).unwrap())
+                    .join()
+                    .unwrap();
+            });
+        }
+        // Nothing but the slots being made may ask for a prune: a message sent here would prune by itself. The pause
+        // lets the writer finish the prunes asked for, so that the list is still while it is counted.
+        thread::sleep(std::time::Duration::from_millis(200));
+        assert!(db.slots.linked() < 10, "{}", db.slots.linked());
     }
 }

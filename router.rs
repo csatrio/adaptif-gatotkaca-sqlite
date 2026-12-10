@@ -56,6 +56,22 @@ sql_words!(CONNECTION_WORDS = ["pragma", "attach", "detach", "vacuum"]);
 sql_words!(PRIVATE_SCHEMA_WORDS = ["attach", "temp", "temporary"]);
 sql_words!(TEMPORARY_WORDS = ["temp", "temporary"]);
 sql_words!(JOURNAL_MODE_WORDS = ["journal_mode"]);
+// The tables and table-valued pragmas that show a schema.
+sql_words!(
+    SCHEMA_TABLE_WORDS = [
+        "sqlite_temp_schema",
+        "sqlite_temp_master",
+        "pragma_database_list",
+        "pragma_foreign_key_check",
+        "pragma_foreign_key_list",
+        "pragma_index_info",
+        "pragma_index_list",
+        "pragma_index_xinfo",
+        "pragma_table_info",
+        "pragma_table_list",
+        "pragma_table_xinfo",
+    ]
+);
 sql_words!(CONNECTION_FUNCTION_WORDS = ["changes", "last_insert_rowid", "total_changes"]);
 
 /// SQL functions that report on the connection running them: a reader has never written, so they go to the writer.
@@ -276,6 +292,30 @@ pub fn is_state_modifying_pragma(sql: &str) -> bool {
     parse_pragma(sql).is_some_and(|p| p.belongs_to_writer())
 }
 
+/// Whether the text selects from the table-valued form of a PRAGMA that reads a setting of the writer connection
+/// (`SELECT * FROM pragma_cache_size`): a reader would answer with its own.
+fn selects_a_writer_setting(sql: &str) -> bool {
+    const PREFIX: &[u8] = b"pragma_";
+    let bytes = sql.as_bytes();
+    let of_name = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    bytes.windows(PREFIX.len()).enumerate().any(|(at, found)| {
+        // A whole word: what `pragma_` ends is something else.
+        if !found.eq_ignore_ascii_case(PREFIX)
+            || at.checked_sub(1).is_some_and(|i| of_name(&bytes[i]))
+        {
+            return false;
+        }
+        // Past ASCII bytes only: both ends are character boundaries.
+        let start = at + PREFIX.len();
+        let end = start + bytes[start..].iter().take_while(|&b| of_name(b)).count();
+        GkPragma {
+            name: &sql[start..end],
+            has_value: false,
+        }
+        .reads_writer_setting()
+    })
+}
+
 /// Whether the statement goes to the writer whatever SQLite says about it being read-only. (SQLite calls `ATTACH`
 /// read-only, and applies some PRAGMAs while it prepares them, under `EXPLAIN` too: neither may reach a reader. A
 /// call of `last_insert_rowid()` or `changes()` reports on the connection that runs it, so it goes to the writer.)
@@ -283,7 +323,9 @@ pub(crate) fn belongs_to_writer(sql: &str) -> bool {
     match head(sql) {
         (GkKeyword::Pragma, rest) => pragma_of(rest).belongs_to_writer(),
         (GkKeyword::Create | GkKeyword::Other, _) => {
-            explains_a_pragma(sql) || calls_a_connection_function(sql)
+            explains_a_pragma(sql)
+                || calls_a_connection_function(sql)
+                || selects_a_writer_setting(sql)
         }
         // Transaction control, ATTACH, DETACH and VACUUM.
         _ => true,
@@ -335,9 +377,12 @@ pub(crate) fn batch_may_control_transactions(sql: &str) -> bool {
 
 /// Whether the statement, or batch, may change the journal mode. A lone read of it does not.
 pub(crate) fn may_change_journal_mode(sql: &str) -> bool {
+    // A `;` with more behind it may start another statement, which only the first one's parse would miss.
+    let statement = sql.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace());
     JOURNAL_MODE_WORDS.in_text(sql)
-        && !parse_pragma(sql)
-            .is_some_and(|p| p.name.eq_ignore_ascii_case(JOURNAL_MODE) && !p.has_value)
+        && (statement.contains(';')
+            || !parse_pragma(sql)
+                .is_some_and(|p| p.name.eq_ignore_ascii_case(JOURNAL_MODE) && !p.has_value))
 }
 
 /// Whether the statement must run outside a transaction to work as it does on a plain connection.
@@ -371,10 +416,12 @@ pub(crate) fn changes_by_text(sql: &str) -> Option<bool> {
     }
 }
 
-/// Whether the statement is a PRAGMA about the schema (`table_info`, `index_list`, ...). The writer answers it when it
-/// has attached databases or temporary tables of its own: a reader would answer for its own, empty, ones.
-pub(crate) fn is_schema_pragma(sql: &str) -> bool {
+/// Whether the statement asks about the schema: a PRAGMA such as `table_info` or `index_list`, or a text naming one of
+/// their table-valued forms or the temporary schema table. The writer answers it when it has attached databases or
+/// temporary tables of its own: a reader would answer for its own, empty, ones.
+pub(crate) fn reads_schema(sql: &str) -> bool {
     parse_pragma(sql).is_some_and(|p| p.is_one_of(&SCHEMA_PRAGMAS))
+        || SCHEMA_TABLE_WORDS.in_text(sql)
 }
 
 /// Whether the statement only reads a setting of the writer connection: it shows nothing of a transaction that is open

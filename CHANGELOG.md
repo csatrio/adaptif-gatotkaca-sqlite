@@ -9,10 +9,23 @@
 - `GkReadPool` has no bound of its own and no strategy for a full pool: `GkWhenFull` (`Wait`, `RunHere`), `try_spawn` and `spawn_waiting` are removed. `spawn_read` (from `GkDbAsyncRead`) is the one way in, and never waits: a read waits in the thread pool's queue for a free thread, never handed back or run on the calling thread. `GkReadPool::new(threads, queue_capacity)` / `with_options(threads, queue_capacity, options)`: the second argument is now the thread pool's `queue_capacity` (the room each spawning thread's queue starts with), not a bound per thread. The crate has no sleep or backoff loop of its own in the pool: waiting for work is the thread pool's, and construction waits on a channel for the threads' start hooks.
 
 ### Changed
+- New builder option `committed_schema_only` (default off) for `table_exists` / `column_exists`. A new public field of `GkSqliteConfig`: a struct literal without `..Default::default()` must add it.
+- `GkReadPool` threads look for their next read for a moment (20 µs, 5 µs on Apple) before they sleep: about 1.5x the reads/s of a single caller reading one row at a time on Linux.
 - Breaking: `GkThreadOptions` has no `on_start` / `on_stop` hooks any more, only the name prefix and the stack size; `GkReadPool::with_options` takes the same two settings. The crate no longer calls application code on its own threads' start and stop, and keeps no thread index.
 - `adaptif-gatotkaca-threadpool` 0.2.0, whose `GkThreadPool` is `Send + Sync`: `GkReadPool` holds one pool handle and spawns on it from any thread, with no per-thread handle cache. The public API is unchanged.
 
 ### Fixed
+- The writer thread burnt a CPU for as long as a caller ran a statement on its own thread with another write queued behind it; it sleeps now.
+- `SELECT` from a setting's `pragma_*` table (`pragma_cache_size`) reported the reader's value.
+- A database attached, or a temporary table made, inside a `transaction` closure could not be used outside closures.
+- A statement starting with a byte order mark was not recognised: a `PRAGMA` ran on a reader and changed nothing the writer saw.
+- `SELECT` from `sqlite_temp_schema` or a `pragma_*` schema function returned nothing for temporary tables.
+- A batch that read `journal_mode` before changing it failed with `database is locked`.
+- A read callback of one database could not read another database on the same thread.
+- A database attached through `writer_connection` or a query could not be read or written afterwards.
+- `busy_timeout` set at run time did not change how long queued work waits behind a transaction.
+- `transaction` and `writer_connection` aborted the process inside `gk_forbid_blocking`; they panic now. Dropping the last handle there no longer panics.
+- Threads that only called `set_thread_reader_memory` left their slots behind, and a reader remembered every replaced registration while another kept failing.
 - A thread's own memory budget (`set_thread_memory`, or the database's reader budget) that SQLite would not apply no longer leaves the reader running on the database's settings: the reader is closed with the error, and the next read opens one and applies the budget again.
 - A panic on the writer thread outside a transaction body no longer leaves callers waiting forever for writes, sessions or jobs it had taken: they get `WriterDead`.
 - `GkSqliteConfig` rejects `locking_mode = EXCLUSIVE` in `reader_pragmas`, as it does in `writer_pragmas`: a reader holding the file lock made the first write fail with a disk I/O error.
