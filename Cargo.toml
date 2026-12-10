@@ -142,6 +142,10 @@ path = "tests/test_rusqlite_api.rs"
 name = "sqlite_bench_vs_rusqlite"
 path = "tests/bench_vs_rusqlite.rs"
 
+[[test]]
+name = "sqlite_bench_read_pool"
+path = "tests/bench_read_pool.rs"
+
 # Copied from the root manifest of adaptif-gatotkaca @ 4f1fa176 (a path dependency's profiles are ignored by its consumer).
 [profile.dev]
 opt-level = 0
