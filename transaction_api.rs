@@ -224,6 +224,8 @@ pub struct GkSavepoint<'a> {
     drop_behavior: DropBehavior,
     /// Committed: nothing is left to do when dropped.
     done: bool,
+    /// Opened with no transaction around it: it holds one, begun `IMMEDIATE`, which ends with it.
+    outer: bool,
     /// The savepoint is its thread's: the guard stays on it.
     _thread: PhantomData<*const ()>,
 }
@@ -234,13 +236,24 @@ impl<'a> GkSavepoint<'a> {
         depth: u32,
         name: GkCompactStr,
     ) -> Result<Self, GkSqliteErrorEnum> {
-        db.control(&named("SAVEPOINT ", &name))?;
+        // A savepoint alone would take the write lock only when it first writes, and could be refused it then.
+        let outer = !db.in_transaction();
+        if outer {
+            db.control("BEGIN IMMEDIATE")?;
+        }
+        if let Err(e) = db.control(&named("SAVEPOINT ", &name)) {
+            if outer {
+                let _ = db.control("ROLLBACK");
+            }
+            return Err(e);
+        }
         Ok(Self {
             name,
             db,
             depth,
             drop_behavior: DropBehavior::Rollback,
             done: false,
+            outer,
             _thread: PhantomData,
         })
     }
@@ -266,12 +279,24 @@ impl<'a> GkSavepoint<'a> {
     }
 
     fn release(&self) -> Result<(), GkSqliteErrorEnum> {
-        self.db.control(&named("RELEASE ", &self.name))
+        // BRANCH: the transaction is gone: said at once, not after whatever another caller holds by now
+        if !self.db.in_transaction() {
+            return Err(no_savepoint(&self.name));
+        }
+        self.db.control(&named("RELEASE ", &self.name))?;
+        if self.outer {
+            self.db.control("COMMIT")?;
+        }
+        Ok(())
     }
 
     /// Undoes and releases, stopping at the first error: a release after a failed `ROLLBACK TO` would keep what it was
     /// asked to undo.
     fn undo(&mut self) -> Result<(), GkSqliteErrorEnum> {
+        // BRANCH: the transaction is this savepoint's: the whole of it goes
+        if self.outer {
+            return self.db.control("ROLLBACK");
+        }
         self.rollback()?;
         self.release()
     }
@@ -300,6 +325,14 @@ impl Drop for GkSavepoint<'_> {
             on_drop("a savepoint", || self.end());
         }
     }
+}
+
+/// SQLite's own answer about a savepoint it does not have.
+fn no_savepoint(name: &str) -> GkSqliteErrorEnum {
+    GkSqliteErrorEnum::from(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+        Some(format!("no such savepoint: {name}")),
+    ))
 }
 
 /// `verb` and the savepoint's name, quoted.

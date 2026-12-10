@@ -271,8 +271,8 @@ pub struct GkSqliteConfig {
     /// The memory map and page cache of the writer (default: sized from the database).
     pub writer_memory: GkMemorySizing,
     pub busy_timeout: Duration,
-    /// A transaction or session unused this long is rolled back (default: `None`, as on a connection, where it stays
-    /// open until it is ended). While one is open every other write waits.
+    /// A transaction or session unused this long is rolled back (default: 15 s). While one is open every other write
+    /// waits. `None` leaves it open until it is ended, and waiting callers to their `Timeout`.
     pub idle_transaction_timeout: Option<Duration>,
     /// Capacity of the writer queue (per producing thread).
     pub writer_queue_size: usize,
@@ -292,7 +292,7 @@ pub struct GkSqliteConfig {
     /// Once the writer connection has a temporary table or an attached database, they ask it about what the reader
     /// does not find. Off, it answers at once, inside whatever transaction is open on it: a table another caller has
     /// created and not committed is reported, and is gone again if that transaction rolls back. On, the question waits
-    /// its turn behind that transaction instead, and fails with `database is locked` after `busy_timeout`; so it does behind a
+    /// its turn behind that transaction instead, and fails with `Timeout` after `busy_timeout`; so it does behind a
     /// session or a transaction guard the calling thread itself holds (ask through the guard's own queries then).
     pub committed_schema_only: bool,
     pub autocommit_mode: bool,
@@ -302,7 +302,7 @@ pub struct GkSqliteConfig {
     /// one sync of the WAL for many writes, which is where most of the write throughput under concurrency comes from
     /// (see the benchmarks in the README). Each caller is still answered as on a connection of its own: when a failure
     /// loses the shared transaction, the writes that did not cause it run again, each alone. A `transaction` closure
-    /// never shares one, and while a writer hook is registered no write does.
+    /// never shares one.
     ///
     /// Off, every write has a transaction of its own, committed before the next begins, and none is ever run twice.
     /// The price is one `COMMIT`, and with `synchronous`
@@ -316,7 +316,7 @@ impl Default for GkSqliteConfig {
     fn default() -> Self {
         Self {
             busy_timeout: Duration::from_secs(5),
-            idle_transaction_timeout: None,
+            idle_transaction_timeout: Some(Duration::from_secs(15)),
             writer_queue_size: 1024,
             autocommit_mode: true,
             autobatch: true,

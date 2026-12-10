@@ -1,4 +1,5 @@
-//! Transactions and commits behave as plain `rusqlite`'s do. Each scenario runs the same closure body through
+//! Transactions and commits behave as plain `rusqlite`'s do, wherever neither design goal is at stake (those are in
+//! `test_design_goals.rs`, and win). Each scenario runs the same closure body through
 //! `rusqlite` and through this crate, and compares what the caller was told and what is in the table afterwards. See
 //! RUSQLITE_PARITY.md, which these tests keep true.
 
@@ -303,18 +304,6 @@ fn transaction_control_sent_as_sql_behaves_as_on_a_connection() {
 // ============================================================================
 
 #[test]
-fn a_failed_batch_keeps_the_statements_before_the_failure() {
-    const BATCH: &str = "INSERT INTO t VALUES (1); INSERT INTO t VALUES (1)";
-    let dir = tempfile::tempdir().unwrap();
-    let conn = plain(&dir);
-    let db = open(&dir, true);
-    let rusqlite = conn.execute_batch(BATCH).map_err(|e| e.to_string());
-    assert_eq!(db.execute_batch(BATCH).map(drop).map_err(words), rusqlite);
-    assert_eq!(ids(&db), plain_ids(&conn));
-    assert_eq!(ids(&db), [1]);
-}
-
-#[test]
 fn a_write_after_sqlites_rollback_commits_on_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let conn = plain(&dir);
@@ -352,35 +341,6 @@ fn a_write_beside_a_guard_joins_its_transaction() {
     }
     assert_eq!(ids(&db), plain_ids(&conn));
     assert!(ids(&db).is_empty());
-}
-
-#[test]
-fn another_caller_behind_a_transaction_is_told_the_database_is_locked() {
-    let wait = std::time::Duration::from_millis(100);
-    let dir = tempfile::tempdir().unwrap();
-    let first = plain(&dir);
-    let second = Connection::open(dir.path().join("plain.db")).unwrap();
-    second.busy_timeout(wait).unwrap();
-    first.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let rusqlite = second
-        .execute("INSERT INTO t VALUES (1)", [])
-        .map(drop)
-        .map_err(|e| e.to_string());
-
-    let db = open(&dir, true);
-    db.busy_timeout(wait).unwrap();
-    let transaction = db.unchecked_transaction().unwrap();
-    let gk = std::thread::scope(|scope| {
-        let other = scope.spawn(|| db.execute("INSERT INTO t VALUES (1)", ()));
-        other.join().unwrap()
-    });
-    transaction.rollback().unwrap();
-    assert_eq!(gk.map(drop).map_err(words), rusqlite);
-}
-
-#[test]
-fn a_transaction_is_not_rolled_back_for_being_idle_unless_asked() {
-    assert_eq!(GkSqliteConfig::default().idle_transaction_timeout, None);
 }
 
 #[test]
@@ -457,26 +417,6 @@ fn pragma_busy_timeout_governs_the_wait_behind_a_transaction() {
     // The default is 5 s.
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
     transaction.rollback().unwrap();
-}
-
-/// `transaction()` begins deferred: another connection may still take the write lock before the closure writes.
-#[test]
-fn a_closures_transaction_takes_no_lock_before_it_needs_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut conn = plain(&dir);
-    let take_lock = |path: std::path::PathBuf| {
-        let other = Connection::open(path).unwrap();
-        other.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok()
-    };
-    let path = dir.path().join("plain.db");
-    let transaction = conn.transaction().unwrap();
-    let rusqlite = take_lock(path);
-    drop(transaction);
-
-    let db = open(&dir, true);
-    let path = dir.path().join("gk.db");
-    let gk = db.transaction(move |_| Ok(take_lock(path))).unwrap();
-    assert_eq!(gk, rusqlite);
 }
 
 #[test]

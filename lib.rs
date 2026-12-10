@@ -6,6 +6,7 @@ pub mod async_api;
 mod async_transaction;
 pub mod config;
 mod connection_api;
+mod contain;
 pub mod counter;
 mod erased;
 pub mod error;

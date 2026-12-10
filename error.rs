@@ -13,8 +13,12 @@ use std::fmt;
 #[derive(Debug)]
 pub enum GkSqliteErrorEnum {
     SqliteError(rusqlite::Error),
+    /// The writer has stopped. From a future, also: the call was lost to a panic the writer caught and survived.
     WriterDead,
     UseTransactionApi,
+    /// A wait for another's transaction or file lock lasted longer than `busy_timeout`. SQLite's own `SQLITE_BUSY` is
+    /// never handed to a caller: it is this.
+    Timeout,
     NotAutocommit,
     InvalidInput(&'static str),
     /// Code that would have panicked, reported instead.
@@ -79,6 +83,9 @@ impl GkPanicError {
     /// A closure run on a connection (`writer_connection`, `apply_to_connections` and the methods built on them)
     /// panicked. It runs in no transaction of the crate's: what it had written may remain.
     pub const CONNECTION_CLOSURE: Self = Self(8);
+    /// Something on the writer thread panicked that was none of the above. The writer caught it and goes on; the call
+    /// it was running is lost, and a transaction open on the writer was rolled back.
+    pub const WRITER: Self = Self(9);
 
     /// The numeric code.
     #[inline(always)]
@@ -98,6 +105,7 @@ impl GkPanicError {
             6 => "a registration for every connection panicked on a reader",
             7 => "a pooled read panicked",
             8 => "a closure on a connection panicked; what it had written may remain",
+            9 => "the writer thread caught a panic and goes on",
             _ => "unknown panic",
         }
     }
@@ -113,6 +121,7 @@ impl fmt::Display for GkSqliteErrorEnum {
                 f,
                 "This method cannot run transaction control (BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT, RELEASE); use execute or execute_batch"
             ),
+            Self::Timeout => write!(f, "Operation timed out"),
             Self::NotAutocommit => {
                 write!(
                     f,
@@ -175,7 +184,7 @@ fn journal_mode_refused(
             f,
             "journal_mode {asked} refused: SQLite kept `{kept}`. An in-memory database keeps its journal in memory \
              and cannot have a journal on disk or WAL; a VFS may support only some modes. (Leaving WAL while another \
-             connection is open is not this: SQLite answers `database is locked`.) Set the `journal_mode` of the \
+             connection is open is not this: that waits for it, and ends in `Timeout`.) Set the `journal_mode` of the \
              pragmas (`writer_pragmas`, or `reader_pragmas` if set there) to a mode this database can have, or leave \
              it unset to keep the mode it has."
         ),
@@ -194,7 +203,16 @@ impl std::error::Error for GkSqliteErrorEnum {
 }
 
 impl From<rusqlite::Error> for GkSqliteErrorEnum {
+    /// Every error of SQLite's goes through here: `SQLITE_BUSY`, which the writer thread exists to keep from callers,
+    /// becomes [`Timeout`](Self::Timeout).
     fn from(err: rusqlite::Error) -> Self {
-        Self::SqliteError(err)
+        match &err {
+            rusqlite::Error::SqliteFailure(failure, _)
+                if failure.code == rusqlite::ErrorCode::DatabaseBusy =>
+            {
+                Self::Timeout
+            }
+            _ => Self::SqliteError(err),
+        }
     }
 }

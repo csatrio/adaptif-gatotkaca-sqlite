@@ -13,10 +13,6 @@
 // ============================================================================
 
 use crate::writer::GkCallerId;
-#[cfg(feature = "preupdate_hook")]
-use crate::writer::HOOK_PREUPDATE;
-#[cfg(feature = "hooks")]
-use crate::writer::{HOOK_COMMIT, HOOK_ROLLBACK, HOOK_UPDATE, HOOK_WAL};
 use crate::{
     GkCompactStr, GkConnectionRole, GkParam, GkParams, GkSqliteConfig, GkSqliteDb,
     GkSqliteWriteOutcome,
@@ -939,21 +935,6 @@ impl GkSqliteDb {
 
 #[cfg(feature = "hooks")]
 impl GkSqliteDb {
-    /// Registers a writer hook, and notes it: while one is registered each write has a commit of its own.
-    fn writer_hook(
-        &self,
-        bit: u8,
-        on: bool,
-        register: impl FnOnce(&mut Connection) -> rusqlite::Result<()> + Send + 'static,
-    ) -> Result<(), GkSqliteErrorEnum> {
-        let flags = self.writer.flags().clone();
-        self.writer_setting(move |conn| {
-            register(conn)?;
-            flags.note_hook(bit, on);
-            Ok(())
-        })
-    }
-
     /// Called on every commit of the writer, as rusqlite's `commit_hook`; returning `true` turns it into a rollback.
     /// The writer commits batches: one commit may carry the writes of many callers, and turning it into a rollback
     /// fails them all. `None` removes it.
@@ -961,9 +942,7 @@ impl GkSqliteDb {
     where
         F: FnMut() -> bool + Send + 'static,
     {
-        self.writer_hook(HOOK_COMMIT, hook.is_some(), move |conn| {
-            conn.commit_hook(hook)
-        })
+        self.writer_setting(move |conn| Ok(conn.commit_hook(hook)?))
     }
 
     /// Called on every rollback of the writer, as rusqlite's `rollback_hook`. The writer rolls back on its own too: a
@@ -972,9 +951,7 @@ impl GkSqliteDb {
     where
         F: FnMut() + Send + 'static,
     {
-        self.writer_hook(HOOK_ROLLBACK, hook.is_some(), move |conn| {
-            conn.rollback_hook(hook)
-        })
+        self.writer_setting(move |conn| Ok(conn.rollback_hook(hook)?))
     }
 
     /// Called for every row the writer inserts, updates or deletes, as rusqlite's `update_hook`. `None` removes it.
@@ -982,21 +959,30 @@ impl GkSqliteDb {
     where
         F: FnMut(rusqlite::hooks::Action, &str, &str, i64) + Send + 'static,
     {
-        self.writer_hook(HOOK_UPDATE, hook.is_some(), move |conn| {
-            conn.update_hook(hook)
-        })
+        self.writer_setting(move |conn| Ok(conn.update_hook(hook)?))
     }
 
     /// Called after each commit of the writer writes to the WAL, as rusqlite's `wal_hook`. `None` removes it.
     ///
-    /// The commit has been made when it runs: an error it returns is the write's all the same, as in rusqlite.
+    /// The commit has been made when it runs, and it may carry many callers' writes: an error it returns is logged, not
+    /// given to them.
     pub fn wal_hook<F>(&self, hook: Option<F>) -> Result<(), GkSqliteErrorEnum>
     where
         F: FnMut(&mut rusqlite::hooks::Wal, std::ffi::c_int) -> rusqlite::Result<()>
             + Send
             + 'static,
     {
-        self.writer_hook(HOOK_WAL, hook.is_some(), move |conn| conn.wal_hook(hook))
+        // SQLite runs it after the commit, yet gives its error as the `COMMIT`'s: callers would be told that writes which
+        // are there had failed, and send them again.
+        let hook = hook.map(|mut hook| {
+            move |wal: &mut rusqlite::hooks::Wal, pages: std::ffi::c_int| {
+                if let Err(e) = hook(wal, pages) {
+                    log::error!("the SQLite wal_hook failed, after the commit: {e}");
+                }
+                Ok(())
+            }
+        });
+        self.writer_setting(move |conn| Ok(conn.wal_hook(hook)?))
     }
 
     /// Called every `num_ops` virtual machine steps on every connection, as rusqlite's `progress_handler`; returning
@@ -1044,9 +1030,7 @@ impl GkSqliteDb {
             + Send
             + 'static,
     {
-        self.writer_hook(HOOK_PREUPDATE, hook.is_some(), move |conn| {
-            conn.preupdate_hook(hook)
-        })
+        self.writer_setting(move |conn| Ok(conn.preupdate_hook(hook)?))
     }
 }
 

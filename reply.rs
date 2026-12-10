@@ -8,6 +8,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::contain::contain;
 use crate::spin::wait_for_reply;
 use crate::{GkSqliteErrorEnum, GkSqliteRowRecord, GkSqliteRows, GkSqliteWriteOutcome};
 use adaptif_gatotkaca_utils::{
@@ -86,11 +87,20 @@ pub fn reply_channel<T: Send>() -> GkReplyPair<T> {
 }
 
 fn wrap<T>((tx, rx): (GkOneshotSender<T, Waker>, GkOneshotReceiver<T, Waker>)) -> GkReplyPair<T> {
-    (GkReplySender(tx), GkReplyReceiver(rx))
+    (GkReplySender(Some(tx)), GkReplyReceiver(rx))
 }
 
 /// Sending half of a reply channel. Dropping it without calling `send` disconnects the receiver.
-pub struct GkReplySender<T>(GkOneshotSender<T, Waker>);
+pub struct GkReplySender<T>(Option<GkOneshotSender<T, Waker>>);
+
+impl<T> Drop for GkReplySender<T> {
+    /// An unanswered sender wakes its receiver's task too, to say so.
+    fn drop(&mut self) {
+        if let Some(sender) = self.0.take() {
+            contain(move || drop(sender));
+        }
+    }
+}
 
 // SAFETY: no method takes `&self`, so a shared reference to the sender gives access to nothing.
 unsafe impl<T: Send> Sync for GkReplySender<T> {}
@@ -98,9 +108,13 @@ unsafe impl<T: Send> Sync for GkReplySender<T> {}
 impl<T> GkReplySender<T> {
     /// Delivers `value` to the receiver. Never blocks. If the receiver is already gone the
     /// value is dropped immediately.
-    pub fn send(self, value: T) {
-        // `Err` hands the value back because the caller gave up: nobody wants it.
-        drop(self.0.send(value));
+    pub fn send(mut self, value: T) {
+        if let Some(sender) = self.0.take() {
+            // Delivering wakes the receiver's task: the caller's executor, run on this thread, which may be the
+            // writer's. The value is delivered before it runs. `Err` hands the value back because the caller gave up:
+            // nobody wants it.
+            contain(move || drop(sender.send(value)));
+        }
     }
 }
 

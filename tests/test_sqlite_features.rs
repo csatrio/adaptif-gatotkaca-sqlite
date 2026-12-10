@@ -64,10 +64,9 @@ fn watchdog() {
     });
 }
 
-/// Whether it is what a caller is told that waited too long behind a transaction: SQLite's `database is locked`.
-fn is_busy<T>(result: &Result<T, GkSqliteErrorEnum>) -> bool {
-    matches!(result, Err(GkSqliteErrorEnum::SqliteError(rusqlite::Error::SqliteFailure(e, _)))
-        if e.code == rusqlite::ffi::ErrorCode::DatabaseBusy)
+/// Whether it is what a caller is told that waited too long behind a transaction.
+fn timed_out<T>(result: &Result<T, GkSqliteErrorEnum>) -> bool {
+    matches!(result, Err(GkSqliteErrorEnum::Timeout))
 }
 
 fn open_with(config: GkSqliteConfig) -> (tempfile::TempDir, GkArc<GkSqliteDb>) {
@@ -409,7 +408,7 @@ fn closures_given_to_the_database_are_freed() {
         let _ = &refused;
         Ok(())
     });
-    assert!(is_busy(&outcome));
+    assert!(timed_out(&outcome));
     // Answered after the refused message has been dealt with.
     db.end_session(session, false).unwrap();
     assert_eq!(
@@ -2634,7 +2633,7 @@ fn a_refused_batch_changes_no_setting() {
 }
 
 #[test]
-fn close_reports_a_writer_that_panicked() {
+fn a_waker_panic_on_the_writer_does_not_stop_it() {
     struct GkPanicWake;
     impl Wake for GkPanicWake {
         fn wake(self: Arc<Self>) {
@@ -2657,10 +2656,8 @@ fn close_reports_a_writer_that_panicked() {
         db.end_session(session, true).unwrap();
         thread::sleep(Duration::from_millis(200));
     }
-    assert!(matches!(
-        GkSqliteDb::close(&mut db),
-        Err(GkSqliteErrorEnum::WriterDead)
-    ));
+    run(&db, "INSERT INTO t VALUES (2)").unwrap();
+    GkSqliteDb::close(&mut db).unwrap();
 }
 
 /// SQLite calls a `CREATE ... IF NOT EXISTS` or `DROP ... IF EXISTS` of a trigger that would do nothing read-only: it
@@ -2925,10 +2922,10 @@ fn a_dropped_savepoint_guard_that_cannot_be_undone_is_left_in_place() {
     assert_eq!(ids(&db), [1]);
 }
 
-/// As in rusqlite: a WAL hook runs after the commit, and its error is the write's although the write is made.
+/// A WAL hook runs after the commit: its failure must not report committed writes as lost.
 #[cfg(feature = "hooks")]
 #[test]
-fn a_failing_wal_hooks_error_is_the_writes() {
+fn a_failing_wal_hook_does_not_fail_committed_writes() {
     let (_dir, db) = open_with(GkSqliteConfig::default());
     db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
         .unwrap();
@@ -2936,9 +2933,9 @@ fn a_failing_wal_hooks_error_is_the_writes() {
         Err(rusqlite::Error::InvalidQuery)
     }))
     .unwrap();
-    assert!(db.execute("INSERT INTO t VALUES (1)", ()).is_err());
-    let outcome = db.transaction(|conn| Ok(conn.execute("INSERT INTO t VALUES (2)", [])?));
-    assert!(outcome.is_err());
+    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    db.transaction(|conn| Ok(conn.execute("INSERT INTO t VALUES (2)", [])?))
+        .unwrap();
     assert_eq!(ids(&db), [1, 2]);
 }
 

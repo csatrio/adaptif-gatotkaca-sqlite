@@ -17,6 +17,7 @@
 // ============================================================================
 
 use crate::GkConnectionRole;
+use crate::contain::contain;
 use crate::counter::GkCompactStr;
 use crate::erased::erased_closure;
 use crate::refcount::intrusive_refcount;
@@ -25,7 +26,6 @@ use rusqlite::Connection;
 use smallvec::SmallVec;
 use std::{
     cell::UnsafeCell,
-    panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering},
 };
@@ -203,7 +203,7 @@ impl GkSetupList {
                 // could reach it have counted out (see above): none can reach it any more.
                 let node = unsafe { Box::from_raw(node) };
                 // What a registration captured may panic when dropped, and this is the writer thread.
-                if catch_unwind(AssertUnwindSafe(|| drop(node))).is_err() {
+                if contain(|| drop(node)).is_none() {
                     log::error!("a replaced SQLite registration panicked while it was dropped");
                 }
             }

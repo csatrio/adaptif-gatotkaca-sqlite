@@ -183,3 +183,7 @@ undocumented_unsafe_blocks = "deny"
 [[test]]
 name = "sqlite_transaction_parity"
 path = "tests/test_transaction_parity.rs"
+
+[[test]]
+name = "sqlite_design_goals"
+path = "tests/test_design_goals.rs"

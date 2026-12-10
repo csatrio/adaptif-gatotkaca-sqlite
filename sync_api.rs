@@ -61,7 +61,14 @@ impl GkSqliteDb {
         queue::sweep_thread_senders();
         // `BEGIN`, `COMMIT` and the like change no row: what the thread's last write reported stands, as `changes` does
         // on a connection.
-        let control = matches!(&cmd, GkSqliteWriteCommand::Execute { sql, .. } if is_explicit_transaction_sql(sql));
+        let control = matches!(
+            &cmd,
+            GkSqliteWriteCommand::Execute { sql, .. } | GkSqliteWriteCommand::ExecuteBatch { sql }
+                if is_explicit_transaction_sql(sql)
+                    && !sql
+                        .trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace())
+                        .contains(';')
+        );
         // BRANCH: the writer thread sleeps with nothing to do: run the statement here, as rusqlite would
         let outcome = match self.writer.try_run_here(caller, &cmd) {
             Some(done) => done?,
@@ -78,9 +85,9 @@ impl GkSqliteDb {
     /// Executes an arbitrary batch of statements.
     /// Non-readonly batches are routed to the dedicated writer thread.
     ///
-    /// It runs as SQLite runs a script, as rusqlite's `execute_batch` does: statement by statement, each committing as
-    /// it finishes unless the batch opens a transaction; it stops at the first error, and a transaction it leaves open
-    /// is this thread's. Put `BEGIN` and `COMMIT` around what must be kept together.
+    /// A batch without transaction control is atomic, and shares its commit with other writes. One with `BEGIN`,
+    /// `COMMIT` and the like runs as SQLite runs a script: it stops at the first error, and a transaction it leaves
+    /// open stays this thread's.
     pub fn execute_batch(&self, sql: &str) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
         let for_writer = self.in_transaction()
             || is_explicit_transaction_sql(sql)

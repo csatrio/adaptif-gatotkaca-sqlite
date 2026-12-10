@@ -9,7 +9,6 @@ use crate::{
 };
 use foldhash::fast::RandomState;
 use rusqlite::{Batch, Connection, fallible_iterator::FallibleIterator};
-use std::time::Duration;
 use std::{cell::RefCell, collections::HashMap};
 
 // ============================================================================
@@ -61,6 +60,7 @@ sql_words!(RESHAPE_WORDS = ["create", "drop", "reindex"]);
 sql_words!(PRIVATE_SCHEMA_WORDS = ["attach", "temp", "temporary"]);
 sql_words!(TEMPORARY_WORDS = ["temp", "temporary"]);
 sql_words!(JOURNAL_MODE_WORDS = ["journal_mode"]);
+sql_words!(BUSY_TIMEOUT_WORDS = ["busy_timeout"]);
 sql_words!(SCHEMA_NAME_WORDS = ["sqlite_schema", "sqlite_master"]);
 // The tables and table-valued pragmas that show a schema.
 sql_words!(
@@ -167,6 +167,15 @@ fn verb_of(keyword: GkKeyword, rest: &str) -> Option<GkTxnVerb> {
 pub(crate) fn transaction_verb(sql: &str) -> Option<GkTxnVerb> {
     let (keyword, rest) = head(sql);
     verb_of(keyword, rest)
+}
+
+/// Whether the statement is a `BEGIN` that takes no write lock yet: one that says neither `IMMEDIATE` nor `EXCLUSIVE`.
+pub(crate) fn is_deferred_begin(sql: &str) -> bool {
+    let (GkKeyword::Begin, rest) = head(sql) else {
+        return false;
+    };
+    let word = split_word(skip_blank(rest, false)).0;
+    !word.eq_ignore_ascii_case("immediate") && !word.eq_ignore_ascii_case("exclusive")
 }
 
 /// Returns true if the statement is transaction control: `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT` or
@@ -301,20 +310,9 @@ fn parse_pragma(sql: &str) -> Option<GkPragma<'_>> {
     }
 }
 
-/// The wait a `PRAGMA busy_timeout = n` (or `(n)`) asks for, in milliseconds; `None` for any other statement.
-pub(crate) fn busy_timeout_set_by(sql: &str) -> Option<Duration> {
-    let (GkKeyword::Pragma, rest) = head(sql) else {
-        return None;
-    };
-    if !pragma_of(rest).name.eq_ignore_ascii_case("busy_timeout") {
-        return None;
-    }
-    let value = rest.split_once(['=', '('])?.1.trim_start();
-    let digits = value
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(value.len());
-    // A negative value, which SQLite takes for none, has no digits here: zero.
-    Some(Duration::from_millis(value[..digits].parse().unwrap_or(0)))
+/// Whether the text may set `PRAGMA busy_timeout`, alone or further into a batch.
+pub(crate) fn may_set_busy_timeout(sql: &str) -> bool {
+    BUSY_TIMEOUT_WORDS.in_text(sql) && sql.contains(['=', '('])
 }
 
 /// Returns true if the statement is a PRAGMA that belongs to the writer connection: one that sets or does something,
@@ -399,6 +397,12 @@ pub(crate) fn batch_belongs_to_writer(sql: &str) -> bool {
         || selects_a_writer_setting(sql)
 }
 
+/// Whether a batch may hold transaction control, or a statement about the connection: only then does the text of each
+/// of its statements need a look.
+pub(crate) fn batch_needs_a_look(sql: &str) -> bool {
+    TRANSACTION_WORDS.in_text(sql) || CONNECTION_WORDS.in_text(sql)
+}
+
 /// Whether a batch may hold transaction control.
 pub(crate) fn batch_may_control_transactions(sql: &str) -> bool {
     TRANSACTION_WORDS.in_text(sql)
@@ -412,6 +416,17 @@ pub(crate) fn may_change_journal_mode(sql: &str) -> bool {
         && (statement.contains(';')
             || !parse_pragma(sql)
                 .is_some_and(|p| p.name.eq_ignore_ascii_case(JOURNAL_MODE) && !p.has_value))
+}
+
+/// Whether the statement must run outside a transaction to work as it does on a plain connection.
+pub(crate) fn needs_autocommit(sql: &str) -> bool {
+    match head(sql) {
+        (GkKeyword::Pragma, rest) => pragma_of(rest).needs_autocommit(),
+        (keyword, _) => matches!(
+            keyword,
+            GkKeyword::Attach | GkKeyword::Detach | GkKeyword::Vacuum
+        ),
+    }
 }
 
 /// Whether the statement runs with no transaction of the writer's around it: it controls transactions itself, or

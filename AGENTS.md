@@ -1,30 +1,50 @@
 # adaptif-gatotkaca-sqlite: instructions for agents
 
-These instructions are for changing this repository. What the crate does, and how an application uses it (install,
-API, transactions, sessions, async, errors), is in [README.md](README.md). Usage recipes belong in the
-README; rules for working on the code belong here.
+## READ THIS FIRST
 
-## ULTIMATE DESIGN GOALS (NON-NEGOTIABLE)
+**AGENTS: READ EVERYTHING WRITTEN IN CAPITAL LETTERS IN THIS FILE VERY CAREFULLY AND THOROUGHLY BEFORE YOU PLAN, READ
+OR CHANGE ANY CODE. IT IS ABSOLUTE AND NON-NEGOTIABLE.**
+
+**ORDER OF PRIORITY:**
+
+1. **THE ULTIMATE GOALS.**
+2. **RUSQLITE PARITY.**
+
+**THE ULTIMATE GOALS (NON-NEGOTIABLE):**
 
 1. **NO CALLER SHALL SEE `SQLITE_BUSY` ("DATABASE IS LOCKED"), IN ANY CONDITION. THIS IS WHY THERE IS A WRITER THREAD.**
 2. **THROUGHPUT OF READS AND WRITES UNDER MULTITHREADING SHALL BE SIGNIFICANTLY BETTER, BECAUSE THE WRITES ARE
    SERIALIZED.**
+3. **NO PANIC, IN ANY CASE, SHALL EVER KILL THE LONE WRITER `std::thread`.**
 
-**THESE TWO OUTRANK RUSQLITE PARITY AND EVERY OTHER DESIGN CHOICE. A CHANGE THAT BREAKS EITHER IS NOT FINISHED.** The
-leak rule below stays as hard as it is.
+**GO AFTER THE ULTIMATE GOALS. WHERE A GOAL AND RUSQLITE PARITY CONFLICT, THE GOAL WINS AND PARITY GIVES WAY. WHEN IN
+DOUBT ABOUT BEHAVIOUR THE GOALS DO NOT DECIDE, FIND OUT WHAT RUSQLITE DOES, BY RUNNING IT AND NOT FROM MEMORY, AND DO
+THAT. A CHANGE THAT BREAKS ANY GOAL IS NOT FINISHED.** The leak rule below stays as hard as it is.
 
 What that asks of a change:
 
-- No new way for a caller to be handed `SQLITE_BUSY`. Waiting belongs in the writer's queue, and a wait that has to end
-  does not end with SQLite's busy error. A transaction of the writer's that may write begins `IMMEDIATE`, so that it
-  waits for a lock at its start and cannot fail to upgrade later.
+- No way for a caller to be handed `SQLITE_BUSY`. Every SQLite error becomes the crate's through
+  `From<rusqlite::Error>` (`error.rs`), which turns it into `Timeout`: never build `SqliteError(..)` around an error
+  from SQLite by hand. Mapping is the last line, not the fix: first make the busy condition impossible, then wait it out.
+- Whatever may write takes the write lock when its transaction begins (`IMMEDIATE`), so that it waits there and cannot
+  fail to upgrade later.
 - Every write goes through the writer. Don't add a second writing connection.
 - Writes share commits. A change that gives writes a commit of their own, or commits the batch early, costs throughput:
   justify it with a measurement, or don't make it.
+- Anything that runs on the writer thread and is not the crate's own (a closure, a waker, a reply's wake or drop, a
+  hook's or a captured value's destructor) runs through `contain` (`contain.rs`), which also drops the panic payload
+  safely. The writer loop has a net under that (`recover` in `writer.rs`). Don't rely on the net for code you can
+  name, don't call user code on the writer thread outside one, and don't add a panic (`unwrap`, `expect`, indexing)
+  to the writer's own code.
 - Measure before and after any change to the read or write path (`sqlite_bench_vs_rusqlite`, `sqlite_bench_read_pool`),
   on a quiet machine, and report both. "Should be faster" is not a result.
+- `tests/test_design_goals.rs` holds the goals' tests. They are never weakened to make a change pass.
 - The code does not meet either goal everywhere today. The gaps are listed in `RUSQLITE_PARITY.md`, "Where the code
   misses the goals today": don't widen them, and take a gap off the list only with a test that shows it closed.
+
+These instructions are for changing this repository. What the crate does, and how an application uses it (install,
+API, transactions, sessions, async, errors), is in [README.md](README.md). Usage recipes belong in the
+README; rules for working on the code belong here.
 
 ## Gate and commands
 
@@ -94,9 +114,9 @@ What that asks of a change:
   runtime, not even as a dev-dependency, or a blocking wait to the async API.
 - A closure passed to `transaction`, `read` or the `*_async` methods must not call back into the same
   `GkSqliteDb`, and a row callback must not read from it again. Writer-side closures use the `conn` they receive.
-- Transactions and commits behave as rusqlite's do, wherever that costs neither of the ultimate design goals. Don't
-  invent a rule of the crate's own: check what rusqlite does with a case in `tests/test_transaction_parity.rs`. Where
-  parity and a goal conflict, the goal wins: list the difference, with the goal it serves, in `RUSQLITE_PARITY.md`. The `hooks` feature only adds the methods that register hooks; it changes no behaviour.
+- Transactions and commits behave as rusqlite's do wherever the ultimate goals (top of this file) allow. Don't invent a
+  rule of the crate's own: check what rusqlite does with a case in `tests/test_transaction_parity.rs`. A difference a
+  goal needs is listed, with that goal, in `RUSQLITE_PARITY.md`. The `hooks` feature only adds the methods that register hooks; it changes no behaviour.
 - A write's own error is final: don't add retries to the write path, and the crate never retries reads. The one
   re-run: when a shared commit is lost, the writes that did not cause it run again, each alone (`run_again` in
   `writer.rs`), and only when they are certainly not committed.
@@ -131,6 +151,7 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `config.rs`: the builder, presets and `GkSqliteConfig`.
 - `pragma.rs`: typed, validated pragmas.
 - `writer.rs`: the writer thread.
+- `contain.rs`: `contain`, which keeps a panic from going further than where it happened.
 - `reader.rs`: the thread-local read connection, in each thread's slot of a database (`GkThreadSlot`), with the
   registry of slots (`GkSlotRegistry`) the database closes when it drops.
 - `router.rs`: read and write classification.

@@ -3,15 +3,16 @@
 ## Unreleased
 
 ### Breaking
-- rusqlite's behaviour wins everywhere it can (see `RUSQLITE_PARITY.md`):
+- The design goals come first, rusqlite parity second (see `RUSQLITE_PARITY.md`):
+  - No panic kills the writer thread. A panicking waker, a panic payload that panics when dropped, or a panic anywhere else on it used to; the writer now catches them and goes on (`GkPanicError::WRITER`).
+  - No caller is handed `SQLITE_BUSY`: a wait that lasts longer than `busy_timeout` ends with `GkSqliteErrorEnum::Timeout`. `PRAGMA busy_timeout`, however it is written, sets that wait.
+  - `transaction` closures, guards and `BEGIN` take the write lock at once (`IMMEDIATE`), also when `DEFERRED` is asked for.
+  - `idle_transaction_timeout` is `Option<Duration>`, 15 s by default.
   - `GkTransaction` and `GkSavepoint` are the calling thread's own `BEGIN` and `SAVEPOINT`, not sessions: its other calls join them, errors are SQLite's, they are `!Send`, and `session_id()` is gone. `DropBehavior::Panic` leaves the transaction open.
-  - `execute_batch` commits statement by statement; a failure keeps what ran before it.
-  - `idle_transaction_timeout` is `Option<Duration>`, off by default (was 15 s).
   - After SQLite rolls a transaction back, the thread's next write runs on its own instead of returning `TransactionAborted`.
-  - `GkSqliteErrorEnum::Timeout` is gone: a caller that waited `busy_timeout` behind a transaction gets SQLite's `database is locked` (`SQLITE_BUSY`). `PRAGMA busy_timeout` sets that wait too.
-  - A write batched with one that lost the shared commit is no longer failed with it: it runs again, alone. While a writer hook is registered, writes share no commit, and a `wal_hook`'s error is the write's.
-  - `transaction` closures begin `DEFERRED`.
+  - A write batched with one that lost the shared commit is no longer failed with it: it runs again, alone.
   - `writer_connection` puts nothing around its closure, and a transaction it leaves open is the calling thread's.
+- A thread that exited holding a transaction could keep the file's write lock for up to an hour when nothing was queued behind it.
 - `transaction` closures behave as code holding a rusqlite `Transaction` (see `RUSQLITE_PARITY.md`, new). `Ok` from the closure issues `COMMIT`, and its error is the call's: a closure that ended the transaction itself, or ignored that SQLite rolled it back, used to get `Ok` and now gets `cannot commit - no transaction is active`. What it committed, or ran afterwards, stays. Inside your own `BEGIN` it behaves as a `Savepoint`.
 - A `transaction` closure has a transaction of its own also with `autocommit_mode` off: it no longer shares a commit with other callers' writes.
 - `adaptif-gatotkaca-utils` 0.19.0, which removed `GkRefCounted`, `GkIntrinsicRefCounted` and `FastU64Map`. Shared ownership is now `GkArc<T>` from `adaptif-gatotkaca-threadpool` (re-exported at the root with `GkCount` and `Intrusive`) instead of `GkRefCounted<T>`: `GkSqliteDb::open`, `open_in_memory`, `writer_sender`, `GkSqliteCommitCounter::new`, `GkSqlString::new`, `GkColumnNames::new`, the hooks in `GkSqliteConfig` and `GkConnectionOptions`, `GkSqliteRowRecord::column_names` and `GkSqliteDb::close` name it. Its functions are associated, as `Arc`'s are: `GkArc::as_ptr(&h)`, `GkArc::into_raw(h)`, `GkArc::get_mut(&mut h)`. `GkRefCounted` and `GkIntrinsicRefCounted` are no longer exported.
@@ -124,7 +125,6 @@
 - `EXPLAIN PRAGMA ...` goes to the writer: preparing it on a reader applied the PRAGMA to that reader.
 - `table_exists` and `column_exists` see what the calling thread's open transaction created.
 - `serialize` of a `:memory:` database holds a read lock while it copies: the pages are one buffer every connection shares, which the writer could change or move mid-copy.
-- A transaction guard or savepoint with `DropBehavior::Panic` rolls back before it panics, on drop and in `finish`; its session no longer holds up every writer until `idle_transaction_timeout`. A savepoint of its own rolled back on drop ends its transaction with a rollback, and one inside a transaction stops at a failed `ROLLBACK TO` instead of releasing what it was to undo.
 - A `writer_connection` closure that commits the calling thread's transaction publishes the commit (`last_committed`). A connection setting (`apply_to_connections`, a function registration) that ends the transaction it runs in fails, and ends the lease or the batch it ended, instead of leaving a session to write in autocommit.
 - After a transaction is aborted, a lone `ROLLBACK` through `execute_batch` acknowledges it with `Ok`, as through `execute`, instead of returning `TransactionAborted`.
 - A `transaction` closure that ends its own transaction (`COMMIT`, `END`, `ROLLBACK`) while it holds no other caller's write is answered with its own result and its commit published, instead of failing as aborted. That is always the case in autocommit mode and with `autobatch` off.
