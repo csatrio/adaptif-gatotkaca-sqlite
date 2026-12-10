@@ -20,10 +20,7 @@ adaptif-gatotkaca-threadpool = "0.2.0"
 compact_str = "0.10.0"
 log = "0.4.35"
 # Not pinned on purpose: always the latest rusqlite. (crates.io refuses "*", so this is a floor with no ceiling.)
-# rusqlite's `hooks` is always built: the writer's own rollback and commit hooks keep a closure's transaction atomic.
-# This crate's `hooks` feature adds the methods that register an application's, and lets a closure commit (see
-# README, "Hooks").
-rusqlite = { version = ">=0.43", features = ["bundled", "fallible_uint", "hooks"] }
+rusqlite = { version = ">=0.43", features = ["bundled", "fallible_uint"] }
 smallvec = "1.16.5"
 simdutf8 = "0.1.5"
 memchr = "2.8.4"
@@ -182,3 +179,7 @@ unsafe_op_in_unsafe_fn = "deny"
 [lints.clippy]
 missing_safety_doc = "deny"
 undocumented_unsafe_blocks = "deny"
+
+[[test]]
+name = "sqlite_transaction_parity"
+path = "tests/test_transaction_parity.rs"

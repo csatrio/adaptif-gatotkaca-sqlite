@@ -302,13 +302,11 @@ pub struct GkSqliteConfig {
     /// one sync of the WAL for many writes, which is where most of the write throughput under concurrency comes from
     /// (see the benchmarks in the README). The price is a shared fate: writes in one batch are committed together, and
     /// a failure that ends the transaction (SQLite's own rollback after `INSERT OR ROLLBACK` or a full disk, a commit
-    /// hook that says no, a `COMMIT` that fails) fails every write in it. Outside autocommit mode a `transaction`
-    /// closure joins the batch too, so a closure that ends the transaction itself (`COMMIT`, `END`, `ROLLBACK`) fails
-    /// the other writes of its batch, whether they were kept or not: the writer cannot tell which.
+    /// hook that says no, a `COMMIT` that fails) fails every write in it. A `transaction` closure never
+    /// shares one: it has a transaction of its own.
     ///
-    /// Off, every write and every `transaction` closure has a transaction of its own, committed before the next
-    /// begins: what one caller does never decides another's outcome, and a closure that ends its own transaction is
-    /// answered as on a connection of its own (what it did stands). The price is one `COMMIT`, and with `synchronous`
+    /// Off, every write has a transaction of its own, committed before the next begins: what one caller does never
+    /// decides another's outcome. The price is one `COMMIT`, and with `synchronous`
     /// above `NORMAL` one sync, per write: under many concurrent writers, expect throughput to fall toward that of
     /// writes run one at a time. A lone write in autocommit mode is unaffected: it never shared a transaction.
     /// [`GkSqliteDb::set_autobatch`](crate::GkSqliteDb::set_autobatch) changes it at run time.

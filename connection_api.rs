@@ -13,8 +13,6 @@
 // ============================================================================
 
 use crate::writer::GkCallerId;
-#[cfg(feature = "hooks")]
-use crate::writer::{set_commit_hook, set_rollback_hook};
 use crate::{
     GkCompactStr, GkConnectionRole, GkParam, GkParams, GkSqliteConfig, GkSqliteDb,
     GkSqliteWriteOutcome,
@@ -82,7 +80,8 @@ impl GkSqliteDb {
     /// Runs `f` on the writer's connection, on the writer thread, outside any transaction but the calling thread's own
     /// (it waits while another thread or a session holds one). Use it for what rusqlite offers on `&mut Connection`
     /// and this crate does not wrap. What `f` writes is committed when it returns; a transaction it leaves open is
-    /// rolled back, and the call fails.
+    /// rolled back, and the call fails. Inside the calling thread's own transaction, what `f` did is undone when it
+    /// fails or panics; it may commit or roll that transaction back (see RUSQLITE_PARITY.md).
     ///
     /// `f` must not call back into this database: that waits for the writer thread, which is the one running `f`.
     pub fn writer_connection<F, R>(&self, f: F) -> Result<R, GkSqliteErrorEnum>
@@ -939,29 +938,20 @@ impl GkSqliteDb {
     /// Called on every commit of the writer, as rusqlite's `commit_hook`; returning `true` turns it into a rollback.
     /// The writer commits batches: one commit may carry the writes of many callers, and turning it into a rollback
     /// fails them all. `None` removes it.
-    ///
-    /// The writer has a commit hook of its own, which calls this one; one set on the connection itself (with
-    /// `writer_connection`, or in `apply_to_connections`) takes the writer's away: see
-    /// [`transaction`](Self::transaction).
     pub fn commit_hook<F>(&self, hook: Option<F>) -> Result<(), GkSqliteErrorEnum>
     where
         F: FnMut() -> bool + Send + 'static,
     {
-        let flags = self.writer.flags().clone();
-        self.writer_setting(move |conn| Ok(set_commit_hook(conn, flags, hook)?))
+        self.writer_setting(move |conn| Ok(conn.commit_hook(hook)?))
     }
 
     /// Called on every rollback of the writer, as rusqlite's `rollback_hook`. The writer rolls back on its own too: a
     /// failed write's savepoint is not a rollback, but an idle transaction's end is. `None` removes it.
-    ///
-    /// The writer has a rollback hook of its own, which calls this one; set it here, not on the connection, as
-    /// [`commit_hook`](Self::commit_hook) says.
     pub fn rollback_hook<F>(&self, hook: Option<F>) -> Result<(), GkSqliteErrorEnum>
     where
         F: FnMut() + Send + 'static,
     {
-        let flags = self.writer.flags().clone();
-        self.writer_setting(move |conn| Ok(set_rollback_hook(conn, flags, hook)?))
+        self.writer_setting(move |conn| Ok(conn.rollback_hook(hook)?))
     }
 
     /// Called for every row the writer inserts, updates or deletes, as rusqlite's `update_hook`. `None` removes it.

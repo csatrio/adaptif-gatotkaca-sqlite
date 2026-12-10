@@ -1369,9 +1369,8 @@ fn execute_insert_with_returning_reports_the_new_row() {
     assert_eq!(id, 11);
 }
 
-#[cfg(feature = "hooks")]
 #[test]
-fn a_closure_that_ends_its_own_transaction_stands_without_batching() {
+fn a_commit_made_in_a_closure_stands() {
     for (autocommit, autobatch) in [(true, true), (false, false)] {
         let config = GkSqliteConfig::builder()
             .autocommit_mode(autocommit)
@@ -1397,12 +1396,15 @@ fn a_closure_that_ends_its_own_transaction_stands_without_batching() {
                 .collect();
             for i in 0..20 {
                 let before = db.last_committed();
-                db.transaction(move |conn| {
+                let outcome = db.transaction(move |conn| {
                     conn.execute("INSERT INTO t VALUES (?1)", [i])?;
                     conn.execute_batch("COMMIT")?;
                     Ok(())
-                })
-                .unwrap_or_else(|e| panic!("autocommit {autocommit}, autobatch {autobatch}: {e}"));
+                });
+                assert!(
+                    outcome.is_err(),
+                    "autocommit {autocommit}, autobatch {autobatch}: nothing left to commit"
+                );
                 assert!(
                     db.last_committed() > before,
                     "the closure's commit is published"
@@ -2197,9 +2199,12 @@ mod async_guards {
         writes_at_once(&db, 100);
         // Answered but not polled again, then dropped: the session it began is rolled back.
         let mut begun = db.transaction_async();
-        assert!(Pin::new(&mut begun).poll(&mut cx).is_pending());
+        // The first poll sends the `BEGIN`. A quick writer may have answered within it: the guard is then dropped
+        // below, and rolls back too.
+        let first = Pin::new(&mut begun).poll(&mut cx);
         thread::sleep(Duration::from_millis(20));
         drop(begun);
+        drop(first);
         writes_at_once(&db, 101);
     }
 
@@ -2752,74 +2757,7 @@ fn a_write_already_waiting_runs_when_the_transaction_holder_exits() {
     assert_eq!(rows, 2);
 }
 
-/// Runs a statement SQLite answers by rolling the whole transaction back, and ignores its error.
-fn swallow_a_rollback(conn: &rusqlite::Connection, id: i64) {
-    let sql = "INSERT OR ROLLBACK INTO t VALUES (?1)";
-    conn.execute(sql, [id]).unwrap();
-    conn.execute(sql, [id]).unwrap_err();
-}
-
-/// A closure whose transaction SQLite rolled back is not answered `Ok`, and nothing it runs afterwards is kept.
-#[test]
-fn a_closure_that_ignores_a_rollback_fails_and_keeps_nothing() {
-    for autocommit in [true, false] {
-        let config = GkSqliteConfig {
-            autocommit_mode: autocommit,
-            ..GkSqliteConfig::default()
-        };
-        let (_dir, db) = open_with(config);
-        db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
-            .unwrap();
-        let outcome = db.transaction(|conn| {
-            swallow_a_rollback(conn, 1);
-            // On its own, outside the transaction that is gone: refused.
-            assert!(conn.execute("INSERT INTO t VALUES (2)", []).is_err());
-            Ok(())
-        });
-        assert!(
-            matches!(outcome, Err(GkSqliteErrorEnum::TransactionAborted)),
-            "autocommit = {autocommit}: {outcome:?}"
-        );
-        db.execute("INSERT INTO t VALUES (3)", ()).unwrap();
-        assert_eq!(ids(&db), [3], "autocommit = {autocommit}");
-    }
-}
-
-/// Inside the caller's own transaction the loss is the thread's too: what it sends next must not commit on its own.
-#[test]
-fn a_closure_that_ignores_a_rollback_aborts_the_callers_transaction() {
-    let (_dir, db) = open_with(GkSqliteConfig::default());
-    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
-        .unwrap();
-    for on_connection in [false, true] {
-        db.execute_batch("BEGIN; INSERT INTO t VALUES (1)").unwrap();
-        let body = |conn: &mut rusqlite::Connection| {
-            swallow_a_rollback(conn, 10);
-            Ok(())
-        };
-        let outcome = if on_connection {
-            db.writer_connection(body)
-        } else {
-            db.transaction(|conn| {
-                swallow_a_rollback(conn, 10);
-                Ok(())
-            })
-        };
-        assert!(matches!(
-            outcome,
-            Err(GkSqliteErrorEnum::TransactionAborted)
-        ));
-        assert!(matches!(
-            db.execute("INSERT INTO t VALUES (2)", ()),
-            Err(GkSqliteErrorEnum::TransactionAborted)
-        ));
-        db.execute_batch("ROLLBACK").unwrap();
-        assert!(ids(&db).is_empty(), "on_connection = {on_connection}");
-    }
-}
-
 /// A closure that commits and then fails: the commit stands and is published.
-#[cfg(feature = "hooks")]
 #[test]
 fn a_commit_made_by_a_failing_closure_is_published() {
     let (_dir, db) = open_with(GkSqliteConfig::default());
@@ -2835,8 +2773,7 @@ fn a_commit_made_by_a_failing_closure_is_published() {
     assert_eq!(ids(&db), [1]);
 }
 
-/// Writes batched ahead of a closure that commits are in its commit, and are answered as committed.
-#[cfg(feature = "hooks")]
+/// A closure's `COMMIT` decides nothing for the writes queued ahead of it: they are committed before it begins.
 #[test]
 fn writes_batched_ahead_of_a_committing_closure_succeed() {
     let config = GkSqliteConfig {
@@ -2865,99 +2802,10 @@ fn writes_batched_ahead_of_a_committing_closure_succeed() {
     thread::sleep(Duration::from_millis(100));
     release_tx.send(()).unwrap();
     holding.join().unwrap().unwrap();
-    committing.join().unwrap().unwrap();
+    // As `Transaction::commit` after a `COMMIT`: there is no transaction left to commit.
+    committing.join().unwrap().unwrap_err();
     block_on(ahead).expect("committed by the closure behind it");
     assert_eq!(ids(&db), [1]);
-}
-
-/// Without the `hooks` feature a closure cannot end the transaction it runs in: the attempt is refused, the call fails
-/// and nothing the closure did is kept.
-#[cfg(not(feature = "hooks"))]
-#[test]
-fn without_hooks_a_closure_that_ends_its_transaction_fails_and_keeps_nothing() {
-    for autocommit in [true, false] {
-        for sql in ["COMMIT", "END", "ROLLBACK"] {
-            let config = GkSqliteConfig {
-                autocommit_mode: autocommit,
-                ..GkSqliteConfig::default()
-            };
-            let (_dir, db) = open_with(config);
-            db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
-                .unwrap();
-            // The error ignored.
-            let outcome = db.transaction(move |conn| {
-                conn.execute("INSERT INTO t VALUES (1)", [])?;
-                let _ = conn.execute_batch(sql);
-                assert!(conn.execute("INSERT INTO t VALUES (2)", []).is_err());
-                Ok(())
-            });
-            let case = format!("{sql}, autocommit = {autocommit}");
-            assert!(
-                matches!(outcome, Err(GkSqliteErrorEnum::TransactionAborted)),
-                "{case}: {outcome:?}"
-            );
-            // The error passed on: `COMMIT` is refused, and says so the same way.
-            if sql != "ROLLBACK" {
-                let outcome: Result<(), _> = db.transaction(move |conn| {
-                    conn.execute("INSERT INTO t VALUES (4)", [])?;
-                    Ok(conn.execute_batch(sql)?)
-                });
-                assert!(
-                    matches!(outcome, Err(GkSqliteErrorEnum::TransactionAborted)),
-                    "{case}: {outcome:?}"
-                );
-            }
-            db.execute("INSERT INTO t VALUES (3)", ()).unwrap();
-            assert_eq!(ids(&db), [3], "{case}");
-        }
-    }
-}
-
-/// The same inside the caller's own transaction, also when nothing was written in it, which SQLite commits without
-/// asking its commit hook.
-#[cfg(not(feature = "hooks"))]
-#[test]
-fn without_hooks_a_closure_cannot_commit_the_callers_transaction() {
-    let (_dir, db) = open_with(GkSqliteConfig::default());
-    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
-        .unwrap();
-    for (begin, on_connection) in [
-        ("BEGIN; INSERT INTO t VALUES (1)", false),
-        ("BEGIN; INSERT INTO t VALUES (1)", true),
-        ("BEGIN", false),
-        ("BEGIN", true),
-    ] {
-        db.execute_batch(begin).unwrap();
-        let outcome = if on_connection {
-            db.writer_connection(|conn| {
-                let _ = conn.execute_batch("COMMIT");
-                Ok(())
-            })
-        } else {
-            db.transaction(|conn| {
-                let _ = conn.execute_batch("COMMIT");
-                Ok(())
-            })
-        };
-        let case = format!("{begin}, on_connection = {on_connection}");
-        assert!(
-            matches!(outcome, Err(GkSqliteErrorEnum::TransactionAborted)),
-            "{case}: {outcome:?}"
-        );
-        assert!(
-            matches!(
-                db.execute("INSERT INTO t VALUES (2)", ()),
-                Err(GkSqliteErrorEnum::TransactionAborted)
-            ),
-            "{case}"
-        );
-        db.execute_batch("ROLLBACK").unwrap();
-        assert!(ids(&db).is_empty(), "{case}");
-    }
-    // Outside any transaction the connection is the closure's own: it may begin and commit.
-    db.writer_connection(|conn| Ok(conn.execute_batch("BEGIN; INSERT INTO t VALUES (5); COMMIT")?))
-        .unwrap();
-    assert_eq!(ids(&db), [5]);
 }
 
 /// The queue keeps order per producer only: messages other threads send after a thread exited can be taken before what
@@ -3043,53 +2891,6 @@ fn execute_many_counts_only_the_rows_it_changed() {
     assert_eq!(outcome.rows, 0);
 }
 
-/// With the `hooks` feature a closure may commit. What it runs afterwards is plain autocommit: a failure there loses
-/// nothing of the committed transaction.
-#[cfg(feature = "hooks")]
-#[test]
-fn what_a_closure_runs_after_its_commit_is_its_own() {
-    for autocommit in [true, false] {
-        let config = GkSqliteConfig {
-            autocommit_mode: autocommit,
-            ..GkSqliteConfig::default()
-        };
-        let (_dir, db) = open_with(config);
-        db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
-            .unwrap();
-        db.transaction(|conn| {
-            conn.execute("INSERT INTO t VALUES (1)", [])?;
-            conn.execute_batch("COMMIT")?;
-            conn.execute("INSERT INTO t VALUES (1)", []).unwrap_err();
-            conn.execute("INSERT INTO t VALUES (2)", [])?;
-            // A dry run.
-            conn.execute_batch("BEGIN; INSERT INTO t VALUES (9); ROLLBACK")?;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(ids(&db), [1, 2], "autocommit = {autocommit}");
-        // A transaction begun after the commit is kept only if the closure succeeds.
-        let failed: Result<(), _> = db.transaction(|conn| {
-            conn.execute_batch(
-                "INSERT INTO t VALUES (3); COMMIT; BEGIN; INSERT INTO t VALUES (4)",
-            )?;
-            Err(GkSqliteErrorEnum::InvalidInput("after the commit"))
-        });
-        assert!(matches!(failed, Err(GkSqliteErrorEnum::InvalidInput(_))));
-        db.execute("INSERT INTO t VALUES (5)", ()).unwrap();
-        assert_eq!(ids(&db), [1, 2, 3, 5], "autocommit = {autocommit}");
-        // The same inside the thread's own transaction.
-        db.execute_batch("BEGIN").unwrap();
-        db.writer_connection(|conn| {
-            conn.execute_batch("INSERT INTO t VALUES (6); COMMIT")?;
-            conn.execute("INSERT INTO t VALUES (6)", []).unwrap_err();
-            Ok(())
-        })
-        .unwrap();
-        db.execute("INSERT INTO t VALUES (7)", ()).unwrap();
-        assert_eq!(ids(&db), [1, 2, 3, 5, 6, 7], "autocommit = {autocommit}");
-    }
-}
-
 fn failed() -> GkSqliteErrorEnum {
     GkSqliteErrorEnum::InvalidInput("by the test")
 }
@@ -3113,29 +2914,6 @@ fn a_failing_connection_closure_keeps_nothing_in_the_threads_transaction() {
     assert!(outcome.is_err());
     db.execute_batch("COMMIT").unwrap();
     assert_eq!(ids(&db), [1]);
-}
-
-/// A closure that rolls back past its own savepoint and fails takes the thread's transaction with it: the thread is
-/// told.
-#[test]
-fn a_closure_that_cannot_be_undone_alone_aborts_the_threads_transaction() {
-    let (_dir, db) = open_with(GkSqliteConfig::default());
-    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
-        .unwrap();
-    db.execute_batch("BEGIN; INSERT INTO t VALUES (1); SAVEPOINT a")
-        .unwrap();
-    let outcome: Result<(), _> = db.transaction(|conn| {
-        conn.execute("INSERT INTO t VALUES (2)", [])?;
-        conn.execute_batch("ROLLBACK TO a")?;
-        Err(failed())
-    });
-    assert!(outcome.is_err());
-    assert!(matches!(
-        db.execute("INSERT INTO t VALUES (3)", ()),
-        Err(GkSqliteErrorEnum::TransactionAborted)
-    ));
-    db.execute_batch("ROLLBACK").unwrap();
-    assert!(ids(&db).is_empty());
 }
 
 #[test]
@@ -3220,4 +2998,45 @@ fn a_failing_wal_hook_does_not_fail_committed_writes() {
     db.transaction(|conn| Ok(conn.execute("INSERT INTO t VALUES (2)", [])?))
         .unwrap();
     assert_eq!(ids(&db), [1, 2]);
+}
+
+/// A rollback by SQLite inside a closure takes the thread's own transaction: it is told, and what it sends next does
+/// not commit on its own (a rule of this crate, as for the statement sent as SQL).
+#[test]
+fn a_rollback_by_sqlite_in_a_closure_aborts_the_threads_transaction() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    db.execute_batch("BEGIN; INSERT INTO t VALUES (1)").unwrap();
+    let outcome = db.transaction(|conn| {
+        let _ = conn.execute("INSERT OR ROLLBACK INTO t VALUES (1)", []);
+        Ok(())
+    });
+    assert!(outcome.is_err());
+    assert!(matches!(
+        db.execute("INSERT INTO t VALUES (2)", ()),
+        Err(GkSqliteErrorEnum::TransactionAborted)
+    ));
+    db.execute_batch("ROLLBACK").unwrap();
+    assert!(ids(&db).is_empty());
+}
+
+/// As a dropped `rusqlite::Savepoint`: a failed closure that rolled back past its own savepoint leaves the thread's
+/// transaction open, with what the closure left in it.
+#[test]
+fn a_failed_closure_that_rolled_back_an_outer_savepoint_leaves_the_transaction_open() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    db.execute_batch("BEGIN; INSERT INTO t VALUES (1); SAVEPOINT a")
+        .unwrap();
+    let outcome: Result<(), _> = db.transaction(|conn| {
+        conn.execute("INSERT INTO t VALUES (2)", [])?;
+        conn.execute_batch("ROLLBACK TO a")?;
+        Err(failed())
+    });
+    assert!(outcome.is_err());
+    assert!(db.in_transaction());
+    db.execute_batch("COMMIT").unwrap();
+    assert_eq!(ids(&db), [1]);
 }

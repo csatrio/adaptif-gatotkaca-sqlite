@@ -71,9 +71,9 @@ README; rules for working on the code belong here.
   runtime, not even as a dev-dependency, or a blocking wait to the async API.
 - A closure passed to `transaction`, `read` or the `*_async` methods must not call back into the same
   `GkSqliteDb`, and a row callback must not read from it again. Writer-side closures use the `conn` they receive.
-- The writer's `rollback_hook` and `commit_hook` are the crate's (`set_rollback_hook` / `set_commit_hook` in `writer.rs`), and chain the application's. Never call rusqlite's on the writer connection directly: a closure whose transaction was rolled back would be answered `Ok`.
-- The `hooks` feature changes what a closure may do (`STRICT_CLOSURES` in `writer.rs`): without it a closure cannot
-  end its transaction, with it a commit stands. Test both: `just test` runs the tests with all features and with none.
+- Transactions and commits behave as rusqlite's do. Don't invent a rule of the crate's own: check what rusqlite does
+  with a case in `tests/test_transaction_parity.rs`, and list a difference that has to stay, with its reason, in
+  `RUSQLITE_PARITY.md`. The `hooks` feature only adds the methods that register hooks; it changes no behaviour.
 - A write error is final. Don't add retries to the write path. The crate never retries reads itself.
 - `rusqlite` is not pinned, on purpose: the requirement has a floor and no ceiling (`>=`), so the latest release is
   used. Don't add a ceiling or pin it. When a new release breaks the build, fix the code and raise the floor.
@@ -151,5 +151,6 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 
 - `README.md`: the usage recipe, configuration, benchmarks and tests. Update it when the public API or its behaviour
   changes.
+- `RUSQLITE_PARITY.md`: how transactions and commits compare with rusqlite. Update it with any change to them.
 - `CHANGELOG.md`: add user-visible changes to the `Unreleased` section.
 - This file holds rules for agents. Don't put usage recipes here.

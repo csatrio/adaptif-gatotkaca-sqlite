@@ -320,14 +320,10 @@ impl GkSqliteDb {
     /// They must also NOT call back into this database (`execute`, `query_*`, `transaction`, ...): that waits for the
     /// writer thread, which is the thread running the closure, and deadlocks. Use the connection passed in.
     ///
-    /// The closure should not end the transaction it runs in (`COMMIT`, `END`, `ROLLBACK`): returning `Ok` commits it.
-    /// If it is rolled back while the closure runs, by SQLite (`OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk) or by
-    /// the closure, the call fails with `TransactionAborted` (or the closure's own error) even if the closure ignored
-    /// the failure, and nothing it runs afterwards is committed.
-    ///
-    /// Without the `hooks` feature (the default) a `COMMIT` or `END` is refused too, and rolls the transaction back.
-    /// With it, what the closure commits stands and this call returns the closure's result; every closure then has a
-    /// transaction of its own, whatever `autocommit_mode` says. Handle the error of your own `COMMIT`.
+    /// It behaves as code holding a rusqlite `Transaction` (see RUSQLITE_PARITY.md): returning `Ok` issues `COMMIT`,
+    /// whose error is this call's. A closure that ended the transaction itself, or ignored that SQLite rolled it back,
+    /// gets `cannot commit - no transaction is active`, and what it committed, or ran afterwards, stays. So leave
+    /// `COMMIT` and `ROLLBACK` to the crate: then an error means nothing was kept.
     pub fn transaction<F, R>(&self, f: F) -> Result<R, GkSqliteErrorEnum>
     where
         F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteErrorEnum> + Send + 'static,
