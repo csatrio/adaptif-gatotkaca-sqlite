@@ -264,7 +264,7 @@ pub struct GkSqliteConfig {
     /// Pragmas applied to every reader connection (default: `query_only`; the memory map and page cache come from
     /// `reader_memory`, unless set here).
     pub reader_pragmas: GkSqlitePragmas,
-    /// Name, stack size and start/stop hooks of the writer thread.
+    /// Name and stack size of the writer thread.
     pub writer_thread: GkThreadOptions,
     /// The memory map and page cache of each reader (default: sized from the database, see [`GkMemorySizing`]).
     pub reader_memory: GkMemorySizing,

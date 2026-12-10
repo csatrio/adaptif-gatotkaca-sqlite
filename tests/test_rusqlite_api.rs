@@ -8,8 +8,8 @@
 // ============================================================================
 
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkMemoryBudget, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, gk_named_params,
-    gk_params, gk_params_from_iter, rusqlite,
+    GkArc, GkMemoryBudget, GkPanicError, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
+    gk_named_params, gk_params, gk_params_from_iter, rusqlite,
 };
 use rusqlite::{DropBehavior, TransactionBehavior};
 #[cfg(any(feature = "trace", feature = "hooks"))]
@@ -1248,4 +1248,107 @@ fn a_session_query_that_writes_counts_for_last_insert_rowid() {
     txn.commit().unwrap();
     assert_eq!(id, 41);
     assert_eq!((db.last_insert_rowid(), db.changes()), (41, 1));
+}
+
+/// The journal mode an in-memory database asks for is its own: its `config` still says what the caller did, and a
+/// file opened with it has WAL.
+#[test]
+fn the_config_of_an_in_memory_database_opens_a_file_database_in_wal() {
+    let memory = GkSqliteDb::open_in_memory().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("again.db");
+    let db = GkSqliteDb::open(path.to_str().unwrap(), memory.config().clone()).unwrap();
+    let mode: String = db
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+}
+
+#[test]
+fn a_statement_reports_what_it_changed_and_nothing_older() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.db");
+    let db = GkSqliteDb::open(path.to_str().unwrap(), GkSqliteConfig::default()).unwrap();
+    db.execute_batch("CREATE TABLE t(a)").unwrap();
+    db.execute("INSERT INTO t VALUES (1), (2), (3)", ())
+        .unwrap();
+    // DDL changes no row, whatever the writer's connection last changed.
+    let ddl = db.execute("CREATE INDEX i ON t(a)", ()).unwrap();
+    assert_eq!((ddl.rows, db.changes()), (0, 0));
+    let batch = db.execute_batch("DELETE FROM t").unwrap();
+    assert_eq!((batch.rows, db.changes()), (3, 3));
+    db.execute_batch("BEGIN; INSERT INTO t VALUES (4), (5); COMMIT")
+        .unwrap();
+    assert_eq!(db.changes(), 2);
+}
+
+#[test]
+fn a_temporary_table_hides_the_columns_of_the_table_it_is_named_after() {
+    let (_dir, db) = open();
+    db.execute_batch("CREATE TABLE shadowed(a)").unwrap();
+    db.execute_batch("CREATE TEMP TABLE shadowed(b)").unwrap();
+    assert!(!db.column_exists(None, "shadowed", "a").unwrap());
+    assert!(db.column_exists(None, "shadowed", "b").unwrap());
+    assert!(db.column_exists(Some("main"), "shadowed", "a").unwrap());
+}
+
+#[test]
+fn a_table_of_an_attached_database_is_found_without_naming_the_schema() {
+    let (dir, db) = open();
+    let aux = dir
+        .path()
+        .join("aux.db")
+        .to_str()
+        .unwrap()
+        .replace('\'', "''");
+    db.apply_to_connections(move |conn, _| conn.execute_batch(&format!("ATTACH '{aux}' AS aux")))
+        .unwrap();
+    // The reader attaches it, and keeps its copy of the schema.
+    assert!(!db.table_exists(None, "later").unwrap());
+    db.execute_batch("CREATE TABLE aux.later(a)").unwrap();
+    assert!(db.table_exists(None, "later").unwrap());
+    db.execute_batch("DROP TABLE aux.later").unwrap();
+    assert!(!db.table_exists(None, "later").unwrap());
+}
+
+/// Each connection has a `temp` of its own: the writer's is the one that is written.
+#[test]
+fn a_pragma_of_the_temp_schema_is_read_where_it_was_set() {
+    let (_dir, db) = open();
+    db.pragma_update(Some("temp"), "user_version", 7).unwrap();
+    let version: i64 = db
+        .pragma_query_value(Some("temp"), "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+}
+
+#[test]
+fn a_panic_on_a_connection_does_not_claim_a_rollback() {
+    let (_dir, db) = open();
+    db.execute_batch("CREATE TABLE kept(a)").unwrap();
+    let outcome: Result<(), _> = db.writer_connection(|conn| {
+        conn.execute("INSERT INTO kept VALUES (1)", [])?;
+        panic!("expected by the test")
+    });
+    assert!(matches!(
+        outcome,
+        Err(GkSqliteErrorEnum::Panic(GkPanicError::CONNECTION_CLOSURE))
+    ));
+}
+
+#[cfg(all(feature = "serialize", feature = "backup"))]
+#[test]
+fn the_temp_schema_is_not_copied_and_an_empty_database_serializes() {
+    let (dir, db) = open();
+    let nothing = None::<fn(rusqlite::backup::Progress)>;
+    assert!(matches!(
+        db.backup("TEMP", dir.path().join("copy.db"), nothing),
+        Err(GkSqliteErrorEnum::InvalidInput(_))
+    ));
+    assert!(matches!(
+        db.serialize("temp"),
+        Err(GkSqliteErrorEnum::InvalidInput(_))
+    ));
+    let memory = GkSqliteDb::open_in_memory().unwrap();
+    assert!(memory.serialize("main").unwrap().is_empty());
 }

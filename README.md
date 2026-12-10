@@ -31,7 +31,7 @@ Callers see a unified connection-like handle (`GkSqliteDb`) with two APIs, a syn
   - CPU cost: up to about two cores while writes keep coming (the writing threads and the writer), none when idle. Measured on a Mac: one thread writing back to back runs its writes itself and uses 0.9 cores either way; four writing threads use 1.8 cores with spinning and 1.2 without. On a single CPU nothing spins. On a busy machine the threads stop yielding, and a caller whose replies keep arriving late stops waiting awake for a while.
   - Turn it off with `.spin(GkSpinOptions::OFF)` on the config builder, or one side at a time with `.writer_spin(false)` and `.caller_spin(false)`: every wait then sleeps at once (the reply oneshot still spins well under a microsecond before it parks). See [Spinning off](#spinning-off) for what it costs.
 - **Native Query Classification**:
-  - Statements are classified directly via SQLite's native `sqlite3_stmt_readonly` on the thread-local reader (`GkSqliteReader`).
+  - Statements are classified directly via SQLite's native `sqlite3_stmt_readonly` on the thread-local reader (`GkSqliteReader`), except those whose text settles it: transaction control, statements about the connection, and `CREATE`, `DROP` and `REINDEX`, which SQLite calls read-only when they have nothing to do at the time.
   - Non-readonly statements are dropped immediately without entering the compiled statement cache, avoiding statement cache pollution.
   - The verdict is remembered per thread, keyed by SQL text (`router::cached_readonly`, capped at 4096 entries). A repeated statement is classified with one hash lookup: no parse and no borrow of the reader connection. The map hashes with foldhash rather than SipHash, and keeps keys of up to 24 bytes inline.
 - **Prepared Statements Everywhere**:
@@ -502,6 +502,8 @@ Small gaps that are noted rather than closed:
 - The writer checks for a temporary or attached schema with a query of its own, which an authorizer or trace hook on the writer sees. An authorizer that refuses it only costs speed.
 - `busy_handler` and `PRAGMA busy_timeout=...` change the connections, not how long queued work waits behind a transaction: use `busy_timeout`.
 - `backup` of a database that is not in WAL mode (`:memory:`, a rollback journal) starts over whenever the writer commits, so under steady writes it may not end.
+- A `transaction` closure (or `writer_connection` inside a held transaction) that ignores the error of a statement SQLite answers by rolling the whole transaction back (`INSERT OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk) and returns `Ok` is taken to have committed: the call returns `Ok` with those writes gone, and what the closure ran after the error committed on its own. Return the error (`?`).
+- `backup` and `serialize` refuse the `temp` schema: each connection has its own.
 - A full writer queue makes a send wait. Inside `gk_forbid_blocking` that is a panic, also for the async methods.
 
 ## Benchmarks

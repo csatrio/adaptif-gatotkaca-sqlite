@@ -431,6 +431,11 @@ impl<T: Send + 'static> GkWriterTx<T> {
         drop(removed);
     }
 
+    /// Whether the receiving end is gone: no message will be taken any more.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::Acquire)
+    }
+
     /// The unique id of the queue.
     pub fn queue_id(&self) -> u64 {
         self.shared.id
@@ -458,6 +463,12 @@ pub struct GkWriterRx<T: Send + 'static> {
 }
 
 impl<T: Send + 'static> GkWriterRx<T> {
+    /// [`GkWriterTx::queued`], seen from the consumer.
+    #[inline]
+    pub(crate) fn queued(&self) -> usize {
+        self.shared.queued.load(Ordering::Acquire)
+    }
+
     /// Tells the queue that the consumer has started on one message it received: [`GkWriterTx::queued`] counts it no
     /// longer. A consumer that never calls this leaves the count high, which only ever says "busy".
     #[inline]

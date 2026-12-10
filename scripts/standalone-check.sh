@@ -105,7 +105,7 @@ scan_stray() { # $1 = directory name inside the scratch parent; the allow-list a
     hits="$(
         cd "$scratch/$dir" || exit 2
         grep -rInE "$STRAY_RE" . --exclude-dir=target --exclude-dir=.git \
-            --exclude=Cargo.lock --exclude=standalone-check.sh || true
+            --exclude=Cargo.lock --exclude=standalone-check.sh || [ "$?" -eq 1 ] # 1: nothing found
     )"
     [ -n "$hits" ] || return 0
     while IFS= read -r line; do

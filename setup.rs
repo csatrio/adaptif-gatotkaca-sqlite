@@ -25,6 +25,7 @@ use rusqlite::Connection;
 use smallvec::SmallVec;
 use std::{
     cell::UnsafeCell,
+    panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering},
 };
@@ -200,7 +201,11 @@ impl GkSetupList {
             for node in retired.previous.drain(..) {
                 // SAFETY: made by `Box::into_raw` in `push`, unlinked before this epoch began, and the readers that
                 // could reach it have counted out (see above): none can reach it any more.
-                drop(unsafe { Box::from_raw(node) });
+                let node = unsafe { Box::from_raw(node) };
+                // What a registration captured may panic when dropped, and this is the writer thread.
+                if catch_unwind(AssertUnwindSafe(|| drop(node))).is_err() {
+                    log::error!("a replaced SQLite registration panicked while it was dropped");
+                }
             }
             // BRANCH: nothing retired in this epoch: no need to move on
             if retired.current.is_empty() {

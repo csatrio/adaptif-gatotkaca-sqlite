@@ -413,6 +413,17 @@ impl GkSqliteDb {
 // Connection State Definition
 // ============================================================================
 
+/// `temp` belongs to one connection: what a reader would copy is its own, empty, one, not the writer's.
+#[cfg(any(feature = "backup", feature = "serialize"))]
+fn refuse_temp(schema: &str) -> Result<(), GkSqliteErrorEnum> {
+    if schema.eq_ignore_ascii_case("temp") {
+        return Err(GkSqliteErrorEnum::InvalidInput(
+            "the temp schema is each connection's own and cannot be copied",
+        ));
+    }
+    Ok(())
+}
+
 /// Runs `copy` on a reader holding one read transaction on `schema`, so that all it reads is the database as it stood
 /// at the start.
 #[cfg(any(feature = "backup", feature = "serialize"))]
@@ -438,31 +449,35 @@ fn in_read_snapshot<R>(
     Ok(copied)
 }
 
-/// Brings a reader's copy of the schema of `schema` (`main` for `None`) up to date. SQLite's metadata lookups answer
-/// from that copy without checking it, and a reader's may predate the writer's last `CREATE`; running a statement
-/// checks it, and reloads it when it is stale. A schema the reader does not have is left to the lookup to report.
+/// Brings a reader's copy of the schema of `schema` (of every database it has, for `None`) up to date. SQLite's
+/// metadata lookups answer from that copy without checking it, and a reader's may predate the writer's last `CREATE`;
+/// running a statement checks it, and reloads it when it is stale.
 fn refresh_schema(conn: &Connection, schema: Option<&str>) -> rusqlite::Result<()> {
+    if let Some(name) = schema {
+        return match refresh_one(conn, name) {
+            // BRANCH: a schema this connection may lack (one the writer attached): the writer is asked next. Every
+            // connection has `main` and `temp`, so a failure there is a failure.
+            Err(_) if !name.eq_ignore_ascii_case("main") && !name.eq_ignore_ascii_case("temp") => {
+                Ok(())
+            }
+            result => result,
+        };
+    }
+    // The indexes run from `main` at 0 with no gap: the first without a name is past the last.
+    for index in 0.. {
+        let Ok(name) = conn.db_name(index) else { break };
+        refresh_one(conn, &name)?;
+    }
+    Ok(())
+}
+
+fn refresh_one(conn: &Connection, schema: &str) -> rusqlite::Result<()> {
     let mut sql = String::with_capacity(48);
     sql.push_str("SELECT 1 FROM ");
-    if let Some(schema) = schema {
-        // Quoted: a schema may be named with a keyword.
-        push_quoted_identifier(&mut sql, schema);
-        sql.push('.');
-    }
-    sql.push_str("sqlite_schema LIMIT 0");
-    match conn.prepare_cached(&sql) {
-        Ok(mut stmt) => stmt.raw_query().next().map(drop),
-        // BRANCH: a schema this connection may lack (one the writer attached): the writer is asked next. Every
-        // connection has `main` and `temp`, so a failure there is a failure.
-        Err(_)
-            if schema.is_some_and(|name| {
-                !name.eq_ignore_ascii_case("main") && !name.eq_ignore_ascii_case("temp")
-            }) =>
-        {
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
+    // Quoted: a schema may be named with a keyword.
+    push_quoted_identifier(&mut sql, schema);
+    sql.push_str(".sqlite_schema LIMIT 0");
+    conn.prepare_cached(&sql)?.raw_query().next().map(drop)
 }
 
 impl GkSqliteDb {
@@ -491,7 +506,8 @@ impl GkSqliteDb {
         !self.in_transaction()
     }
 
-    /// Whether the writer connection is running a statement right now, as rusqlite's `is_busy`.
+    /// Whether the writer connection is in the middle of a statement, as rusqlite's `is_busy`. It is asked on the
+    /// writer thread, between statements: `false`, unless a statement of the writer's is left unfinished.
     pub fn is_busy(&self) -> Result<bool, GkSqliteErrorEnum> {
         self.writer_setting(|conn| Ok(conn.is_busy()))
     }
@@ -551,7 +567,10 @@ impl GkSqliteDb {
         table: &str,
         column: &str,
     ) -> Result<bool, GkSqliteErrorEnum> {
+        // With no schema named, a temporary table the writer alone has hides one of the same name in `main`: the
+        // reader's answer stands only when the writer has nothing of its own.
         if !self.in_transaction()
+            && (schema.is_some() || !self.writer.has_private_schema())
             && self.with_reader(|conn| {
                 refresh_schema(conn, schema)?;
                 Ok(conn.column_exists(schema, table, column)?)
@@ -606,6 +625,10 @@ impl GkSqliteDb {
         self.apply_keyed(GkCompactStr::new("memory:reader"), move |conn, role| {
             if role == GkConnectionRole::Reader {
                 apply_memory(&pragmas, conn)?;
+            } else {
+                // The writer runs this first, and nothing is registered if it fails: an authorizer that denies the
+                // pragmas is reported here, not by every read to come.
+                conn.query_row("PRAGMA cache_size", [], |_| Ok(()))?;
             }
             Ok(())
         })
@@ -952,6 +975,10 @@ impl GkSqliteDb {
 
     /// Asked about every action a statement takes, on every connection, as rusqlite's `authorizer`. Each connection
     /// gets a clone of `hook`; `None` removes it.
+    ///
+    /// The writer's own statements are asked about too: it wraps writes in `BEGIN`, `SAVEPOINT`, `RELEASE`, `COMMIT`
+    /// and `ROLLBACK`, so a hook that denies `Transaction` or `Savepoint` actions fails batches, closures and
+    /// transactions.
     pub fn authorizer<F>(&self, hook: Option<F>) -> Result<(), GkSqliteErrorEnum>
     where
         F: for<'r> FnMut(rusqlite::hooks::AuthContext<'r>) -> rusqlite::hooks::Authorization
@@ -1002,6 +1029,7 @@ impl GkSqliteDb {
     where
         F: Fn(rusqlite::backup::Progress),
     {
+        refuse_temp(schema)?;
         self.with_reader_mut(|conn| {
             let mut mode = String::with_capacity(48);
             mode.push_str("PRAGMA ");
@@ -1089,8 +1117,19 @@ impl GkSqliteDb {
         // is, with no lock: the writer could change it, or move it, mid-copy. A read transaction holds the lock that
         // keeps the writer from committing until the copy is made.
         // `serialize` takes the connection mutably.
+        refuse_temp(schema)?;
         self.with_reader_mut(|conn| {
-            in_read_snapshot(conn, schema, |conn| Ok(conn.serialize(schema)?.to_vec()))
+            in_read_snapshot(conn, schema, |conn| {
+                // BRANCH: a database nothing was written to has no page, which SQLite reports as out of memory
+                let mut count = String::with_capacity(48);
+                count.push_str("PRAGMA ");
+                push_quoted_identifier(&mut count, schema);
+                count.push_str(".page_count");
+                if conn.query_row(&count, [], |row| row.get::<_, i64>(0))? == 0 {
+                    return Ok(Vec::new());
+                }
+                Ok(conn.serialize(schema)?.to_vec())
+            })
         })
     }
 }

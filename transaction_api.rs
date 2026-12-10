@@ -169,7 +169,7 @@ fn on_drop(
 pub struct GkTransaction<'db> {
     db: &'db GkSqliteDb,
     session: u64,
-    /// Savepoints opened in it so far, for their names.
+    /// Its nesting, always 0: savepoints in it are numbered from 1.
     depth: u32,
     drop_behavior: DropBehavior,
     /// Committed, rolled back or finished: nothing is left to do when dropped.

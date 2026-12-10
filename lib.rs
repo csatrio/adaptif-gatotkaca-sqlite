@@ -250,17 +250,16 @@ impl GkSqliteDb {
             ));
         }
         let id = DB_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut config = config;
-        // BRANCH: an in-memory database cannot have WAL: it keeps its journal in memory, which is asked for instead
-        if path == ":memory:" && config.writer_pragmas.journal_mode == Some(GkJournalMode::Wal) {
-            config.writer_pragmas.journal_mode = Some(GkJournalMode::Memory);
-        }
         // Memory map and page cache, from the database's size unless set: before any connection opens, so that a new
         // file counts as empty. Resolved on the connections' options, not on the config kept: `config()` hands back
         // what the caller asked for, and a database opened with it again is sized for its own file.
         let file_len = database_file_len(path);
         let mut reader_options = config.reader_options();
         let mut writer_options = config.writer_options();
+        // BRANCH: an in-memory database cannot have WAL: it keeps its journal in memory, which is asked for instead
+        if path == ":memory:" && writer_options.pragmas.journal_mode == Some(GkJournalMode::Wal) {
+            writer_options.pragmas.journal_mode = Some(GkJournalMode::Memory);
+        }
         let max_cache_kib = config.max_auto_cache_kib;
         config
             .reader_memory

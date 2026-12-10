@@ -77,6 +77,9 @@ impl GkPanicError {
     pub const REGISTRATION: Self = Self(6);
     /// A read run through a `GkDbAsyncRead` panicked on the thread that ran it.
     pub const POOLED_READ: Self = Self(7);
+    /// A closure run on a connection (`writer_connection`, `apply_to_connections` and the methods built on them)
+    /// panicked. It runs in no transaction of the crate's: what it had written may remain.
+    pub const CONNECTION_CLOSURE: Self = Self(8);
 
     /// The numeric code.
     #[inline(always)]
@@ -95,6 +98,7 @@ impl GkPanicError {
             5 => "the writer thread panicked while starting",
             6 => "a registration for every connection panicked on a reader",
             7 => "a pooled read panicked",
+            8 => "a closure on a connection panicked; what it had written may remain",
             _ => "unknown panic",
         }
     }

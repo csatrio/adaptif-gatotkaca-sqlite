@@ -2688,3 +2688,65 @@ fn close_reports_a_writer_that_panicked() {
         Err(GkSqliteErrorEnum::WriterDead)
     ));
 }
+
+/// SQLite calls a `CREATE ... IF NOT EXISTS` or `DROP ... IF EXISTS` of a trigger that would do nothing read-only: it
+/// still goes to the writer, whatever the schema said when a reader last looked.
+#[test]
+fn a_conditional_trigger_statement_goes_to_the_writer_whatever_sqlite_calls_it() {
+    const MAKE: &str = "CREATE TRIGGER IF NOT EXISTS tg_cond AFTER INSERT ON t BEGIN SELECT 1; END";
+    const DROP: &str = "DROP TRIGGER IF EXISTS tg_cond";
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute_batch("CREATE TABLE t(a)").unwrap();
+    for _ in 0..2 {
+        db.execute(DROP, ()).unwrap();
+        db.execute(MAKE, ()).unwrap();
+        db.execute(DROP, ()).unwrap();
+        db.execute_batch(DROP).unwrap();
+        db.execute_batch(MAKE).unwrap();
+        db.execute_batch(MAKE).unwrap();
+        db.execute_batch(DROP).unwrap();
+    }
+    // The same text, remembered, on a database where it has work to do.
+    db.execute(MAKE, ()).unwrap();
+    let (_other_dir, other) = open_with(GkSqliteConfig::default());
+    other.execute_batch("CREATE TABLE t(a)").unwrap();
+    other.execute(MAKE, ()).unwrap();
+}
+
+#[test]
+fn a_temporary_table_made_by_execute_many_is_read_back() {
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    db.execute_many("CREATE TEMP TABLE tt_many(a)", vec![()])
+        .unwrap();
+    let rows: i64 = db
+        .query_row("SELECT count(*) FROM tt_many", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+/// The writer is told of a thread's exit by nothing: it looks, while something waits for that thread's transaction.
+#[test]
+fn a_write_already_waiting_runs_when_the_transaction_holder_exits() {
+    let config = GkSqliteConfig {
+        busy_timeout: Duration::from_secs(5),
+        idle_transaction_timeout: Duration::from_secs(60),
+        ..GkSqliteConfig::default()
+    };
+    let (_dir, db) = open_with(config);
+    db.execute_batch("CREATE TABLE t(a)").unwrap();
+    let held = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            db.execute_batch("BEGIN; INSERT INTO t VALUES (1)").unwrap();
+            held.wait();
+            // Long enough for the write below to be waiting when this thread exits.
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        held.wait();
+        db.execute("INSERT INTO t VALUES (2)", ()).unwrap();
+    });
+    let rows: i64 = db
+        .query_row("SELECT sum(a) FROM t", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 2);
+}

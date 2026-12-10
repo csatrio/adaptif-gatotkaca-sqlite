@@ -11,7 +11,7 @@ use std::thread;
 
 /// How a thread of the crate is created: name and stack size. The writer has index 0.
 ///
-/// ```text
+/// ```
 /// use adaptif_gatotkaca_sqlite::thread_options::GkThreadOptions;
 /// let options = GkThreadOptions::default()
 ///     .named("my-writer")

@@ -44,6 +44,8 @@ const ATTACH: &str = "ATTACH";
 const DETACH: &str = "DETACH";
 const VACUUM: &str = "VACUUM";
 const CREATE: &str = "CREATE";
+const DROP: &str = "DROP";
+const REINDEX: &str = "REINDEX";
 const EXPLAIN: &str = "EXPLAIN";
 const QUERY: &str = "QUERY";
 const PLAN: &str = "PLAN";
@@ -53,6 +55,8 @@ const WAL_CHECKPOINT: &str = "wal_checkpoint";
 // Words looked for anywhere in a text, in lowercase.
 sql_words!(TRANSACTION_WORDS = ["begin", "commit", "end", "rollback", "savepoint", "release"]);
 sql_words!(CONNECTION_WORDS = ["pragma", "attach", "detach", "vacuum"]);
+// What starts a statement SQLite may call read-only although it writes at another time (see `GkKeyword::Reshape`).
+sql_words!(RESHAPE_WORDS = ["create", "drop", "reindex"]);
 sql_words!(PRIVATE_SCHEMA_WORDS = ["attach", "temp", "temporary"]);
 sql_words!(TEMPORARY_WORDS = ["temp", "temporary"]);
 sql_words!(JOURNAL_MODE_WORDS = ["journal_mode"]);
@@ -92,6 +96,9 @@ enum GkKeyword {
     Detach,
     Vacuum,
     Create,
+    /// `DROP` or `REINDEX`. As `CREATE`, they change the schema or what it holds, and SQLite calls one read-only when
+    /// it has nothing to do at the time (`DROP TRIGGER IF EXISTS`), so their text decides, not SQLite.
+    Reshape,
     Other,
 }
 
@@ -102,6 +109,7 @@ fn head(sql: &str) -> (GkKeyword, &str) {
     // The length first: most words are compared with nothing.
     let keyword = match word.len() {
         3 if is(END) => GkKeyword::Commit,
+        4 if is(DROP) => GkKeyword::Reshape,
         5 if is(BEGIN) => GkKeyword::Begin,
         6 if is(COMMIT) => GkKeyword::Commit,
         6 if is(PRAGMA) => GkKeyword::Pragma,
@@ -110,6 +118,7 @@ fn head(sql: &str) -> (GkKeyword, &str) {
         6 if is(VACUUM) => GkKeyword::Vacuum,
         6 if is(CREATE) => GkKeyword::Create,
         7 if is(RELEASE) => GkKeyword::Release,
+        7 if is(REINDEX) => GkKeyword::Reshape,
         8 if is(ROLLBACK) => GkKeyword::Rollback,
         9 if is(SAVEPOINT) => GkKeyword::Savepoint,
         _ => GkKeyword::Other,
@@ -228,6 +237,8 @@ const AUTOCOMMIT_PRAGMAS: [&str; 6] = [
 struct GkPragma<'a> {
     name: &'a str,
     has_value: bool,
+    /// Asked of schema `temp`, of which each connection has its own: the writer's is the one that is written.
+    temporary: bool,
 }
 
 impl GkPragma<'_> {
@@ -241,35 +252,11 @@ impl GkPragma<'_> {
     fn changes_something(&self) -> bool {
         !self.is_one_of(&SCHEMA_PRAGMAS) && (self.has_value || self.is_one_of(&ACTION_PRAGMAS))
     }
-}
 
-/// The `PRAGMA` whose text, after the keyword, is `rest`.
-fn pragma_of(rest: &str) -> GkPragma<'_> {
-    let (mut name, mut rest) = split_name(skip_blank(rest, false));
-    rest = skip_blank(rest, false);
-    // BRANCH: what came first was the schema's name
-    if let Some(qualified) = rest.strip_prefix('.') {
-        (name, rest) = split_name(skip_blank(qualified, false));
-        rest = skip_blank(rest, false);
-    }
-    GkPragma {
-        name,
-        has_value: matches!(rest.as_bytes().first(), Some(b'=' | b'(')),
-    }
-}
-
-/// The statement as a `PRAGMA`, if it is one.
-fn parse_pragma(sql: &str) -> Option<GkPragma<'_>> {
-    match head(sql) {
-        (GkKeyword::Pragma, rest) => Some(pragma_of(rest)),
-        _ => None,
-    }
-}
-
-impl GkPragma<'_> {
-    /// Whether it belongs to the writer: it sets or does something, or reads a setting of the writer.
+    /// Whether it belongs to the writer: it sets or does something, reads a setting of the writer, or asks about the
+    /// writer's temporary schema.
     fn belongs_to_writer(&self) -> bool {
-        self.changes_something() || self.reads_writer_setting()
+        self.temporary || self.changes_something() || self.reads_writer_setting()
     }
 
     /// Whether it only reads a setting of the writer connection.
@@ -284,6 +271,32 @@ impl GkPragma<'_> {
     fn needs_autocommit(&self) -> bool {
         self.name.eq_ignore_ascii_case(WAL_CHECKPOINT)
             || (self.has_value && self.is_one_of(&AUTOCOMMIT_PRAGMAS))
+    }
+}
+
+/// The `PRAGMA` whose text, after the keyword, is `rest`.
+fn pragma_of(rest: &str) -> GkPragma<'_> {
+    let (mut name, mut rest) = split_name(skip_blank(rest, false));
+    rest = skip_blank(rest, false);
+    let mut temporary = false;
+    // BRANCH: what came first was the schema's name
+    if let Some(qualified) = rest.strip_prefix('.') {
+        temporary = name.eq_ignore_ascii_case("temp");
+        (name, rest) = split_name(skip_blank(qualified, false));
+        rest = skip_blank(rest, false);
+    }
+    GkPragma {
+        name,
+        has_value: matches!(rest.as_bytes().first(), Some(b'=' | b'(')),
+        temporary,
+    }
+}
+
+/// The statement as a `PRAGMA`, if it is one.
+fn parse_pragma(sql: &str) -> Option<GkPragma<'_>> {
+    match head(sql) {
+        (GkKeyword::Pragma, rest) => Some(pragma_of(rest)),
+        _ => None,
     }
 }
 
@@ -312,23 +325,25 @@ fn selects_a_writer_setting(sql: &str) -> bool {
         GkPragma {
             name: &sql[start..end],
             has_value: false,
+            temporary: false,
         }
         .reads_writer_setting()
     })
 }
 
-/// Whether the statement goes to the writer whatever SQLite says about it being read-only. (SQLite calls `ATTACH`
-/// read-only, and applies some PRAGMAs while it prepares them, under `EXPLAIN` too: neither may reach a reader. A
-/// call of `last_insert_rowid()` or `changes()` reports on the connection that runs it, so it goes to the writer.)
+/// Whether the statement goes to the writer whatever SQLite says about it being read-only. (SQLite calls
+/// `CREATE TRIGGER IF NOT EXISTS` read-only while the trigger is there, and `ATTACH` too, and applies some PRAGMAs while
+/// it prepares them, under `EXPLAIN` too: none may reach a reader. A call of `last_insert_rowid()` or `changes()`
+/// reports on the connection that runs it, so it goes to the writer.)
 pub(crate) fn belongs_to_writer(sql: &str) -> bool {
     match head(sql) {
         (GkKeyword::Pragma, rest) => pragma_of(rest).belongs_to_writer(),
-        (GkKeyword::Create | GkKeyword::Other, _) => {
+        (GkKeyword::Other, _) => {
             explains_a_pragma(sql)
                 || calls_a_connection_function(sql)
                 || selects_a_writer_setting(sql)
         }
-        // Transaction control, ATTACH, DETACH and VACUUM.
+        // Transaction control, CREATE, DROP, REINDEX, ATTACH, DETACH and VACUUM.
         _ => true,
     }
 }
@@ -404,7 +419,7 @@ pub(crate) fn needs_autocommit(sql: &str) -> bool {
 pub(crate) fn runs_outside_a_transaction(sql: &str) -> bool {
     match head(sql) {
         (GkKeyword::Pragma, rest) => pragma_of(rest).needs_autocommit(),
-        (GkKeyword::Create | GkKeyword::Other, _) => false,
+        (GkKeyword::Create | GkKeyword::Reshape | GkKeyword::Other, _) => false,
         _ => true,
     }
 }
@@ -513,19 +528,19 @@ pub fn is_readonly_batch(conn: &Connection, sql: &str) -> Result<bool, GkSqliteE
         return Ok(readonly);
     }
     let mut readonly = !batch_belongs_to_writer(sql);
-    // SQLite calls transaction control read-only, so a statement's text is looked at, but only when the batch may hold
-    // some: fetching it copies it.
-    let control = readonly && batch_may_control_transactions(sql);
+    // SQLite calls transaction control read-only, and a `CREATE` or `DROP` with nothing to do, so a statement's text is
+    // looked at, but only when the batch may hold one: fetching it copies it.
+    let look = readonly && (batch_may_control_transactions(sql) || RESHAPE_WORDS.in_text(sql));
     let mut statements = Batch::new(conn, sql);
     // Stops at the first write: a later statement may need what an earlier one creates.
     while readonly && let Some(statement) = statements.next()? {
         // No text (SQLite could not copy it: out of memory, or longer than `SQLITE_LIMIT_LENGTH`): the writer takes
         // the batch, which is right whatever the statement is.
         readonly = statement.readonly()
-            && !(control
+            && !(look
                 && statement
                     .expanded_sql()
-                    .is_none_or(|text| is_explicit_transaction_sql(&text)));
+                    .is_none_or(|text| belongs_to_writer(&text)));
     }
     // BRANCH: short enough to keep
     if sql.len() <= CACHED_BATCH_LIMIT {

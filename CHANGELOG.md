@@ -17,6 +17,17 @@
 - `adaptif-gatotkaca-threadpool` 0.2.0, whose `GkThreadPool` is `Send + Sync`: `GkReadPool` holds one pool handle and spawns on it from any thread, with no per-thread handle cache. The public API is unchanged.
 
 ### Fixed
+- `DROP TRIGGER IF EXISTS` and `CREATE TRIGGER IF NOT EXISTS` could run on a read-only connection and fail with `attempt to write a readonly database`, for good on that thread. `CREATE`, `DROP` and `REINDEX` now always go to the writer.
+- A write waiting behind the transaction of a thread that exited got `Timeout`: the exit is now noticed within 10 ms.
+- The writer's list of exited threads grew for as long as its queue never emptied.
+- The `config()` of an in-memory database asked for `journal_mode=MEMORY`, so a file database opened with it had no WAL.
+- `execute_batch` reported 0 changed rows (`GkSqliteWriteOutcome::rows`, `changes()`); `execute` of a statement that changes no row (DDL) could report another caller's count.
+- A temporary table made with `execute_many`, and a `PRAGMA temp.*` setting, were read from the reader's own `temp`.
+- `column_exists` ignored a temporary table hiding a table of the same name; `table_exists` / `column_exists` with no schema answered stale about attached databases.
+- A panic in a closure on a connection said its writes were rolled back; it is now `GkPanicError::CONNECTION_CLOSURE`, which promises no rollback.
+- `backup("temp", ..)` returned `Ok` with an empty copy; `backup` and `serialize` now refuse `temp`. `serialize` of an empty database failed with `out of memory`.
+- `set_reader_memory` under an authorizer that denies pragmas returned `Ok` and then broke every read.
+- A panicking destructor of a replaced registration could stop the writer.
 - `backup` of a WAL database never finished while writes went on: it copies one snapshot now.
 - `serialize` and the schema lookups failed for, or answered stale about, a schema named with an SQL keyword.
 - A batch refused with `TransactionAborted` could still change a flag setting of the writer connection.
