@@ -542,6 +542,47 @@ What this says, on this Mac:
 
 On Linux a sleeping thread takes longer to wake, so waiting awake matters more. In a Linux VM on the same laptop (8 CPUs, database on tmpfs), one client writing back to back went from 31k to 231k txn/s, and statements inside a session or a SQL transaction from 36k to 700k/s. Measure on your own hardware.
 
+### Linux desktop (this crate vs plain `rusqlite`)
+
+The same benchmark, `cargo test --release --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`, run on a second machine after the move to `adaptif-gatotkaca-threadpool` 0.2.0. The figures above are from the Mac and do not compare with these.
+
+Testing rig:
+- **CPU:** AMD Ryzen 5 4600G, 6 cores / 12 threads (boost up to about 4.3 GHz), 8 MiB L3.
+- **Memory:** 38 GB.
+- **Storage:** NVMe SSD, ext4. The benchmark's temporary databases are under `/tmp`, which is on that disk, not tmpfs.
+- **OS and toolchain:** Linux Mint 22.3, kernel 7.0.0-44, rustc 1.100.0, `--release`.
+- **Setup:** WAL and `synchronous=NORMAL` on both sides; the benchmark's own median of 3 per row. A single run on a desktop with an editor and other builds open, not an idle machine, so rows can move by several percent between runs.
+
+| Scenario | This crate | rusqlite | Ratio |
+|---|---:|---:|---:|
+| Point reads, 1 thread | 183k reads/s | 208k | 0.88x |
+| Point reads, 4 threads | 1.10M | 1.22M | 0.90x |
+| Point reads, 8 threads | 2.23M | 2.30M | 0.97x |
+| Writes, 1 client, every insert committed and acknowledged | 66.8k txn/s | 69.3k | 0.96x |
+| Writes, 4 clients, each acknowledged | 66.3k txn/s | 53.5k | **1.24x** |
+| Writes, 8 clients, each acknowledged | 74.2k txn/s | 47.3k | **1.57x** |
+| Mixed, 1 writer + 1 reader: reads / writes | 109k / 54k | 122k / 58k | 0.90x / 0.94x |
+| Mixed, 1 writer + 4 readers: reads / writes | 288k / 45.8k | 485k / 43.9k | 0.59x / 1.04x |
+| Mixed, 3 writers + 4 readers: reads / writes | 346k / 50.4k | 339k / 39.9k | 1.02x / **1.27x** |
+
+The spinning section of the same run (spinning on, `GkSpinOptions::OFF`, rusqlite):
+
+| Scenario | Spinning on | cores | Spinning off | cores | rusqlite | cores | Ratio (off / rusqlite) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Writes, 1 client | 68.0k txn/s | 0.7 | 70.3k | 0.7 | 69.2k | 0.7 | 1.02x |
+| Writes, 4 clients | 65.5k txn/s | 1.1 | 63.3k | 1.3 | 51.2k | 0.7 | 1.23x |
+| Writes, 8 clients | 75.6k txn/s | 1.2 | 74.9k | 1.2 | 40.0k | 0.5 | 1.87x |
+| Mixed, 1 writer + 1 reader: reads / writes | 114k / 56.7k | 1.7 | 110k / 56.9k | 1.7 | 119k / 59.2k | 1.6 | 0.92x / 0.96x |
+| Mixed, 1 writer + 4 readers: reads / writes | 282k / 48.3k | 3.4 | 367k / 43.2k | 3.4 | 392k / 49.1k | 3.4 | 0.94x / 0.88x |
+| Mixed, 3 writers + 4 readers: reads / writes | 336k / 51.1k | 3.8 | 314k / 45.9k | 4.0 | 343k / 41.1k | 3.3 | 0.92x / 1.12x |
+
+What this says, on this machine:
+- **Concurrent acknowledged writers still win** (1.24x with 4 clients, 1.57x with 8, 1.27x with three writers beside four readers), by less than on the Mac. Why was not investigated.
+- **One writing thread and the reads run within about 4% to 12% of plain rusqlite** (0.88x to 0.97x for point reads at 1 to 8 threads, 0.96x for one writing client).
+- **The 1 writer + 4 readers read figure (0.59x) is an outlier.** The same scenario in the spinning section, run later in the same pass, gives 0.94x with spinning on and 0.92x with it off, and the figures for it vary far more between runs than the gap. Repeat it before drawing a conclusion.
+- Spinning off changes throughput by a few percent here and does not save CPU in these runs (1.3 cores against 1.1 for 4 clients), so there is no case here for turning it off.
+- Per-row acknowledged inserts run at about 67k txn/s on both sides here, against about 160k on the Mac: plain rusqlite is just as slow, so the difference is the machine's, not the crate's.
+
 ## Tests and benchmarks
 
 All tests live in `tests/`; every Rust file is an explicit `[[test]]` target (`autotests = false`).
