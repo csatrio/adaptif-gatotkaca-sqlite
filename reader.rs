@@ -544,10 +544,8 @@ impl GkSqliteReader {
             return Err(e);
         }
         let conn = &mut reader.conn;
-
         let result = f(conn);
-
-        // Invariant check: Reader must strictly be in autocommit mode after query
+        // BRANCH: `f` left a transaction open: the reader goes, which rolls it back
         if !conn.is_autocommit() {
             owned.reader = None;
             // `f`'s own error says more than the open transaction it led to.

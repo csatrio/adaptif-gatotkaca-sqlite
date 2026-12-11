@@ -350,7 +350,8 @@ impl<'a> GkAsyncSavepoint<'a> {
         }
     }
 
-    /// Nothing to undo when dropped: it did not open.
+    /// Nothing to undo when dropped: it did not open. (A method: a plain assignment, read only by `Drop`, is seen by
+    /// the compiler as never read.)
     fn never_opened(&mut self) {
         self.done = true;
     }

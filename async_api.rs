@@ -8,6 +8,7 @@
 use crate::{
     GkPanicError, GkParams, GkSqlText, GkSqliteDb, GkSqliteRowRecord, GkSqliteRows,
     GkSqliteWriteOutcome,
+    contain::contain,
     error::GkSqliteErrorEnum,
     read_pool::GkDbAsyncRead,
     reader,
@@ -406,11 +407,13 @@ impl GkSqliteDb {
                             .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
                             .unwrap_or("(not a string)");
                         log::error!("a pooled read panicked: {message}");
+                        // The payload is the application's: its drop may panic too, and must not cost the answer.
+                        contain(move || drop(panic));
                         Err(GkSqliteErrorEnum::Panic(GkPanicError::POOLED_READ))
                     });
                 // If it is the database's last handle, the database closes here. A panic in that (a hook's) does not
                 // cost the read its answer.
-                if catch_unwind(AssertUnwindSafe(|| drop(db))).is_err() {
+                if contain(move || drop(db)).is_none() {
                     log::error!("a read pool thread caught a panic after a read");
                 }
                 result
@@ -438,5 +441,55 @@ impl GkSqliteDb {
             ));
         }
         Ok(())
+    }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GkSqliteConfig;
+    use std::{panic::panic_any, task::Waker};
+
+    /// Runs a read at once, on the calling thread, and catches what escapes it as `GkReadPool`'s threads do.
+    struct GkInline;
+
+    impl GkDbAsyncRead for GkInline {
+        fn spawn_read<R: Send + 'static>(
+            &self,
+            read: impl FnOnce() -> R + Send + 'static,
+        ) -> impl Future<Output = Option<R>> + Send + 'static {
+            std::future::ready(catch_unwind(AssertUnwindSafe(read)).ok())
+        }
+    }
+
+    /// A panic payload that panics again when dropped.
+    struct GkPanicsOnDrop;
+
+    impl Drop for GkPanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("expected by the test: the payload's drop");
+        }
+    }
+
+    #[test]
+    fn a_pooled_read_whose_panic_payload_panics_when_dropped_still_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("payload.db");
+        let db = GkSqliteDb::open(path.to_str().unwrap(), GkSqliteConfig::default()).unwrap();
+        let read = db.read_on(&GkInline, |_| -> Result<(), GkSqliteErrorEnum> {
+            panic_any(GkPanicsOnDrop)
+        });
+        let answer = std::pin::pin!(read).poll(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            matches!(
+                answer,
+                Poll::Ready(Err(GkSqliteErrorEnum::Panic(GkPanicError::POOLED_READ)))
+            ),
+            "{answer:?}"
+        );
     }
 }

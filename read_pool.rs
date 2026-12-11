@@ -169,9 +169,10 @@ impl fmt::Debug for GkReadPool {
 
 impl Drop for GkReadPool {
     fn drop(&mut self) {
-        // Does nothing unless this holds the pool's owner. Every read was spawned mandatory, so the threads run what is queued, then exit; this waits for all of that.
-        // It does not wait when called on one of the pool's own threads (a read held the last owner of the pool),
-        // which cannot wait for itself: the threads finish and exit after this returns.
+        // Does nothing unless this holds the pool's owner. Every read was spawned mandatory, so the threads run what is
+        // queued, then exit; this waits for all of that. It does not wait when called on one of the pool's own threads
+        // (a read held the last owner of the pool), which cannot wait for itself: the threads finish and exit after this
+        // returns.
         self.pool.shutdown_timeout(Duration::MAX);
     }
 }
