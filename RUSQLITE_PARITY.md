@@ -93,10 +93,10 @@ Defects against the goals, not accepted differences.
 | 1 | `Timeout` at once, with no wait, if another connection committed meanwhile: after `SAVEPOINT` sent as SQL, or a `BEGIN` a closure runs on its own connection | Neither takes the write lock until it writes | Take the lock at an outermost `SAVEPOINT` |
 | 1 | `Timeout` when another process holds the file's lock longer than `busy_timeout` | The writer cannot serialize what it does not run | None possible beyond waiting longer |
 | 1 | Behind such a lock, queued writes time out one after another, each after its own wait | Each begins on its own | Fail what is queued together |
-| 2 | Reads are slower than `rusqlite` beside a busy writer: on a Linux desktop, 0.72x with four readers and one writer (point reads alone, 0.95x to 1.00x) | Not investigated | Profile before changing anything |
+| 2 | Reads are slower than `rusqlite` with four threads: on the Ryzen 5 7520U laptop, 0.70x with four readers beside one writer, and 0.83x for point reads alone (0.95x with one thread, 1.00x with eight). The Ryzen 5 4600G desktop showed 0.72x and 0.95x before 2026-12-11 | Not investigated | Profile before changing anything |
+| 2 | Three writers beside four busy readers write slower than `rusqlite`: 0.91x on the Ryzen 5 7520U laptop (0.74x to 1.01x across six runs), where four or eight writers alone are 1.17x and 1.54x. The Ryzen 5 4600G desktop showed 1.24x before 2026-12-11 | Not investigated | Profile before changing anything |
 
-The read figures, and the write figures in the [README](README.md#benchmarks) (1.20x with 4 clients, 1.52x with 8), were measured before the
-changes of 2026-12-11 and have not been rerun in full.
+The figures are those of the [README](README.md#benchmarks), measured on 2026-12-11 on a machine that was not quiet; measure on yours.
 
 ## Accepted by the owner
 

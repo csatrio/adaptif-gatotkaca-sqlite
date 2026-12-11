@@ -533,12 +533,78 @@ Small gaps that are noted rather than closed:
 
 ## Benchmarks
 
-> [!NOTE]
-> Every figure below was measured before the changes of 2026-12-11 (writes that lose a shared commit run again, transactions take the write lock at once, the writer queue grows instead of making a sender wait) and has not been rerun in full on these machines since. Treat them as the shape, and measure on your own hardware.
+All figures are `--release`, WAL and `synchronous=NORMAL` on both sides, the same 64 MB cache and 256 MB mmap on every connection. They show the shape, not guarantees: run them on your own hardware.
+
+### Current figures: Ryzen 5 7520U laptop (2026-12-11)
+
+Testing rig:
+- **CPU:** AMD Ryzen 5 7520U (Zen 2), 4 cores / 8 threads, up to 4.39 GHz, 4 MiB L3; `performance` governor.
+- **Memory:** 13 GiB.
+- **Storage:** WD PC SN740 NVMe SSD, ext4. The benchmark's temporary databases are under `/tmp`, on that disk, not tmpfs.
+- **OS and toolchain:** Linux Mint 22.3, kernel 7.0.0-44, rustc 1.100.0.
+- **Setup:** a laptop with an editor (VS Code) open; the 1-minute load average was 3 to 5 during the runs, so this is not a quiet machine. Each benchmark was run 3 times, alternating with the previous commit's build, and every figure is the median of the 3 runs. Within a run, the benchmark already takes the median of 3 for reads and writes; its mixed rows are a single 3-second measurement. Ratios are the median of each run's own ratio, so they compare the two sides under the same load.
+
+#### This crate vs plain `rusqlite`
+
+`cargo test --release --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`. The rusqlite baseline is the usual lock-free pattern, one connection per thread; neither side takes a lock. Ratio is this crate divided by rusqlite (above 1.0 means this crate is faster).
+
+| Scenario | This crate | rusqlite | Ratio |
+|---|---:|---:|---:|
+| Point reads, 1 thread | 270k reads/s | 285k | 0.95x |
+| Point reads, 4 threads | 1.06M | 1.25M | 0.83x |
+| Point reads, 8 threads | 1.94M | 1.92M | 1.00x |
+| Writes, 1 client, every insert committed and acknowledged | 63.1k txn/s | 64.6k | 0.97x |
+| Writes, 4 clients, each acknowledged (rusqlite connections busy-wait for the write lock) | 58.6k txn/s | 50.1k | **1.17x** |
+| Writes, 8 clients, each acknowledged (as above) | 62.2k txn/s | 46.5k | **1.54x** |
+| Mixed, 1 writer + 1 reader: reads / writes | 88.4k / 53.3k | 93.3k / 54.9k | 0.97x / 0.97x |
+| Mixed, 1 writer + 4 readers: reads / writes | 282k / 44.7k | 392k / 44.8k | **0.70x** / 0.97x |
+| Mixed, 3 writers + 4 readers: reads / writes | 385k / 35.8k | 250k / 39.6k | **1.54x** / **0.91x** |
+
+What this says, on this machine:
+- **Concurrent acknowledged writers win:** 1.17x with 4 clients and 1.54x with 8. The writer commits what queued up together; rusqlite's connections wait for one another in SQLite's busy handler. The 4-client figure is the least steady (1.17x to 1.54x across runs).
+- **One writing client matches plain rusqlite** (0.97x): with the writer idle, a plain `execute` runs on the calling thread.
+- **Three writers beside four readers are behind on writes** (0.91x; 0.74x to 1.01x across six runs of this and the previous commit) while their reads are well ahead (1.54x). See [RUSQLITE_PARITY.md](RUSQLITE_PARITY.md#where-the-code-misses-the-goals-today).
+- **Reads are behind with four threads** (0.83x alone, 0.70x beside one busy writer), and match with one or eight. Both are listed as goal misses in RUSQLITE_PARITY.md and have not been investigated.
+- Batching 1000 inserts per explicit transaction in rusqlite reaches about 1.48M inserts/s, but those inserts are not individually acknowledged: it is a ceiling, not a like-for-like comparison. Use `execute_many` or `transaction` for that pattern here.
+
+#### Spinning off
+
+The last section of the same benchmark runs the writing scenarios with spinning on (the default), with `GkSpinOptions::OFF`, and with rusqlite, beside the CPU cores each kept busy on average (process CPU time over wall time). Ratio is spinning off divided by rusqlite.
+
+| Scenario | Spinning on | cores | Spinning off | cores | rusqlite | cores | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Writes, 1 client | 48.1k txn/s | 0.6 | 46.4k | 0.6 | 51.6k | 0.5 | 1.01x |
+| Writes, 4 clients | 54.0k txn/s | 1.1 | 43.7k | 0.8 | 35.9k | 0.7 | 0.96x |
+| Writes, 8 clients | 62.1k txn/s | 1.2 | 47.9k | 0.9 | 38.7k | 0.7 | 1.24x |
+| Mixed, 1 writer + 1 reader: reads / writes | 89.3k / 50.4k | 1.6 | 124k / 47.0k | 1.5 | 153k / 45.6k | 1.5 | 0.94x / 0.96x |
+| Mixed, 1 writer + 4 readers: reads / writes | 322k / 42.2k | 3.1 | 376k / 40.8k | 3.1 | 532k / 41.4k | 3.1 | 0.70x / 0.98x |
+| Mixed, 3 writers + 4 readers: reads / writes | 388k / 39.7k | 3.3 | 360k / 34.3k | 3.2 | 262k / 42.3k | 3.1 | 1.38x / 0.80x |
+
+Spinning off costs concurrent writers here (8 clients: 47.9k against 62.1k txn/s) and saves about a quarter of a core; it changes little for one client. This section runs right after the first one, so the figures of the two do not compare with each other.
+
+#### Reads through a pool
+
+`cargo test --release --test sqlite_bench_read_pool -- --ignored --nocapture`: point reads through a `GkReadPool` of 4 threads (`query_row_on`), beside reads on the calling thread and plain rusqlite. "Pipelined" clients keep 32 reads in flight.
+
+| Clients | Pooled, one at a time | This thread | rusqlite | Pooled, pipelined |
+|---|---:|---:|---:|---:|
+| 1 | 94.5k reads/s | 294k | 315k | 536k |
+| 4 | 268k | 1.02M | 1.47M | 641k |
+| 8 | 367k | 2.16M | 2.45M | 519k |
+
+A read handed to a pool pays two thread hand-offs: it is for keeping a thread free, not for speed. Pipelined, the pool's 4 threads serve about 0.5M to 0.65M reads/s.
+
+#### Write path
+
+`cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` (best of its runs, 1 client then 4 clients): 69.0k and 66.7k txn/s.
+
+### Older measurements (before 2026-12-11)
+
+These were measured before the changes of 2026-12-11 (writes that lose a shared commit run again, transactions take the write lock at once, the writer queue grows instead of making a sender wait) and on machines not rerun since. They do not compare with the figures above.
 
 Measured with `--release` on one laptop (Apple M3, 8 logical CPUs, macOS) with only an editor open, each figure the median of 3 full runs (6 for the comparison with rusqlite), WAL and `synchronous=NORMAL` on both sides, the same 64 MB cache and 256 MB mmap on every connection, readers and writers alike. They show the shape, not guarantees: run them on your own hardware.
 
-### This crate vs plain `rusqlite`
+#### Apple M3 laptop: this crate vs plain `rusqlite`
 
 `cargo test --release --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`. The rusqlite baseline is the usual lock-free pattern, one connection per thread; neither side of the comparison takes a lock. Ratio is this crate divided by rusqlite (above 1.0 means this crate is faster).
 
@@ -562,7 +628,7 @@ What this says:
 - **Reads match plain rusqlite** (within about 4%), alone and beside busy writers: routing and classification cost almost nothing, and you get that without managing connections. Four readers beside one busy writer vary most from run to run on both sides (this crate 701k to 774k reads/s, rusqlite 638k to 855k).
 - Batching 1000 inserts per explicit transaction in rusqlite reaches about 3.0M inserts/s, but those inserts are not individually acknowledged; it is a ceiling, not a like-for-like comparison. Use `execute_many` or `transaction` for that pattern here.
 
-### Spinning off
+#### Apple M3 laptop: spinning off
 
 The last section of the same benchmark runs the writing scenarios with spinning on (the default), with `GkSpinOptions::OFF`, and with rusqlite, beside the CPU cores each kept busy on average (process CPU time over wall time, from `getrusage`). Same laptop and settings as above, medians of 6 full runs. Ratio is spinning off divided by rusqlite.
 
@@ -580,17 +646,17 @@ What this says, on this Mac:
 - **It saves CPU where writers wait on the writer thread:** four writing threads use 1.2 cores instead of 1.8 for the same throughput. In the mixed runs the busy readers dominate the CPU on every side.
 - **Group commit keeps its lead without spinning:** 1.87x and 2.69x rusqlite with 4 and 8 clients, using twice to three times rusqlite's CPU, which spends most of its time asleep in SQLite's busy handler.
 - The 4-reader read figures vary by more than the difference between the columns (single runs of this crate ranged from 586k to 820k reads/s, spinning on or off).
-- On Linux waking a thread costs far more (see [Linux](#linux), where waiting awake took one writing client from 31k to 231k txn/s before writes could run on the calling thread), so spinning off likely costs much more there: measure it before turning it off.
+- On Linux waking a thread costs far more (see [Linux VM](#linux-vm), where waiting awake took one writing client from 31k to 231k txn/s before writes could run on the calling thread), so spinning off likely costs much more there: measure it before turning it off.
 
-### Write path
+#### Apple M3 laptop: write path
 
 `cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` (1 client, then 4 clients): about 163k and 159k txn/s.
 
-### Linux
+#### Linux VM
 
 On Linux a sleeping thread takes longer to wake, so waiting awake matters more. In a Linux VM on the same laptop (8 CPUs, database on tmpfs), one client writing back to back went from 31k to 231k txn/s, and statements inside a session or a SQL transaction from 36k to 700k/s. Measure on your own hardware.
 
-### Linux desktop (this crate vs plain `rusqlite`)
+#### Linux desktop, Ryzen 5 4600G: this crate vs plain `rusqlite`
 
 The same benchmark, `cargo test --release --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`, on a second machine. The figures above are from the Mac and do not compare with these.
 
