@@ -78,10 +78,8 @@ sql_words!(
         "pragma_table_xinfo",
     ]
 );
-sql_words!(CONNECTION_FUNCTION_WORDS = ["changes", "last_insert_rowid", "total_changes"]);
-
-/// SQL functions that report on the connection running them: a reader has never written, so they go to the writer.
-const CONNECTION_FUNCTIONS: [&str; 3] = ["changes", "last_insert_rowid", "total_changes"];
+// SQL functions that report on the connection running them: a reader has never written, so they go to the writer.
+sql_words!(CONNECTION_FUNCTIONS = ["changes", "last_insert_rowid", "total_changes"]);
 
 /// The first keyword of a statement, as far as the router cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,8 +381,9 @@ fn explains_a_pragma(sql: &str) -> bool {
 /// Whether the statement calls a function that reports on the connection running it. The word search rules most
 /// statements out in one pass; the call is then looked for.
 fn calls_a_connection_function(sql: &str) -> bool {
-    CONNECTION_FUNCTION_WORDS.in_text(sql)
+    CONNECTION_FUNCTIONS.in_text(sql)
         && CONNECTION_FUNCTIONS
+            .words()
             .iter()
             .any(|name| calls_function(sql, name))
 }

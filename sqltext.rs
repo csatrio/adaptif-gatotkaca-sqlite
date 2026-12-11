@@ -70,7 +70,7 @@ impl GkSqlText {
 
     #[inline]
     pub fn as_str(&self) -> &str {
-        // BRANCH: static or shared storage
+        // BRANCH: static, owned or shared storage
         match self {
             Self::Static(s) => s,
             Self::Owned(s) => s,

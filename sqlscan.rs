@@ -155,6 +155,11 @@ impl GkSqlWords {
         Self { words, finders }
     }
 
+    /// The words, in lowercase.
+    pub(crate) fn words(&self) -> &'static [&'static str] {
+        self.words
+    }
+
     /// Whether one of the words is in `sql` as a whole word, strings and comments included.
     pub(crate) fn in_text(&self, sql: &str) -> bool {
         if sql.len() >= SHORT_TEXT

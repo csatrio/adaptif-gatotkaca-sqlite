@@ -101,6 +101,24 @@ impl From<f32> for GkSqliteValue {
     }
 }
 
+impl From<&str> for GkSqliteValue {
+    fn from(v: &str) -> Self {
+        Self::Text(GkCompactStr::new(v))
+    }
+}
+
+impl From<String> for GkSqliteValue {
+    fn from(v: String) -> Self {
+        Self::Text(GkCompactStr::new(v))
+    }
+}
+
+impl From<GkCompactStr> for GkSqliteValue {
+    fn from(v: GkCompactStr) -> Self {
+        Self::Text(v)
+    }
+}
+
 impl From<&String> for GkSqliteValue {
     fn from(v: &String) -> Self {
         Self::Text(GkCompactStr::new(v))
@@ -131,9 +149,27 @@ impl<const N: usize> From<&[u8; N]> for GkSqliteValue {
     }
 }
 
+impl From<Vec<u8>> for GkSqliteValue {
+    fn from(v: Vec<u8>) -> Self {
+        Self::Blob(SmallVec::from_vec(v))
+    }
+}
+
+impl From<SmallVec<[u8; 24]>> for GkSqliteValue {
+    fn from(v: SmallVec<[u8; 24]>) -> Self {
+        Self::Blob(v)
+    }
+}
+
 impl From<Null> for GkSqliteValue {
     fn from(_: Null) -> Self {
         Self::Null
+    }
+}
+
+impl<T: Into<GkSqliteValue>> From<Option<T>> for GkSqliteValue {
+    fn from(v: Option<T>) -> Self {
+        v.map_or(Self::Null, Into::into)
     }
 }
 
@@ -189,42 +225,6 @@ impl GkSqliteValue {
         let read = read_back(&scratch, value);
         let _ = SCRATCH.try_with(|slot| slot.set(Some(scratch)));
         read
-    }
-}
-
-impl From<&str> for GkSqliteValue {
-    fn from(v: &str) -> Self {
-        Self::Text(GkCompactStr::new(v))
-    }
-}
-
-impl From<String> for GkSqliteValue {
-    fn from(v: String) -> Self {
-        Self::Text(GkCompactStr::new(v))
-    }
-}
-
-impl From<GkCompactStr> for GkSqliteValue {
-    fn from(v: GkCompactStr) -> Self {
-        Self::Text(v)
-    }
-}
-
-impl From<Vec<u8>> for GkSqliteValue {
-    fn from(v: Vec<u8>) -> Self {
-        Self::Blob(SmallVec::from_vec(v))
-    }
-}
-
-impl From<SmallVec<[u8; 24]>> for GkSqliteValue {
-    fn from(v: SmallVec<[u8; 24]>) -> Self {
-        Self::Blob(v)
-    }
-}
-
-impl<T: Into<GkSqliteValue>> From<Option<T>> for GkSqliteValue {
-    fn from(v: Option<T>) -> Self {
-        v.map_or(Self::Null, Into::into)
     }
 }
 

@@ -3,18 +3,16 @@
 // ============================================================================
 
 use crate::{
+    contain::contain,
     erased::erased_closure,
     error::{GkPanicError, GkSqliteErrorEnum},
     pragma::{GkLockingMode, GkSqlitePragmas},
+    queue::DEFAULT_WRITER_QUEUE_CAPACITY,
     thread_options::GkThreadOptions,
 };
 use adaptif_gatotkaca_threadpool::GkArc;
 use rusqlite::Connection;
-use std::{
-    fmt,
-    panic::{AssertUnwindSafe, catch_unwind},
-    time::Duration,
-};
+use std::{fmt, time::Duration};
 
 // ============================================================================
 // Memory Budget Definition
@@ -64,8 +62,7 @@ impl GkMemoryBudget {
     /// database gets 4 MB, a 5 MB one 8 MB, so the whole file fits and no more is reserved. The page cache is a quarter
     /// of the map, at most `max_cache_kib` (by default [`MAX_SIZED_CACHE_KIB`](Self::MAX_SIZED_CACHE_KIB), set with
     /// [`GkSqliteConfigBuilder::max_auto_cache_kib`]; it also caps the cache of a database with no file). It is sized
-    /// once, when the database
-    /// opens: one that grows much keeps what it had until it is opened again, or until
+    /// once, when the database opens: one that grows much keeps what it had until it is opened again, or until
     /// [`GkSqliteDb::set_memory`](crate::GkSqliteDb::set_memory). (SQLite caps the map at its own limit, about 2 GB.)
     pub fn sized_for(file_len: Option<u64>, max_cache_kib: i64) -> Self {
         const MB: u64 = 1 << 20;
@@ -213,10 +210,11 @@ impl GkConnectionOptions {
         conn.busy_timeout(self.busy_timeout)?;
         self.pragmas.apply(conn)?;
         conn.set_prepared_statement_cache_capacity(crate::writer::STATEMENT_CACHE_CAPACITY);
-        // BRANCH: user hook registered
+        // BRANCH: user hook registered. It is the application's code, and runs on the writer thread for the writer:
+        // contained, its panic payload included.
         if let Some(hook) = &self.hook {
-            catch_unwind(AssertUnwindSafe(|| hook.call(conn, self.role)))
-                .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::CONNECTION_HOOK))??;
+            contain(|| hook.call(conn, self.role))
+                .ok_or(GkSqliteErrorEnum::Panic(GkPanicError::CONNECTION_HOOK))??;
         }
         Ok(())
     }
@@ -306,10 +304,10 @@ pub struct GkSqliteConfig {
     /// never shares one.
     ///
     /// Off, every write has a transaction of its own, committed before the next begins, and none is ever run twice.
-    /// The price is one `COMMIT`, and with `synchronous`
-    /// above `NORMAL` one sync, per write: under many concurrent writers, expect throughput to fall toward that of
-    /// writes run one at a time. A lone write in autocommit mode is unaffected: it never shared a transaction.
-    /// [`GkSqliteDb::set_autobatch`](crate::GkSqliteDb::set_autobatch) changes it at run time.
+    /// The price is one `COMMIT`, and with `synchronous` above `NORMAL` one sync, per write: under many concurrent
+    /// writers, expect throughput to fall toward that of writes run one at a time. A lone write in autocommit mode is
+    /// unaffected: it never shared a transaction. [`GkSqliteDb::set_autobatch`](crate::GkSqliteDb::set_autobatch)
+    /// changes it at run time.
     pub autobatch: bool,
 }
 
@@ -318,7 +316,7 @@ impl Default for GkSqliteConfig {
         Self {
             busy_timeout: Duration::from_secs(5),
             idle_transaction_timeout: Some(Duration::from_secs(15)),
-            writer_queue_size: 1024,
+            writer_queue_size: DEFAULT_WRITER_QUEUE_CAPACITY,
             autocommit_mode: true,
             autobatch: true,
             writer_pragmas: GkSqlitePragmas::writer_default(),
@@ -556,5 +554,46 @@ impl GkSqliteConfigBuilder {
     pub fn build(self) -> Result<GkSqliteConfig, GkSqliteErrorEnum> {
         self.config.validate()?;
         Ok(self.config)
+    }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    /// A panic payload whose own `Drop` panics.
+    struct GkPanicsWhenDropped;
+
+    impl Drop for GkPanicsWhenDropped {
+        fn drop(&mut self) {
+            panic!("expected by the test: the payload's drop");
+        }
+    }
+
+    #[test]
+    fn a_hook_whose_panic_payload_panics_when_dropped_is_still_a_hook_panic() {
+        let options = GkConnectionOptions {
+            pragmas: GkSqlitePragmas::none(),
+            busy_timeout: Duration::from_secs(1),
+            hook: Some(GkConnectionHook::new(|_, _| {
+                std::panic::panic_any(GkPanicsWhenDropped)
+            })),
+            role: GkConnectionRole::Writer,
+        };
+        let conn = Connection::open_in_memory().unwrap();
+        // The hook runs on the writer thread when it opens: nothing of the panic may get past `initialise`.
+        let result = catch_unwind(AssertUnwindSafe(|| options.initialise(&conn)));
+        assert!(
+            matches!(
+                result,
+                Ok(Err(GkSqliteErrorEnum::Panic(GkPanicError::CONNECTION_HOOK)))
+            ),
+            "{result:?}"
+        );
     }
 }

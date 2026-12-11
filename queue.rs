@@ -6,7 +6,8 @@
 //! # Senders
 //!
 //! The gatotkaca channel wants one `GkSender` per producing thread (a slab of `capacity` nodes each; with the
-//! crate's 248-byte `GkSqliteMsg` that is about 261 KiB at the default capacity of 1024). [`GkWriterTx`] hides that behind a thread-local map keyed by the queue id:
+//! crate's 248-byte `GkSqliteMsg` that is about 261 KiB at the default capacity of 1024). [`GkWriterTx`] hides that
+//! behind a thread-local map keyed by the queue id:
 //!
 //! - the first `send` from a thread allocates that thread's sender (the only allocation on the send path, once per
 //!   thread and queue); every later `send` is a hash lookup in the thread-local map and the channel's own push;
@@ -282,8 +283,9 @@ impl GkTlsSender {
     }
 
     /// Gives back the chunks a burst grew the sender into, once the burst is over: at once when nothing is queued,
-    /// else after as many uses as the sender holds nodes, so that the walk of its nodes costs one step per use. Whether
-    /// the sender still holds more than its slab. `sending` is 1 when called for a send, which counts as queued already.
+    /// else after as many uses as the sender holds nodes, so that the walk of its nodes costs one step per use.
+    /// `sending` is 1 when called for a send, which counts as queued already. Returns whether the sender still holds
+    /// more than its slab.
     fn trim(&mut self, sending: usize) -> bool {
         // BRANCH: not grown, the usual case
         if !self.grown() {
@@ -398,8 +400,7 @@ fn send_slot<T: Send + 'static>(sender: &mut GkSender<Option<T>>, slot: &mut Opt
     }
 }
 
-/// First send of this thread to this queue: create the sender, send. `false` when no sender could
-/// be created.
+/// First send of this thread to this queue: create the sender, send. `false` when no sender could be created.
 #[cold]
 #[inline(never)]
 fn create_and_send<T: Send + 'static>(

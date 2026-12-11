@@ -4,6 +4,7 @@
 
 use crate::counter::GkCompactStr;
 use crate::error::GkSqliteErrorEnum;
+use crate::sqlscan::is_plain_identifier;
 use rusqlite::Connection;
 use std::fmt;
 
@@ -512,17 +513,7 @@ impl GkSqlitePragmas {
 
 /// `[A-Za-z_][A-Za-z0-9_]*`, 1..=64 bytes.
 fn valid_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    // BRANCH: length bound and first character
-    if bytes.is_empty() || bytes.len() > MAX_TOKEN_LEN {
-        return false;
-    }
-    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    name.len() <= MAX_TOKEN_LEN && is_plain_identifier(name)
 }
 
 /// `[A-Za-z0-9_.-]+`, 1..=64 bytes.
