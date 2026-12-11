@@ -274,7 +274,8 @@ pub struct GkSqliteConfig {
     /// A transaction or session unused this long is rolled back (default: 15 s). While one is open every other write
     /// waits. `None` leaves it open until it is ended, and waiting callers to their `Timeout`.
     pub idle_transaction_timeout: Option<Duration>,
-    /// Capacity of the writer queue (per producing thread).
+    /// Messages each producing thread's share of the writer queue holds before it grows for a burst (and shrinks back
+    /// after it). Not a bound: a send never waits for the writer.
     pub writer_queue_size: usize,
     /// The most page cache, in KiB, [`GkMemorySizing::Auto`] gives one connection (default: 65 536, 64 MB). From 1 to
     /// `i32::MAX`; `i32::MAX` leaves the cache a quarter of the map however large. A fixed budget is not capped.

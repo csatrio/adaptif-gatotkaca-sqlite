@@ -10,10 +10,10 @@ A high-performance, zero-contention, lock-free SQLite read/write routing engine 
 
 Callers see a unified connection-like handle (`GkSqliteDb`) with two APIs, a synchronous one and a poll-based asynchronous one. Queries and statements are automatically classified and routed:
 - **Reads** execute lock-free on thread-local read-only connections with zero channel hops and zero thread contention.
-- **Writes** route through a bounded queue (the gatotkaca Treiber channel) to a single dedicated writer thread.
+- **Writes** use one writer connection. They route through a queue (the gatotkaca Treiber channel) to a single dedicated writer thread, which commits what queued up together; a plain `execute` runs on the calling thread instead while the writer has nothing to do (see below).
 - **Async reads and writes** (`execute_async`, `query_*_async`, `read`) return runtime-agnostic futures. A write future waits for the writer thread; a read runs on the calling thread and its future is already complete.
 - **One thread of its own**: the writer. The crate starts no other thread unless you make a `GkReadPool`, and needs no async runtime.
-- **Transactions** (`db.transaction(...)`) execute directly on the writer thread inside savepoints, enabling uncommitted read-your-own-writes isolation within the transaction.
+- **Transactions** (`db.transaction(...)`) execute directly on the writer thread, in a transaction of their own (`BEGIN IMMEDIATE` and a real `COMMIT`; a savepoint inside your own `BEGIN`), and read their own uncommitted writes.
 
 ---
 
@@ -59,7 +59,7 @@ adaptif-gatotkaca-sqlite = "0.4"
 
 SQLite is bundled (`rusqlite` with the `bundled` feature), so no system library is needed. The minimum Rust version is 1.93.
 
-The `rusqlite` dependency has no upper bound (`>=0.44`): the crate builds against the latest release, which it re-exports as `adaptif_gatotkaca_sqlite::rusqlite`. A breaking `rusqlite` release can therefore break your build until this crate catches up; your `Cargo.lock` keeps the version you have until you update it.
+The `rusqlite` dependency has no upper bound (`>=0.44`): the crate builds against the latest release, which it re-exports as `adaptif_gatotkaca_sqlite::rusqlite`. A breaking `rusqlite` release can therefore break your build until this crate catches up; your `Cargo.lock` keeps the version you have until you update it. The re-export, and rusqlite's types in this crate's signatures (`ToSql`, `Row`, `rusqlite::Error`, ...), change with rusqlite: they are not part of this crate's compatibility promise, and its version does not change for them.
 
 ### Basic Usage
 
@@ -267,7 +267,7 @@ Where each runs, since there are several connections:
 | | `table_exists`, `column_exists` | this thread's reader, then the writer's temporary and attached databases (see `committed_schema_only` below) |
 | | `get_interrupt_handle` | the writer's statement in progress (it may be a batch of several callers' writes) |
 | Every connection | `busy_timeout`, `busy_handler`, `set_prepared_statement_cache_capacity`, `flush_prepared_statement_cache`, `set_db_config`, `set_limit` (`limits`), `create_scalar_function`, `create_aggregate_function`, `remove_function` (`functions`), `create_window_function` (`window`), `create_collation`, `collation_needed`, `remove_collation` (`collation`), `load_extension` (`load_extension`), `trace_v2` (`trace`), `progress_handler`, `authorizer` (`hooks`) | the writer at once, each reader before its next use |
-| Writer hooks | `commit_hook`, `rollback_hook`, `update_hook`, `wal_hook` (`hooks`), `preupdate_hook` (`preupdate_hook`) | the writer; a commit carries a batch of writes, which a commit hook that says no fails together |
+| Writer hooks | `commit_hook`, `rollback_hook`, `update_hook`, `wal_hook` (`hooks`), `preupdate_hook` (`preupdate_hook`) | the writer; a commit carries a batch of writes. When a commit hook says no, each write of the batch runs again in a commit of its own, about which the hook is asked again |
 | Backup | `backup` (`backup`) | this thread's reader: what is committed |
 | | `restore` (`backup`) | the writer, outside any transaction |
 | Blob | `blob_read`, `blob_write` (`blob`): `blob_open` with a closure | a reader; a transaction on the writer |
@@ -280,7 +280,7 @@ What differs:
 - **A callback set on every connection is cloned for each**, so it must be `Clone + Send + Sync` (rusqlite's need only `Send`). A closure that captures nothing, or only `Clone` data, is. Hooks set on the writer alone need only `Send`.
 - **`apply_to_connections(|conn, role| ..)`** applies anything else rusqlite sets per connection (a virtual table module of `vtab`, `csvtab`, `array` or `series`, a setting this crate does not wrap) to every connection, as `on_connection_open` does at open. On the writer it runs at once, even inside an open transaction, so it must change settings only. A failure on a reader is that reader's next error. `apply_to_connections_keyed` replaces the earlier setting of its key and keeps its place: a reader opened later applies it before everything registered since, so it must not depend on any of that (a function registered after the key's first use, say), or every new reader fails.
 - **`writer_connection(|conn| ..)`** runs a closure on the writer outside any transaction but the calling thread's own, for the rest of `&mut Connection`.
-- **Transaction guards** are the calling thread's own transaction, as rusqlite's are its connection's: `unchecked_transaction` sends `BEGIN DEFERRED`, the thread's other calls on the database join it, writes of other threads wait for it, and ending or dropping it does what rusqlite does, errors included. Their methods are `execute`, `execute_batch`, `execute_insert`, `query_row`, `query_map`, `query_records`, `query_one`, `savepoint`, `commit`, `rollback`, `finish` and the drop behavior. A guard stays on its thread (it is not `Send`); async code uses `transaction_async`.
+- **Transaction guards** are the calling thread's own transaction, as rusqlite's are its connection's: `unchecked_transaction` asks for `BEGIN DEFERRED`, as rusqlite's does, but the write lock is taken at once (`IMMEDIATE`), so that no caller gets `SQLITE_BUSY` later; the thread's other calls on the database join it, writes of other threads wait for it, and ending or dropping it does what rusqlite does, errors included. Their methods are `execute`, `execute_batch`, `execute_insert`, `query_row`, `query_map`, `query_records`, `query_one`, `savepoint`, `commit`, `rollback`, `finish` and the drop behavior. A guard stays on its thread (it is not `Send`); async code uses `transaction_async`.
 - **`last_insert_rowid` and `changes`** are per thread: what the writer connection reported after the calling thread's last synchronous write, through `execute`, `execute_batch`, `execute_many`, a `query_*` call that writes (`INSERT ... RETURNING`), a `transaction` closure (its last statement's rows) or a session. `BEGIN`, `COMMIT` and the like leave them as they were. The `*_async` methods are not counted.
 
 ### Checklist when adding it to a project
@@ -325,7 +325,7 @@ Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`. `open`
 | `idle_transaction_timeout` | 15 s | A transaction opened with `BEGIN` or `SAVEPOINT`, or a session, unused this long (from the end of its last statement) is rolled back; its thread then gets `TransactionAborted`, and a session's id is no longer valid. Every other write waits for it, so keep it short. More than 0, at most `i32::MAX` ms; `None` turns it off. |
 | `autocommit_mode` | `true` | Group-commit each drained batch (`false`: a batch also ends after 5 ms, and writes never run on the calling thread). |
 | `autobatch` | `true` | Whether the writes of different callers may share one transaction. `false` gives every write a transaction of its own: no caller's failure decides another's outcome, at the cost of one commit per write. See [Batching](#batching-autobatch). `db.set_autobatch(bool)` changes it at run time. |
-| `writer_queue_size` | 1024 | The writer queue is `GkTreiberChannel` from `adaptif-gatotkaca-utils`: one sender per producing thread (created on its first write), FIFO per producer. The size is a bound **per producing thread** (about 261 KiB of preallocated slab per thread at 1024 messages (`GkSqliteMsg` is 248 bytes); lower it for many producer threads). |
+| `writer_queue_size` | 1024 | The writer queue is `GkTreiberChannel` from `adaptif-gatotkaca-utils`: one sender per producing thread (created on its first write), FIFO per producer. The size is the slab **of each producing thread** (about 261 KiB, preallocated, at 1024 messages; `GkSqliteMsg` is 248 bytes; lower it for many producer threads). It is not a bound: a send never waits for the writer. A thread that has more messages queued grows by a chunk of the same size, and gives the chunks back at its first send or read once they are all taken (under steady load, after a number of calls). |
 | `writer_pragmas` | WAL, `synchronous=NORMAL` | `GkSqlitePragmas`: typed `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint`, `journal_size_limit`, `foreign_keys`, `locking_mode`, `query_only`, plus validated `extra` name/value pairs. Values are validated because `PRAGMA` text cannot bind parameters. |
 | `reader_pragmas` | `query_only` | `GkSqlitePragmas::reader_low_memory()` for small footprints. |
 | `reader_memory`, `writer_memory` | `GkMemorySizing::Auto` | The memory map and page cache: sized from the database file (mmap the file's size rounded up to a power of two MB, cache a quarter of it, at most `max_auto_cache_kib`, 64 MB by default), or 8 MB / 2 MB with no file; or a fixed `GkMemoryBudget`. Builder: `memory`, `reader_memory`, `writer_memory`. See [Memory](#memory-mmap-and-page-cache). |
@@ -371,7 +371,7 @@ The writer commits the writes waiting in its queue together: one transaction, on
 
 **With batching on**, writes in one batch share a fate:
 
-- Each caller is answered as on a connection of its own. A write that fails (a constraint, say) is undone alone, through a savepoint, and the others are kept. When a failure loses the shared transaction (`INSERT OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk) or the `COMMIT` fails (a deferred foreign key), the writes that did not cause it are run again, each in a transaction of its own: a function such as `random()` is evaluated again for them. A write you sent is never run again once it is committed, or once it has failed on its own.
+- Each caller is answered as on a connection of its own. A write that fails (a constraint, say) is undone alone, through a savepoint, and the others are kept. When a failure loses the shared transaction (`INSERT OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk) or the `COMMIT` fails (a deferred foreign key, a commit hook that says no), the writes that did not cause it are run again, each in a transaction of its own: a function such as `random()` is evaluated again for them. A write you sent is never run again once it is committed, or once it has failed on its own.
 - A `transaction` closure has a transaction of its own and never shares a commit, so what it does with its transaction decides nobody else's outcome.
 
 **With batching off** (`GkSqliteConfig::builder().autobatch(false)`, or `db.set_autobatch(false)`), every write has a transaction of its own, committed before the next one begins:
@@ -400,7 +400,7 @@ adaptif-gatotkaca-sqlite = { version = "0.4", features = ["hooks"] }
 
 `preupdate_hook`, `session` and `modern-full` turn it on too. `db.commit_hook`, `db.rollback_hook`, `db.update_hook` and `db.wal_hook` register on the writer connection, and `db.authorizer` on every connection; `None` removes a hook. They are rusqlite's hooks, with what follows from one writer serving every caller:
 
-- A commit may carry the writes of many callers: your `commit_hook` is asked once for it, and returning `true` rolls all of them back.
+- A commit may carry the writes of many callers: your `commit_hook` is asked once for it. Returning `true` rolls that commit back; each of its writes then runs again in a commit of its own, and the hook is asked about each (see [Batching](#batching-autobatch)).
 - An error your `wal_hook` returns is logged and not given to the writers: SQLite runs the hook after the commit.
 - The writer commits, rolls back and sets savepoints of its own, which your hooks and authorizer see.
 
@@ -425,7 +425,7 @@ Methods:
 What happens where:
 
 - **A read runs when you call the method**, on the calling thread, and the future you get back is complete. The closure may borrow from the caller. There is no handoff, so a long read blocks the caller: on an async runtime, wrap it in the runtime's own blocking call.
-- **A write is sent to the writer thread when you call the method.** Dropping the future does not cancel it. `await` it before a read that must see it: an acknowledged write is already committed.
+- **A write is sent to the writer thread when you call the method**, without waiting, however many are queued: the calling thread's share of the writer queue grows for a burst (see `writer_queue_size`), so that its writes stay in the order it sent them. Dropping the future does not cancel it. `await` it before a read that must see it: an acknowledged write is already committed.
 
 Reader connections are thread-local and opened on a thread's first read, so every thread that reads owns one.
 
@@ -458,7 +458,7 @@ let n: i64 = db.query_row_on(&reads, "SELECT COUNT(*) FROM users", (), |r| r.get
 
 ### Transactions in async code
 
-`transaction_async()` (`BEGIN DEFERRED`) and `transaction_async_with_behavior(behavior)` return a future of a `GkAsyncTransaction`: a session, as the guards of the sync API are, whose methods return futures instead of blocking. It owns a handle to its database and belongs to no thread: it is `Send + 'static`, so a task holds it across `.await` and moves between workers with it.
+`transaction_async()` (rusqlite's default, `DEFERRED`; the write lock is still taken at once, as for every transaction here) and `transaction_async_with_behavior(behavior)` return a future of a `GkAsyncTransaction`: a session, as the guards of the sync API are, whose methods return futures instead of blocking. It owns a handle to its database and belongs to no thread: it is `Send + 'static`, so a task holds it across `.await` and moves between workers with it.
 
 ```rust
 let mut txn = db.transaction_async().await?;
@@ -499,7 +499,7 @@ txn.commit().await?;
 | `InvalidInput(&str)` | bad input, such as an invalid config |
 | `JournalModeRefused { kept, requested }` | SQLite would not set the asked journal mode at open and kept `kept`: WAL on an in-memory database or a filesystem without shared memory. The message says why and what to set; see [In-memory databases cannot use WAL](#in-memory-databases-cannot-use-wal) |
 
-A write error is final for that statement: the crate does not retry it, and neither should your code. The reader path never retries on its own either. Reads have no side effects, so you can retry them yourself if you want.
+A write error is final for that statement: the crate does not retry it, and neither should your code. The one re-run is of writes that did nothing wrong: when another write of the same batch loses the shared commit, they run again, each alone, and only when they are certainly not committed (see [Batching](#batching-autobatch)). The reader path never retries on its own. Reads have no side effects, so you can retry them yourself if you want.
 
 ---
 
@@ -528,9 +528,11 @@ Small gaps that are noted rather than closed:
 - `backup` and `serialize` refuse the `temp` schema: each connection has its own.
 - Inside your own `BEGIN`, a batch that ends it and begins another (`execute_batch("COMMIT; BEGIN; ...")`) and then has SQLite roll the new one back returns the error, but your thread is not marked as having lost a transaction: what it sends next commits on its own, as on a plain connection.
 - A write with `RETURNING` through `query_*` whose returned value cannot be read (text that is not UTF-8) returns that error, although the write was made.
-- A full writer queue makes a send wait. Inside `gk_forbid_blocking` that is a panic, also for the async methods.
 
 ## Benchmarks
+
+> [!NOTE]
+> Every figure below was measured before the changes of 2026-12-11 (writes that lose a shared commit run again, transactions take the write lock at once, the writer queue grows instead of making a sender wait) and has not been rerun in full on these machines since. Treat them as the shape, and measure on your own hardware.
 
 Measured with `--release` on one laptop (Apple M3, 8 logical CPUs, macOS) with only an editor open, each figure the median of 3 full runs (6 for the comparison with rusqlite), WAL and `synchronous=NORMAL` on both sides, the same 64 MB cache and 256 MB mmap on every connection, readers and writers alike. They show the shape, not guarantees: run them on your own hardware.
 

@@ -370,8 +370,9 @@ impl GkSqliteDb {
         self.begin_session_with_behavior(rusqlite::TransactionBehavior::Immediate)
     }
 
-    /// [`begin_session`](Self::begin_session) with the `BEGIN` of `behavior`. The writer is the only connection that
-    /// writes, so the three differ only in when its write lock is taken: `Deferred` at the first write.
+    /// [`begin_session`](Self::begin_session) with the `BEGIN` of `behavior`. The write lock is taken at once for
+    /// `Deferred` too (`BEGIN IMMEDIATE`), so that no caller is handed `SQLITE_BUSY` later; `Exclusive` sends
+    /// `BEGIN EXCLUSIVE`.
     pub fn begin_session_with_behavior(
         &self,
         behavior: rusqlite::TransactionBehavior,

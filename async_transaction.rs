@@ -296,7 +296,7 @@ impl std::fmt::Debug for GkAsyncTransaction {
 
 impl Drop for GkAsyncTransaction {
     fn drop(&mut self) {
-        // A full queue makes the send wait: a destructor must not panic over that.
+        // A send waits only when the memory has no room for the queue to grow: a destructor must not panic over that.
         gk_allow_blocking(|| {
             if !self.done {
                 self.session.end_unanswered();
@@ -579,7 +579,7 @@ impl Future for GkBeginFuture {
 
 impl Drop for GkBeginFuture {
     fn drop(&mut self) {
-        // A full queue makes the send wait: a destructor must not panic over that.
+        // A send waits only when the memory has no room for the queue to grow: a destructor must not panic over that.
         gk_allow_blocking(|| {
             // BRANCH: dropped unanswered, and the writer had already begun the session: it is rolled back
             if let GkBeginState::Sent(_, ticket) = &self.state
@@ -607,7 +607,8 @@ const NOT_IN_A_GKARC: GkSqliteErrorEnum = GkSqliteErrorEnum::InvalidInput(
 );
 
 impl GkSqliteDb {
-    /// Begins a transaction for async code, `BEGIN DEFERRED` as [`unchecked_transaction`](Self::unchecked_transaction):
+    /// Begins a transaction for async code, `DEFERRED` as [`unchecked_transaction`](Self::unchecked_transaction), which
+    /// takes the write lock at once all the same:
     /// a future of a [`GkAsyncTransaction`], which may be held across `.await` and moved between threads.
     ///
     /// It waits, without blocking, for a transaction another caller holds, up to `busy_timeout`. It belongs to no

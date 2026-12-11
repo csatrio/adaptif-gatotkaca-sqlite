@@ -1,17 +1,17 @@
 # Parity with rusqlite: transactions and commits
 
-**ORDER OF PRIORITY: 1. THE ULTIMATE GOALS. 2. RUSQLITE PARITY. WHERE THEY CONFLICT, THE GOAL WINS.**
-
 **THE ULTIMATE GOALS (NON-NEGOTIABLE):**
 
 1. **NO CALLER SHALL SEE `SQLITE_BUSY` ("DATABASE IS LOCKED"), IN ANY CONDITION. THIS IS WHY THERE IS A WRITER THREAD.**
-2. **THROUGHPUT OF READS AND WRITES UNDER MULTITHREADING SHALL BE SIGNIFICANTLY BETTER, BECAUSE THE WRITES ARE
-   SERIALIZED.**
+2. **THROUGHPUT OF WRITES UNDER MULTITHREADING SHALL BE SIGNIFICANTLY BETTER, BECAUSE THE WRITES ARE SERIALIZED.
+   READS SHALL BE NO SLOWER THAN PLAIN RUSQLITE.**
 3. **NO PANIC, IN ANY CASE, SHALL EVER KILL THE LONE WRITER `std::thread`.**
 
-The owner has decided how they rank against each other: correctness of the data comes before all three; a wait that has
-to end, ends in `Timeout`; an idle transaction is rolled back; goal 1 beats goal 2; and a `transaction` closure has a
-commit of its own.
+**ORDER OF PRIORITY (the same as in `AGENTS.md`; the higher wins): 1. CORRECTNESS OF THE DATA. 2. NO LEAKS. 3. GOAL 3.
+4. GOAL 1. 5. GOAL 2. 6. RUSQLITE PARITY.**
+
+The owner has also decided: a wait that has to end, ends in `Timeout`; an idle transaction is rolled back; and a
+`transaction` closure has a commit of its own.
 
 Within the goals, the crate does what `rusqlite` does, as a program with one connection per caller would see it: what a
 call returns and what ends up in the table. Every difference is listed here, with its reason.
@@ -79,7 +79,8 @@ Inside your own `BEGIN` the closure is rusqlite's `savepoint()`, and ends and fa
 | `transaction()`, `unchecked_transaction()` and `BEGIN` take no lock until needed (`DEFERRED`) | They take the write lock at once (`IMMEDIATE`), also when `DEFERRED` is asked for; so does a savepoint guard with no transaction around it | 1 |
 | A transaction stays open until it is ended | One idle for `idle_transaction_timeout` (15 s; `None` turns it off) is rolled back, and its owner gets `TransactionAborted` until it sends `ROLLBACK`, `COMMIT`, `RELEASE` or `BEGIN` | 1 |
 | `execute_batch` without `BEGIN` commits statement by statement | The batch is one transaction, kept whole or not at all | 2 |
-| A commit hook is asked once for each write | Once for each commit, which may carry many writes; `true` rolls all back. `autobatch(false)` gives one per write | 2 |
+| A commit hook is asked once for each write | Once for each commit, which may carry many writes. `true` rolls that commit back, and then each of its writes runs again in a commit of its own, about which the hook is asked again. `autobatch(false)` gives one per write from the start | 2 |
+| Each `execute` without `BEGIN` commits on its own | Writes queued together share one commit | 2 |
 | A `wal_hook`'s error is the `COMMIT`'s | It is logged: many callers would be told that committed writes failed. A hook set on the `Connection` itself keeps rusqlite's behaviour | 2 |
 
 ## Where the code misses the goals today
@@ -91,11 +92,19 @@ Defects against the goals, not accepted differences.
 | 1 | `Timeout` at once, with no wait, if another connection committed meanwhile: after `SAVEPOINT` sent as SQL, or a `BEGIN` a closure runs on its own connection | Neither takes the write lock until it writes | Take the lock at an outermost `SAVEPOINT` |
 | 1 | `Timeout` when another process holds the file's lock longer than `busy_timeout` | The writer cannot serialize what it does not run | None possible beyond waiting longer |
 | 1 | Behind such a lock, queued writes time out one after another, each after its own wait | Each begins on its own | Fail what is queued together |
-| 2 | A `transaction` closure never shares a commit, also with `autocommit_mode` off | So that a closure's `COMMIT` decides nothing for others | None: accepted by the owner |
-| 2 | Reads are not faster than `rusqlite`: on a Linux desktop, 0.95x to 1.00x for point reads, 0.72x beside a writer | Not investigated | Profile before changing anything |
+| 2 | Reads are slower than `rusqlite` beside a busy writer: on a Linux desktop, 0.72x with four readers and one writer (point reads alone, 0.95x to 1.00x) | Not investigated | Profile before changing anything |
 
 The read figures, and the write figures in the README (1.20x with 4 clients, 1.52x with 8), were measured before the
-changes of 2026-12-11 and have not been rerun.
+changes of 2026-12-11 and have not been rerun in full.
+
+## Accepted by the owner
+
+Not defects: the owner chose these where goals pull apart.
+
+| Goal given way | What happens | Why |
+|---|---|---|
+| 2 | A `transaction` closure never shares a commit, also with `autocommit_mode` off | So that a closure's `COMMIT` decides nothing for others |
+| 2 | A plain `execute` that runs on the calling thread, while the writer has nothing to do, commits alone | Two thread hand-offs cost more than the statement; under load the writer never lends its seat, and writes share commits again |
 
 ## Panics (goal 3)
 

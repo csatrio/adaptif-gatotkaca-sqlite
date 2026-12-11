@@ -5,30 +5,40 @@
 **AGENTS: READ EVERYTHING WRITTEN IN CAPITAL LETTERS IN THIS FILE VERY CAREFULLY AND THOROUGHLY BEFORE YOU PLAN, READ
 OR CHANGE ANY CODE. IT IS ABSOLUTE AND NON-NEGOTIABLE.**
 
-**ORDER OF PRIORITY:**
-
-1. **THE ULTIMATE GOALS.**
-2. **RUSQLITE PARITY.**
-
 **THE ULTIMATE GOALS (NON-NEGOTIABLE):**
 
 1. **NO CALLER SHALL SEE `SQLITE_BUSY` ("DATABASE IS LOCKED"), IN ANY CONDITION. THIS IS WHY THERE IS A WRITER THREAD.**
-2. **THROUGHPUT OF READS AND WRITES UNDER MULTITHREADING SHALL BE SIGNIFICANTLY BETTER, BECAUSE THE WRITES ARE
-   SERIALIZED.**
+2. **THROUGHPUT OF WRITES UNDER MULTITHREADING SHALL BE SIGNIFICANTLY BETTER, BECAUSE THE WRITES ARE SERIALIZED.
+   READS SHALL BE NO SLOWER THAN PLAIN RUSQLITE.**
 3. **NO PANIC, IN ANY CASE, SHALL EVER KILL THE LONE WRITER `std::thread`.**
+
+**ORDER OF PRIORITY. THIS IS THE ONE ORDER; EVERY OTHER FILE STATES THE SAME. WHERE TWO RULES CONFLICT, THE HIGHER
+WINS:**
+
+1. **CORRECTNESS OF THE DATA.**
+2. **NO LEAKS** (the rule under "Code rules").
+3. **GOAL 3: NO PANIC KILLS THE WRITER.** A dead writer fails every caller for good.
+4. **GOAL 1: NO `SQLITE_BUSY`.**
+5. **GOAL 2: THROUGHPUT.**
+6. **RUSQLITE PARITY.**
 
 **GO AFTER THE ULTIMATE GOALS. WHERE A GOAL AND RUSQLITE PARITY CONFLICT, THE GOAL WINS AND PARITY GIVES WAY. WHEN IN
 DOUBT ABOUT BEHAVIOUR THE GOALS DO NOT DECIDE, FIND OUT WHAT RUSQLITE DOES, BY RUNNING IT AND NOT FROM MEMORY, AND DO
-THAT. A CHANGE THAT BREAKS ANY GOAL IS NOT FINISHED.** The leak rule below stays as hard as it is.
+THAT. A CHANGE THAT BREAKS ANY GOAL IS NOT FINISHED.**
 
 **DECIDED BY THE OWNER. DO NOT REOPEN THESE IN A CHANGE:**
 
+- **THE ORDER OF PRIORITY ABOVE.**
 - **CORRECTNESS OF THE DATA COMES BEFORE EVERY GOAL.** No goal is met by losing a committed write, keeping a write the
-  caller was told failed (beyond what rusqlite itself keeps), or answering with wrong rows.
+  caller was told failed (beyond what rusqlite itself keeps), reordering one thread's writes, or answering with wrong
+  rows.
 - **A WAIT THAT HAS TO END, ENDS IN `Timeout`**, never in `SQLITE_BUSY`.
 - **AN IDLE TRANSACTION IS ROLLED BACK** (`idle_transaction_timeout`, 15 s by default, `None` turns it off).
 - **GOAL 1 BEATS GOAL 2.**
 - **A `transaction` CLOSURE HAS ITS OWN COMMIT.** It does not share one with other writes.
+- **THE ASYNC API NEVER BLOCKS THE THREAD**, not even on a busy writer queue.
+- **`rusqlite` HAS NO VERSION CEILING**, and what the crate re-exports of it is outside the compatibility promise of the
+  public API.
 
 What that asks of a change:
 
@@ -37,9 +47,12 @@ What that asks of a change:
   from SQLite by hand. Mapping is the last line, not the fix: first make the busy condition impossible, then wait it out.
 - Whatever may write takes the write lock when its transaction begins (`IMMEDIATE`), so that it waits there and cannot
   fail to upgrade later.
-- Every write goes through the writer. Don't add a second writing connection.
+- Every write goes through the writer's connection. Don't add a second writing connection. (A write run on the calling
+  thread through the writer's seat uses that same connection: see "Code rules".)
 - Writes share commits. A change that gives writes a commit of their own, or commits the batch early, costs throughput:
-  justify it with a measurement, or don't make it.
+  justify it with a measurement, or don't make it. The one such case today is the writer's seat: a write run on the
+  calling thread commits alone, which is measured to beat two thread hand-offs while the writer has nothing else to
+  do (README, "Benchmarks").
 - Anything that runs on the writer thread and is not the crate's own (a closure, a waker, a reply's wake or drop, a
   hook's or a captured value's destructor) runs through `contain` (`contain.rs`), which also drops the panic payload
   safely. The writer loop has a net under that (`recover` in `writer.rs`). Don't rely on the net for code you can
@@ -48,7 +61,7 @@ What that asks of a change:
 - Measure before and after any change to the read or write path (`sqlite_bench_vs_rusqlite`, `sqlite_bench_read_pool`),
   on a quiet machine, and report both. "Should be faster" is not a result.
 - `tests/test_design_goals.rs` holds the goals' tests. They are never weakened to make a change pass.
-- The code does not meet either goal everywhere today. The gaps are listed in `RUSQLITE_PARITY.md`, "Where the code
+- The code does not meet every goal everywhere today. The gaps are listed in `RUSQLITE_PARITY.md`, "Where the code
   misses the goals today": don't widen them, and take a gap off the list only with a test that shows it closed.
 
 These instructions are for changing this repository. What the crate does, and how an application uses it (install,
@@ -120,17 +133,24 @@ README; rules for working on the code belong here.
   writer's only queue, and reads go to a pool only through `GkDbAsyncRead`, whose
   `spawn_read` is generic over the closure and its result, never a trait object.
 - Two APIs: `sync_api.rs` returns results, `async_api.rs` returns futures driven by `poll` alone. Don't add an async
-  runtime, not even as a dev-dependency, or a blocking wait to the async API.
+  runtime, not even as a dev-dependency, or a blocking wait to the async API. Sending to the writer never waits: a
+  thread's share of the writer queue grows past `writer_queue_size` for a burst and shrinks back after it
+  (`queue.rs`). Don't hold an unsent message in a future instead: one sent later, or from another thread's sender, can
+  be overtaken by the thread's next write.
 - A closure passed to `transaction`, `read` or the `*_async` methods must not call back into the same
   `GkSqliteDb`, and a row callback must not read from it again. Writer-side closures use the `conn` they receive.
 - Transactions and commits behave as rusqlite's do wherever the ultimate goals (top of this file) allow. Don't invent a
   rule of the crate's own: check what rusqlite does with a case in `tests/test_transaction_parity.rs`. A difference a
-  goal needs is listed, with that goal, in `RUSQLITE_PARITY.md`. The `hooks` feature only adds the methods that register hooks; it changes no behaviour.
+  goal needs is listed, with that goal, in `RUSQLITE_PARITY.md`. The `hooks` feature only adds the methods that
+  register hooks; it changes no behaviour of the crate. A hook it registers sees what the writer does (a commit that
+  carries many writes, a veto that makes them run again): those differences are listed in `RUSQLITE_PARITY.md`.
 - A write's own error is final: don't add retries to the write path, and the crate never retries reads. The one
   re-run: when a shared commit is lost, the writes that did not cause it run again, each alone (`run_again` in
   `writer.rs`), and only when they are certainly not committed.
 - `rusqlite` is not pinned, on purpose: the requirement has a floor and no ceiling (`>=`), so the latest release is
-  used. Don't add a ceiling or pin it. When a new release breaks the build, fix the code and raise the floor.
+  used. Don't add a ceiling or pin it. When a new release breaks the build, fix the code and raise the floor. The
+  re-export (`adaptif_gatotkaca_sqlite::rusqlite`) and rusqlite's types in signatures change with rusqlite: they are
+  the exception to the compatibility surface below. Note a rusqlite release that changes them in CHANGELOG.md.
 - The writer wraps writes in a transaction and the readers are other connections. A statement about the connection
   itself (`PRAGMA`, `ATTACH`, `VACUUM`) is routed by its text (`router.rs`) and must not be prepared on a reader.
   Add a case to `tests/test_parity.rs` when you change that.
@@ -139,7 +159,7 @@ README; rules for working on the code belong here.
 - A command only the crate may send (closing the slots, pruning) travels as `GkSqliteMsg::Internal`, whose payload
   cannot be built outside the crate, never as a public `Control` number: a public message reaches the writer from any
   caller.
-- The public API is a compatibility surface. Crate-defined public types carry the `Gk` prefix. `tests/api_surface.rs`
+- The public API is a compatibility surface, except what comes from `rusqlite` (above). Crate-defined public types carry the `Gk` prefix. `tests/api_surface.rs`
   must keep compiling. When a public path changes on purpose, update that test and add the change to CHANGELOG.md.
 - `dyn` is not allowed. Don't write `dyn Trait` or `dyn Fn` in new code, in the crate, its tests or its benches. Where
   a trait object seems to be needed, write an inline `macro_rules!` inside the function or module that uses it instead:
@@ -176,7 +196,8 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `connection_api.rs`: the methods of rusqlite's `Connection` that `GkSqliteDb` mirrors (queries, pragmas, state,
   every-connection settings, hooks, backup, blob, serialize), `writer_connection` and `apply_to_connections`. Those
   behind a rusqlite feature are behind the same cargo feature of this crate, which forwards it.
-- `transaction_api.rs`: `GkTransaction` and `GkSavepoint`, rusqlite-style guards built on sessions.
+- `transaction_api.rs`: `GkTransaction` and `GkSavepoint`, rusqlite-style guards: the calling thread's own `BEGIN`
+  and `SAVEPOINT`.
 - `setup.rs`: the lock-free list of run-time registrations each reader applies before its next use. A keyed
   registration replaces the older one of its key; only the writer thread changes the list.
 - `async_api.rs`: `GkSqliteFuture`, `read`, the `*_async` methods and the `*_on` methods (reads through a pool).

@@ -1896,10 +1896,18 @@ mod pooled_reads {
         drop(reads);
         assert_eq!(block_on(read).unwrap(), thread);
         assert_eq!(block_on(shared.spawn(|| 7)).unwrap(), 7, "still running");
+        assert!(
+            !shared.is_shutdown(),
+            "dropping a read pool given a clone shuts nothing down"
+        );
 
         // Shut down by the application: a read handed over afterwards is not run.
         let reads = GkReadPool::from_threadpool(shared.clone());
         shared.shutdown_timeout(Duration::MAX);
+        assert!(
+            reads.get_threadpool().is_shutdown(),
+            "the read pool sees the shutdown"
+        );
         let read = block_on(db.read_on(&reads, |_| Ok(())));
         assert!(
             matches!(read, Err(GkSqliteErrorEnum::ReadNotRun)),
@@ -1913,6 +1921,7 @@ mod pooled_reads {
         let clone = owner.clone();
         assert!(owner.is_my_pool() && !clone.is_my_pool());
         drop(GkReadPool::from_threadpool(owner));
+        assert!(clone.is_shutdown());
         assert_eq!(clone.stats().threads, 0);
     }
 
@@ -1921,7 +1930,9 @@ mod pooled_reads {
         let reads = pool(2, 4);
         assert_eq!(reads.threads(), 2);
         let shared = reads.get_threadpool().clone();
+        assert!(!shared.is_shutdown());
         drop(reads);
+        assert!(shared.is_shutdown());
         assert_eq!(shared.stats().threads, 0);
     }
 
@@ -2501,9 +2512,11 @@ fn closing_a_reader_may_read_another_database() {
     assert_eq!(READ.load(Ordering::SeqCst), 1);
 }
 
-/// A message refused by a full queue must not be counted as queued, or the writer never lends its seat again.
+/// Async writes far past `writer_queue_size`, while nothing drains the queue, never block the thread (inside
+/// `gk_forbid_blocking` that would be a panic), run in the order they were sent, and leave nothing counted as queued, or
+/// the writer would never lend its seat again.
 #[test]
-fn a_send_refused_by_a_full_queue_leaves_nothing_counted() {
+fn a_burst_of_async_writes_past_the_queue_size_never_blocks_and_keeps_its_order() {
     let (_dir, db) = open_with(
         GkSqliteConfig::builder()
             .writer_queue_size(2)
@@ -2511,20 +2524,25 @@ fn a_send_refused_by_a_full_queue_leaves_nothing_counted() {
             .unwrap(),
     );
     db.execute_batch("CREATE TABLE t(a)").unwrap();
-    let transaction = db.unchecked_transaction().unwrap();
-    let mut waiting = Vec::new();
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
-            for _ in 0..10_000 {
-                waiting.push(db.execute_async("INSERT INTO t VALUES (1)", ()));
-            }
-        }))
+    // The writes queue behind the session until it ends.
+    let session = db.begin_session().unwrap();
+    let waiting = block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
+        (0..10_000i64)
+            .map(|i| db.execute_async("INSERT INTO t VALUES (?1)", (i,)))
+            .collect::<Vec<_>>()
     }));
-    assert!(outcome.is_err(), "the queue was expected to fill");
-    transaction.commit().unwrap();
+    db.end_session(session, true).unwrap();
     for write in waiting {
         block_on(write).unwrap();
     }
+    let written: Vec<i64> = db
+        .query_map("SELECT a FROM t ORDER BY rowid", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        written,
+        (0..10_000).collect::<Vec<_>>(),
+        "in the order sent"
+    );
     thread::sleep(Duration::from_millis(50));
     // With the writer asleep and nothing queued, this runs on this thread, which waits for nobody.
     block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {

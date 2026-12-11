@@ -348,7 +348,8 @@ fn named(verb: &str, name: &str) -> String {
 // ============================================================================
 
 impl GkSqliteDb {
-    /// A transaction guard, as rusqlite's `unchecked_transaction`: `BEGIN DEFERRED`, rusqlite's default.
+    /// A transaction guard, as rusqlite's `unchecked_transaction`, which asks for `BEGIN DEFERRED`. The write lock is
+    /// taken at once all the same (`BEGIN IMMEDIATE`), so that no caller is handed `SQLITE_BUSY` later.
     pub fn unchecked_transaction(&self) -> Result<GkTransaction<'_>, GkSqliteErrorEnum> {
         self.transaction_with_behavior(TransactionBehavior::Deferred)
     }

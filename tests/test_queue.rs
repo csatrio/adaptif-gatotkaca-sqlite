@@ -210,33 +210,22 @@ fn queued_messages_are_dropped_when_the_receiver_drops() {
     assert_eq!(DROPS.load(Ordering::SeqCst), 41);
 }
 
+/// The capacity is a thread's slab, not a bound: a producer past it never waits for the receiver (the async API must
+/// not block), and its messages still arrive in the order it sent them.
 #[test]
-fn bounded_queue_blocks_the_producer_until_drained() {
+fn a_producer_past_the_capacity_never_waits_and_keeps_its_order() {
     const CAPACITY: usize = 4;
     const TOTAL: usize = 200;
     let (tx, mut rx) = queue::<usize>(CAPACITY);
-    static SENT: AtomicUsize = AtomicUsize::new(0);
-    let producer = thread::spawn(move || {
+    // Nothing is received meanwhile: a producer that waited for room would never finish.
+    finish_within(move || {
         for n in 0..TOTAL {
             tx.send(n).expect("receiver is alive");
-            SENT.fetch_add(1, Ordering::SeqCst);
         }
     });
-    // nothing is received: the producer must stop at the capacity
-    thread::sleep(Duration::from_millis(300));
-    let blocked_at = SENT.load(Ordering::SeqCst);
-    assert!(
-        (1..=CAPACITY).contains(&blocked_at),
-        "producer sent {blocked_at} with capacity {CAPACITY}"
-    );
-    // draining releases it
-    let started = Instant::now();
     for expected in 0..TOTAL {
         assert_eq!(recv_limited(&mut rx), expected);
     }
-    producer.join().unwrap();
-    assert!(started.elapsed() < LIMIT);
-    assert_eq!(SENT.load(Ordering::SeqCst), TOTAL);
 }
 
 #[test]
@@ -270,13 +259,13 @@ fn send_after_receiver_drop_gives_the_value_back() {
 }
 
 #[test]
-fn blocked_producer_is_released_when_the_receiver_drops() {
+fn a_producer_sending_past_the_capacity_gets_its_value_back_when_the_receiver_drops() {
     let (tx, rx) = queue::<u64>(2);
     let (state_tx, state_rx) = mpsc::channel();
     let producer = thread::spawn(move || {
         let mut sent = 0u64;
         let returned = loop {
-            // fills the queue, then blocks until the receiver drops
+            // sends on past the capacity (the queue grows) until the receiver drops
             match tx.send(sent) {
                 Ok(()) => {
                     sent += 1;
@@ -287,12 +276,13 @@ fn blocked_producer_is_released_when_the_receiver_drops() {
         };
         (sent, returned)
     });
-    // wait until the producer filled the queue and is stuck
+    // wait until the producer is well past the capacity, still sending
     let mut sent = 0;
-    while let Ok(n) = state_rx.recv_timeout(Duration::from_millis(300)) {
-        sent = n;
+    while sent < 100 {
+        sent = state_rx
+            .recv_timeout(LIMIT)
+            .expect("the producer sends on without waiting");
     }
-    assert!(sent >= 1);
     drop(rx);
     let (total, returned) = finish_within(move || producer.join().unwrap());
     assert_eq!(returned, total, "the unsent value comes back");
