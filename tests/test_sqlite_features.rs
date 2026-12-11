@@ -18,7 +18,7 @@ use std::{
     },
     task::{Context, Poll, Wake, Waker},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 // ==== Helpers ====
@@ -38,16 +38,13 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     let mut fut = pin!(fut);
     let waker = Waker::from(Arc::new(GkThreadWake(thread::current())));
     let mut cx = Context::from_waker(&waker);
-    let deadline = std::time::Instant::now() + LIMIT;
+    let deadline = Instant::now() + LIMIT;
     loop {
         // BRANCH: finished, or park until woken (bounded)
         if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
             return v;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "future did not finish"
-        );
+        assert!(Instant::now() < deadline, "future did not finish");
         thread::park_timeout(Duration::from_millis(50));
     }
 }
@@ -215,9 +212,7 @@ fn writes_keep_per_thread_order_and_read_back() {
 
 #[test]
 fn dead_writer_reports_writer_dead_instead_of_hanging() {
-    let (_dir, db) = open_with(GkSqliteConfig::default());
-    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
-        .unwrap();
+    let (_dir, db) = open_table(GkSqliteConfig::default());
     let tx = db.writer_sender();
     assert!(
         tx.send(GkSqliteMsg::Control {
@@ -441,7 +436,7 @@ fn non_autocommit_flushes_by_age_while_the_queue_stays_busy() {
             )
         })
         .collect();
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let mut first = None;
     for f in futures {
         block_on(f).unwrap();
@@ -479,11 +474,17 @@ fn writes_queued_behind_an_open_session_are_answered_when_the_db_closes() {
     let _ = session;
 }
 
-/// One row with id 1, for statements that collide with it.
-fn open_seeded() -> (tempfile::TempDir, GkArc<GkSqliteDb>) {
-    let (dir, db) = open_with(GkSqliteConfig::default());
+/// An empty table `t (id INTEGER PRIMARY KEY)`, which `ids` reads.
+fn open_table(config: GkSqliteConfig) -> (tempfile::TempDir, GkArc<GkSqliteDb>) {
+    let (dir, db) = open_with(config);
     db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
         .unwrap();
+    (dir, db)
+}
+
+/// One row with id 1, for statements that collide with it.
+fn open_seeded() -> (tempfile::TempDir, GkArc<GkSqliteDb>) {
+    let (dir, db) = open_table(GkSqliteConfig::default());
     db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
     (dir, db)
 }
@@ -551,9 +552,7 @@ fn every_kind_of_write_works_with_spinning_off() {
         .build()
         .unwrap();
     assert_eq!(config.spin, GkSpinOptions::OFF);
-    let (_dir, db) = open_with(config);
-    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
-        .unwrap();
+    let (_dir, db) = open_table(config);
     // Every wait sleeps at once: writes from several threads, each acknowledged, all kept.
     thread::scope(|scope| {
         for worker in 0..4_i64 {
@@ -596,17 +595,13 @@ fn every_kind_of_write_works_with_spinning_off() {
             callers: false
         }
     );
-    let (_dir, db) = open_with(writer_only);
-    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
-        .unwrap();
-    let (_dir, db) = open_with(
+    let (_dir, _writer_only) = open_table(writer_only);
+    let (_dir, _callers_only) = open_table(
         GkSqliteConfig::builder()
             .writer_spin(false)
             .build()
             .unwrap(),
     );
-    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
-        .unwrap();
 }
 
 fn ids(db: &GkSqliteDb) -> Vec<i64> {
@@ -618,8 +613,8 @@ fn ids(db: &GkSqliteDb) -> Vec<i64> {
 fn a_write_is_not_reported_failed_after_an_earlier_one_rolled_the_batch_back() {
     let (_dir, db) = open_seeded();
     // Hold the writer in a closure so the three writes below queue up and share one batch.
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
     let holder = db.clone();
     let holding = thread::spawn(move || {
         holder.transaction(move |_| {
@@ -926,9 +921,7 @@ fn an_idle_transaction_is_rolled_back_and_its_thread_is_told() {
         .idle_transaction_timeout(Duration::from_millis(300))
         .build()
         .unwrap();
-    let (_dir, db) = open_with(config);
-    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
-        .unwrap();
+    let (_dir, db) = open_table(config);
     db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
     run(&db, "BEGIN").unwrap();
     run(&db, "INSERT INTO t VALUES (2)").unwrap();
@@ -967,7 +960,7 @@ fn a_long_statement_is_not_idleness() {
     // A statement that runs well past the limit, measured on a reader.
     let mut n = 100_000;
     loop {
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         count(n);
         if start.elapsed() > idle * 2 {
             break;
@@ -1309,11 +1302,17 @@ fn a_memory_database_can_be_read_while_it_is_written() {
             }
         })
     };
+    // Rows are only added: no read sees fewer than the one before it.
+    let mut seen = 0;
     for _ in 0..2_000 {
-        db.query_row("SELECT count(*) FROM t", (), |r| r.get::<_, i64>(0))
+        let count = db
+            .query_row("SELECT count(*) FROM t", (), |r| r.get::<_, i64>(0))
             .unwrap();
+        assert!(count >= seen, "{count} rows after {seen}");
+        seen = count;
     }
     writer.join().unwrap();
+    assert_eq!(ids(&db).len(), 2_000);
 }
 
 #[test]
@@ -1338,9 +1337,7 @@ fn a_commit_made_in_a_closure_stands() {
             .autobatch(autobatch)
             .build()
             .unwrap();
-        let (_dir, db) = open_with(config);
-        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
-            .unwrap();
+        let (_dir, db) = open_table(config);
         assert_eq!(db.is_autobatch(), autobatch);
         thread::scope(|scope| {
             // Other callers write meanwhile: none shares the closure's transaction, so none is failed by it.
@@ -1402,9 +1399,7 @@ fn a_thread_that_exits_holding_a_transaction_is_rolled_back_at_once() {
         .busy_timeout(Duration::from_secs(2))
         .build()
         .unwrap();
-    let (_dir, db) = open_with(config);
-    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
-        .unwrap();
+    let (_dir, db) = open_table(config);
     thread::scope(|scope| {
         scope
             .spawn(|| {
@@ -1427,9 +1422,7 @@ fn what_an_exited_thread_left_queued_does_not_commit_on_its_own() {
         .idle_transaction_timeout(Duration::from_secs(60))
         .build()
         .unwrap();
-    let (_dir, db) = open_with(config);
-    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
-        .unwrap();
+    let (_dir, db) = open_table(config);
     thread::scope(|scope| {
         let db = &db;
         // Keeps the writer busy while the thread below queues a write and exits.
@@ -1465,8 +1458,8 @@ fn what_an_exited_thread_left_queued_does_not_commit_on_its_own() {
 #[test]
 fn dropping_the_database_closes_every_threads_reader() {
     let (dir, db) = open_seeded();
-    let (opened_tx, opened_rx) = std::sync::mpsc::channel();
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let (opened_tx, opened_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
     let handle = db.clone();
     // A thread that reads, gives its handle back, then stays alive doing nothing while the database drops.
     let idle = thread::spawn(move || {
@@ -1785,7 +1778,7 @@ mod pooled_reads {
                 release.send(()).unwrap();
             });
             // Handing the read over does not wait; its future does.
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             let read = db_ref.read_on(&pool, |_| Ok(thread_name()));
             assert!(
                 started.elapsed() < Duration::from_millis(50),
@@ -2088,20 +2081,16 @@ fn a_blocking_reply_wait_refuses_to_block_a_task_that_forbids_it() {
 mod async_guards {
     use super::*;
     use adaptif_gatotkaca_sqlite::GkAsyncTransaction;
-    use std::time::Instant;
 
     /// A database that would hold an abandoned session for a minute, so that a test sees one left behind.
     fn open_strict() -> (tempfile::TempDir, GkArc<GkSqliteDb>) {
-        let (dir, db) = open_with(
+        open_table(
             GkSqliteConfig::builder()
                 .busy_timeout(Duration::from_secs(10))
                 .idle_transaction_timeout(Duration::from_secs(60))
                 .build()
                 .unwrap(),
-        );
-        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
-            .unwrap();
-        (dir, db)
+        )
     }
 
     fn count(db: &GkSqliteDb) -> i64 {
@@ -2212,14 +2201,12 @@ mod async_guards {
 
     #[test]
     fn a_transaction_lost_to_idleness_says_so() {
-        let (_dir, db) = open_with(
+        let (_dir, db) = open_table(
             GkSqliteConfig::builder()
                 .idle_transaction_timeout(Duration::from_millis(100))
                 .build()
                 .unwrap(),
         );
-        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
-            .unwrap();
         let mut txn = block_on(db.transaction_async()).unwrap();
         block_on(txn.execute("INSERT INTO t VALUES (1)", ())).unwrap();
         thread::sleep(Duration::from_millis(400));
@@ -2390,7 +2377,7 @@ fn the_writer_sleeps_while_a_caller_runs_a_long_statement() {
     thread::sleep(Duration::from_millis(50));
     thread::scope(|scope| {
         let long = scope.spawn(|| {
-            let start = std::time::Instant::now();
+            let start = Instant::now();
             db.execute(LONG, ()).unwrap();
             start.elapsed()
         });
@@ -2664,7 +2651,7 @@ fn a_waker_panic_on_the_writer_does_not_stop_it() {
         let session = db.begin_session().unwrap();
         // Queued behind the transaction, so that the waker is in place when the writer answers.
         let waker = Waker::from(Arc::new(GkPanicWake));
-        let mut write = std::pin::pin!(db.execute_async("INSERT INTO t VALUES (1)", ()));
+        let mut write = pin!(db.execute_async("INSERT INTO t VALUES (1)", ()));
         assert!(
             write
                 .as_mut()
@@ -2724,12 +2711,12 @@ fn a_write_already_waiting_runs_when_the_transaction_holder_exits() {
     let (_dir, db) = open_with(config);
     db.execute_batch("CREATE TABLE t(a)").unwrap();
     let held = std::sync::Barrier::new(2);
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         scope.spawn(|| {
             db.execute_batch("BEGIN; INSERT INTO t VALUES (1)").unwrap();
             held.wait();
             // Long enough for the write below to be waiting when this thread exits.
-            std::thread::sleep(Duration::from_millis(200));
+            thread::sleep(Duration::from_millis(200));
         });
         held.wait();
         db.execute("INSERT INTO t VALUES (2)", ()).unwrap();

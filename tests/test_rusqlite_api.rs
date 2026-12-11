@@ -18,6 +18,7 @@ use std::num::{NonZeroI64, NonZeroU32};
 #[cfg(any(feature = "trace", feature = "hooks"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::Duration;
 
 // ============================================================================
 // Helpers
@@ -445,7 +446,7 @@ fn connection_state_is_answered() {
     assert!(!db.table_exists(None, "fresh").unwrap());
     db.cache_flush().unwrap();
     db.release_memory().unwrap();
-    db.busy_timeout(std::time::Duration::from_secs(2)).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
     db.set_prepared_statement_cache_capacity(128).unwrap();
     db.flush_prepared_statement_cache().unwrap();
     let fkeys = rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY;
@@ -570,7 +571,7 @@ fn settings_do_not_wait_for_an_open_transaction() {
     let tx = db.unchecked_transaction().unwrap();
     tx.execute("INSERT INTO t (id, name) VALUES (1, 'a')", ())
         .unwrap();
-    db.busy_timeout(std::time::Duration::from_secs(3)).unwrap();
+    db.busy_timeout(Duration::from_secs(3)).unwrap();
     assert!(db.total_changes().unwrap() >= 1);
     tx.commit().unwrap();
     // A closure on the writer from a thread inside its own `BEGIN` runs in that transaction.
@@ -661,7 +662,7 @@ fn a_keyed_setting_changed_often_is_applied_once_by_a_new_reader() {
             Ok(())
         })
         .unwrap();
-        db.busy_timeout(std::time::Duration::from_secs(1)).unwrap();
+        db.busy_timeout(Duration::from_secs(1)).unwrap();
     }
     thread::scope(|scope| {
         scope.spawn(|| assert_eq!(names(&db), Vec::<String>::new()));
@@ -726,7 +727,7 @@ fn a_crate_only_command_sent_by_hand_is_refused() {
                     })
                     .ok();
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(50));
             r.get(0)
         })
         .unwrap();
@@ -813,22 +814,30 @@ fn a_limit_is_set_everywhere() {
 #[test]
 fn tracing_sees_statements_on_every_connection() {
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
-    static TRACED: AtomicU64 = AtomicU64::new(0);
+    static READ: AtomicU64 = AtomicU64::new(0);
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let (_dir, db) = open();
     db.trace_v2(
         TraceEventCodes::SQLITE_TRACE_STMT,
         Some(|event: TraceEvent<'_>| {
-            if matches!(event, TraceEvent::Stmt(_, sql) if sql.contains("gk_traced")) {
-                TRACED.fetch_add(1, Ordering::Relaxed);
+            if let TraceEvent::Stmt(_, sql) = event {
+                if sql.contains("gk_traced_read") {
+                    READ.fetch_add(1, Ordering::Relaxed);
+                }
+                if sql.contains("gk_traced_write") {
+                    WRITTEN.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }),
     )
     .unwrap();
-    db.query_row("SELECT 1 AS gk_traced", (), |r| r.get::<_, i64>(0))
+    db.query_row("SELECT 1 AS gk_traced_read", (), |r| r.get::<_, i64>(0))
         .unwrap();
-    db.execute("INSERT INTO t (id, name) VALUES (1, 'gk_traced')", ())
+    db.execute("INSERT INTO t (id, name) VALUES (1, 'gk_traced_write')", ())
         .unwrap();
-    assert!(TRACED.load(Ordering::Relaxed) >= 2);
+    // Each statement on its own: two traces of one would not show the other connection traced.
+    assert!(READ.load(Ordering::Relaxed) >= 1, "the reader");
+    assert!(WRITTEN.load(Ordering::Relaxed) >= 1, "the writer");
 }
 
 // ============================================================================
@@ -983,7 +992,7 @@ fn a_guard_that_panics_on_drop_leaves_its_transaction_open() {
     let (_dir, db) = open();
     // A busy timeout short enough that a session left open fails the write below rather than waiting it out.
     let quick = GkSqliteConfig::builder()
-        .busy_timeout(std::time::Duration::from_millis(300))
+        .busy_timeout(Duration::from_millis(300))
         .build()
         .unwrap();
     let path = db.path().to_owned();
