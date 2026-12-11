@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - design goals first: no SQLITE_BUSY, no writer death, async never blocks, rusqlite 0.44
 
 ### Breaking
 - `rusqlite` 0.44 or later. Its new `ToSql` cannot be asked for the value it holds, so `GkParam` is no longer implemented for every `ToSql` type. Numbers, `bool`, text, bytes, `Option`, `rusqlite::types::Value` and references to them bind as before. Wrap any other type, including those of the `chrono`, `uuid`, `serde_json`, `time`, `url` and `jiff` features, in the new `GkToSql`, or implement `GkParam` for it. `GkSqliteValue::from_to_sql` takes any `ToSql` type as before, and a `rusqlite::blob::ZeroBlob` now converts to its bytes. `rusqlite`'s own breaking changes reach the caller too: for one, `ffi::Error::extended_code` is a `NonZero<i32>`. The re-export `adaptif_gatotkaca_sqlite::rusqlite`, and rusqlite's types in this crate's signatures, follow the `rusqlite` release in use (`>=0.44`, no ceiling): they are outside this crate's compatibility promise, and a new `rusqlite` release can change them without a new version of this crate.

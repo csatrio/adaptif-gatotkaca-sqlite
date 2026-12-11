@@ -56,7 +56,7 @@ Add `adaptif-gatotkaca-sqlite` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-adaptif-gatotkaca-sqlite = "0.4"
+adaptif-gatotkaca-sqlite = "0.5"
 ```
 
 SQLite is bundled (`rusqlite` with the `bundled` feature), so no system library is needed. The minimum Rust version is 1.93.
@@ -252,7 +252,7 @@ A `rusqlite` program has one connection. Here there is a writer connection and a
 `GkSqliteDb` mirrors the methods of rusqlite's `Connection`, with the same names and arguments where the design allows. The ones behind a rusqlite feature are behind the same feature of this crate, which turns rusqlite's on:
 
 ```toml
-adaptif-gatotkaca-sqlite = { version = "0.4", features = ["functions", "hooks", "backup"] } # or "modern-full" for all
+adaptif-gatotkaca-sqlite = { version = "0.5", features = ["functions", "hooks", "backup"] } # or "modern-full" for all
 ```
 
 Where each runs, since there are several connections:
@@ -395,7 +395,7 @@ pragmas.validate().expect("valid pragmas");
 The cargo feature `hooks` (off by default) adds the methods that register hooks, as rusqlite's feature of the same name does. It changes nothing about transactions.
 
 ```toml
-adaptif-gatotkaca-sqlite = { version = "0.4", features = ["hooks"] }
+adaptif-gatotkaca-sqlite = { version = "0.5", features = ["hooks"] }
 ```
 
 `preupdate_hook`, `session` and `modern-full` turn it on too. `db.commit_hook`, `db.rollback_hook`, `db.update_hook` and `db.wal_hook` register on the writer connection, and `db.authorizer` on every connection; `None` removes a hook. They are rusqlite's hooks, with what follows from one writer serving every caller:

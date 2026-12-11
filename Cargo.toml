@@ -1,17 +1,22 @@
 [package]
 name = "adaptif-gatotkaca-sqlite"
 description = "SQLite engine: lock-free thread-local readers, one writer thread, session routing"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.93"
 authors = ["PT Adaptif Sinergi Dinamis"]
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/csatrio/adaptif-gatotkaca-sqlite"
 readme = "README.md"
 keywords = ["sqlite", "database", "lock-free", "async", "wal"]
 categories = ["database", "concurrency"]
 autotests = false
 # What goes to crates.io. A list of what to take, so that repo tooling and anything else lying in the tree stays out.
 include = ["/*.rs", "/tests/*.rs", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
+
+# docs.rs documents every feature, so the methods behind the rusqlite features are on the page.
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 crossbeam-utils = "0.8.23"
