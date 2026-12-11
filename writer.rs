@@ -52,6 +52,12 @@ use std::{
 // The statements the writer issues itself. Constant text, so the statement cache finds them by the same key each time.
 const SQL_BEGIN_IMMEDIATE: &str = "BEGIN IMMEDIATE";
 const SQL_BEGIN_EXCLUSIVE: &str = "BEGIN EXCLUSIVE";
+const SQL_COMMIT: &str = "COMMIT";
+const SQL_ROLLBACK: &str = "ROLLBACK";
+const SQL_SAVEPOINT: &str = "SAVEPOINT _gk_writer";
+const SQL_RELEASE: &str = "RELEASE _gk_writer";
+const SQL_ROLLBACK_TO: &str = "ROLLBACK TO _gk_writer";
+const SQL_CHECKPOINT: &str = "PRAGMA wal_checkpoint(PASSIVE)";
 
 /// The statement that starts a transaction of `behavior`.
 pub(crate) fn begin_sql(behavior: TransactionBehavior) -> &'static str {
@@ -64,12 +70,6 @@ pub(crate) fn begin_sql(behavior: TransactionBehavior) -> &'static str {
         _ => SQL_BEGIN_IMMEDIATE,
     }
 }
-const SQL_COMMIT: &str = "COMMIT";
-const SQL_ROLLBACK: &str = "ROLLBACK";
-const SQL_SAVEPOINT: &str = "SAVEPOINT _gk_writer";
-const SQL_RELEASE: &str = "RELEASE _gk_writer";
-const SQL_ROLLBACK_TO: &str = "ROLLBACK TO _gk_writer";
-const SQL_CHECKPOINT: &str = "PRAGMA wal_checkpoint(PASSIVE)";
 
 pub const CTL_COMMIT: u32 = 1;
 pub const CTL_SET_AUTOCOMMIT: u32 = 2;
@@ -339,18 +339,13 @@ impl GkJob {
     /// The transaction-control statement a command starts with.
     fn verb(&self) -> Option<GkTxnVerb> {
         match self {
-            Self::Command(cmd, _) => leading_verb(cmd),
+            Self::Command(
+                GkSqliteWriteCommand::Execute { sql, .. }
+                | GkSqliteWriteCommand::ExecuteBatch { sql },
+                _,
+            ) => transaction_verb(sql),
             _ => None,
         }
-    }
-}
-
-fn leading_verb(cmd: &GkSqliteWriteCommand) -> Option<GkTxnVerb> {
-    match cmd {
-        GkSqliteWriteCommand::Execute { sql, .. } | GkSqliteWriteCommand::ExecuteBatch { sql } => {
-            transaction_verb(sql)
-        }
-        GkSqliteWriteCommand::TransactionStatements { .. } => None,
     }
 }
 
@@ -1046,7 +1041,7 @@ fn sp_rollback(conn: &Connection) -> bool {
     !conn.is_autocommit()
 }
 
-/// Runs one write command atomically inside the open transaction.
+/// Runs one write command atomically, inside the open transaction or (`execute_native`) as a savepoint of its own.
 ///
 /// A single `Execute` is one SQLite statement, and SQLite already undoes a failed statement on its
 /// own, so it skips the `SAVEPOINT`/`RELEASE` round trip. Multi-statement commands keep the savepoint
@@ -1111,15 +1106,15 @@ struct GkWriter {
     lost_sessions: VecDeque<u64>,
     /// Who holds the writer, and when their last statement ended.
     lease: Option<(GkHolder, Instant)>,
+    /// Threads that exited while their transaction was held or lost: what they sent before exiting and is still
+    /// queued must not run on its own. The queue keeps order per producer only, so nothing tells when the last of it
+    /// has been taken until the queue is found empty: forgotten then, and at most `DEPARTED_THREADS` of them.
+    departed: VecDeque<GkCallerId>,
     /// Writes waiting for the batch's COMMIT.
     acks: Vec<GkSqlitePendingAck>,
     /// Callers whose transaction ended without their asking, until they acknowledge it or their thread exits (its
     /// slot closes).
     aborted: Vec<(GkCallerId, GkArc<GkThreadSlot>)>,
-    /// Threads that exited while their transaction was held or lost: what they sent before exiting and is still
-    /// queued must not run on its own. The queue keeps order per producer only, so nothing tells when the last of it
-    /// has been taken until the queue is found empty: forgotten then, and at most `DEPARTED_THREADS` of them.
-    departed: VecDeque<GkCallerId>,
     batch_start: Instant,
     /// A transaction or session unused this long is rolled back.
     idle_limit: Duration,
@@ -1224,8 +1219,7 @@ impl GkWriter {
                 let result = execute_read_command(&self.conn, cmd);
                 // BRANCH: a write on its own (`INSERT ... RETURNING`) committed when it finished
                 if writes && result.is_ok() && self.conn.is_autocommit() {
-                    self.seq += 1;
-                    self.committed.store(self.seq, Ordering::Release);
+                    self.publish_commit();
                 }
                 reply.send(result.map(|records| self.rows(records, writes, before)));
             }
@@ -1310,13 +1304,11 @@ impl GkWriter {
                 }
             }
             // Whatever it wrote may be committed: published, so that a read after the reply sees it.
-            self.seq += 1;
-            self.committed.store(self.seq, Ordering::Release);
+            self.publish_commit();
         } else {
             // BRANCH: the closure ended the holder's transaction: published, in case it committed
             if self.conn.is_autocommit() {
-                self.seq += 1;
-                self.committed.store(self.seq, Ordering::Release);
+                self.publish_commit();
             }
             self.end_if_closed();
         }
@@ -1618,8 +1610,7 @@ impl GkWriter {
         // As a dropped `Transaction`: what is still open is rolled back.
         self.rollback();
         if result.is_ok() || ended {
-            self.seq += 1;
-            self.committed.store(self.seq, Ordering::Release);
+            self.publish_commit();
         }
         reply.send(result.map(|()| GkSqliteWriteOutcome {
             rows,
@@ -1732,6 +1723,13 @@ impl GkWriter {
                 last_insert_rowid: ack.last_insert_rowid,
             }));
         }
+    }
+
+    /// Publishes a commit that has just happened under a new sequence number, before its caller is answered: a read
+    /// after the reply then sees it.
+    fn publish_commit(&mut self) {
+        self.seq += 1;
+        self.committed.store(self.seq, Ordering::Release);
     }
 
     /// Undoes the open transaction, if SQLite has not done so itself.
@@ -1948,18 +1946,20 @@ impl GkWriter {
     /// Answers what has waited behind the held transaction for `busy_timeout` by `now`. Both queues are in arrival
     /// order, so only their fronts are looked at, and nothing reads the clock.
     fn expire_pending(&mut self, now: Instant) {
+        let timeout = self.flags.busy_timeout();
         while let Some((_, reply, _, _, _)) =
             self.pending_sessions
                 .pop_front_if(|(_, _, queued_at, _, _)| {
-                    now.saturating_duration_since(*queued_at) >= self.flags.busy_timeout()
+                    now.saturating_duration_since(*queued_at) >= timeout
                 })
         {
             reply.send(Err(GkSqliteErrorEnum::Timeout));
         }
         // The holder has no jobs here: `drain_pending` has taken them.
-        while let Some((_, job, _)) = self.pending_jobs.pop_front_if(|(_, _, queued_at)| {
-            now.saturating_duration_since(*queued_at) >= self.flags.busy_timeout()
-        }) {
+        while let Some((_, job, _)) = self
+            .pending_jobs
+            .pop_front_if(|(_, _, queued_at)| now.saturating_duration_since(*queued_at) >= timeout)
+        {
             job.fail(GkSqliteErrorEnum::Timeout);
         }
     }
@@ -2113,8 +2113,7 @@ impl GkWriter {
         let outcome = if commit {
             match exec_cached(&self.conn, SQL_COMMIT) {
                 Ok(()) => {
-                    self.seq += 1;
-                    self.committed.store(self.seq, Ordering::Release);
+                    self.publish_commit();
                     Ok(GkSqliteWriteOutcome {
                         rows: 0,
                         seq: self.seq,
@@ -2422,10 +2421,12 @@ fn run_writer_loop(
                         writer.note_private_schema(&cmd);
                         writer.note_busy_timeout(write_text(&cmd));
                         // One message ahead: only a write with nothing behind it runs alone. Whatever came is next in line.
-                        if writer.may_run_alone(&cmd) {
+                        let mut alone = writer.may_run_alone(&cmd);
+                        if alone {
                             ahead = receiver.try_recv();
+                            alone = ahead.is_none();
                         }
-                        if ahead.is_none() && writer.may_run_alone(&cmd) {
+                        if alone {
                             writer.write_alone(caller, cmd, reply);
                         } else {
                             writer.dispatch(caller, GkJob::Command(cmd, reply));
