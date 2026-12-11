@@ -102,8 +102,12 @@ macro_rules! guard_statements {
 
         /// A savepoint inside this, as rusqlite's `savepoint`.
         pub fn savepoint(&mut self) -> Result<GkSavepoint<'_>, GkSqliteErrorEnum> {
-            let name = format!("_gk_sp_{}", self.depth + 1);
-            GkSavepoint::start(self.db, self.depth + 1, name.into())
+            let depth = self.depth + 1;
+            GkSavepoint::start(
+                self.db,
+                depth,
+                compact_str::format_compact!("_gk_sp_{depth}"),
+            )
         }
 
         /// A savepoint of the given name inside this, as rusqlite's `savepoint_with_name`.

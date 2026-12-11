@@ -12,7 +12,6 @@
 // Import Definition
 // ============================================================================
 
-use crate::writer::GkCallerId;
 use crate::{
     GkCompactStr, GkConnectionRole, GkParam, GkParams, GkSqliteConfig, GkSqliteDb,
     GkSqliteWriteOutcome,
@@ -22,7 +21,7 @@ use crate::{
     reply::{self, GkNoUnwind, GkStackReply},
     setup::GkConnectionSetup,
     sqlscan::{push_identifier, push_quoted_identifier, push_sql_literal},
-    writer::{GkSqliteMsg, GkTransactionBody},
+    writer::{GkCallerId, GkSqliteMsg, GkTransactionBody},
 };
 use adaptif_gatotkaca_threadpool::GkArc;
 use rusqlite::{Connection, InterruptHandle, Row, config::DbConfig};
@@ -438,10 +437,7 @@ fn in_read_snapshot<R>(
     schema: &str,
     copy: impl FnOnce(&mut Connection) -> rusqlite::Result<R>,
 ) -> Result<R, GkSqliteErrorEnum> {
-    let mut lock = String::with_capacity(48);
-    lock.push_str("SELECT 1 FROM ");
-    push_quoted_identifier(&mut lock, schema);
-    lock.push_str(".sqlite_schema LIMIT 1");
+    let lock = schema_sql("SELECT 1 FROM ", schema, ".sqlite_schema LIMIT 1");
     conn.execute_batch("BEGIN")?;
     // The transaction begins to read at its first statement.
     let read = conn
@@ -478,12 +474,17 @@ fn refresh_schema(conn: &Connection, schema: Option<&str>) -> rusqlite::Result<(
 }
 
 fn refresh_one(conn: &Connection, schema: &str) -> rusqlite::Result<()> {
-    let mut sql = String::with_capacity(48);
-    sql.push_str("SELECT 1 FROM ");
-    // Quoted: a schema may be named with a keyword.
-    push_quoted_identifier(&mut sql, schema);
-    sql.push_str(".sqlite_schema LIMIT 0");
+    let sql = schema_sql("SELECT 1 FROM ", schema, ".sqlite_schema LIMIT 0");
     conn.prepare_cached(&sql)?.raw_query().next().map(drop)
+}
+
+/// `before`, the name of database `schema`, then `after`. Quoted: a schema may be named with a keyword.
+fn schema_sql(before: &str, schema: &str, after: &str) -> String {
+    let mut sql = String::with_capacity(before.len() + schema.len() + after.len() + 2);
+    sql.push_str(before);
+    push_quoted_identifier(&mut sql, schema);
+    sql.push_str(after);
+    sql
 }
 
 impl GkSqliteDb {
@@ -1058,10 +1059,7 @@ impl GkSqliteDb {
     {
         refuse_temp(schema)?;
         self.with_reader_mut(|conn| {
-            let mut mode = String::with_capacity(48);
-            mode.push_str("PRAGMA ");
-            push_quoted_identifier(&mut mode, schema);
-            mode.push_str(".journal_mode");
+            let mode = schema_sql("PRAGMA ", schema, ".journal_mode");
             let wal = conn.query_row(&mode, [], |row| row.get::<_, String>(0))? == "wal";
             // BRANCH: a read transaction would keep the writer from committing until the copy is made
             if !wal {
@@ -1143,15 +1141,12 @@ impl GkSqliteDb {
         // An in-memory database's pages are one buffer every connection shares, which `serialize` hands out as it
         // is, with no lock: the writer could change it, or move it, mid-copy. A read transaction holds the lock that
         // keeps the writer from committing until the copy is made.
-        // `serialize` takes the connection mutably.
         refuse_temp(schema)?;
+        // `serialize` takes the connection mutably.
         self.with_reader_mut(|conn| {
             in_read_snapshot(conn, schema, |conn| {
                 // BRANCH: a database nothing was written to has no page, which SQLite reports as out of memory
-                let mut count = String::with_capacity(48);
-                count.push_str("PRAGMA ");
-                push_quoted_identifier(&mut count, schema);
-                count.push_str(".page_count");
+                let count = schema_sql("PRAGMA ", schema, ".page_count");
                 if conn.query_row(&count, [], |row| row.get::<_, i64>(0))? == 0 {
                     return Ok(Vec::new());
                 }

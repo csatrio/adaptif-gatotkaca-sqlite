@@ -431,12 +431,17 @@ impl GkSqliteDb {
             let mut stmt = conn.prepare_cached(sql)?;
             let bound = params.bound_to(&stmt)?;
             stmt.execute(bound)?;
-            Ok(GkSqliteWriteOutcome {
-                rows: 0,
-                seq: self.last_committed(),
-                last_insert_rowid: 0,
-            })
+            Ok(self.read_only_outcome())
         })
+    }
+
+    /// The outcome of a read-only statement or batch run on a reader: no row changed, as of the last commit.
+    fn read_only_outcome(&self) -> GkSqliteWriteOutcome {
+        GkSqliteWriteOutcome {
+            rows: 0,
+            seq: self.last_committed(),
+            last_insert_rowid: 0,
+        }
     }
 
     #[inline(always)]

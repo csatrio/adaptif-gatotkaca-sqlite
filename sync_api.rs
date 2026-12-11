@@ -26,30 +26,24 @@ use std::{cell::Cell, fmt::Write};
 // ============================================================================
 
 impl GkSqliteDb {
-    /// Executes a write statement on the dedicated writer thread.
+    /// Executes a statement: a read-only one on this thread's reader, any other on the writer.
     ///
-    /// Statement is classified on the thread-local reader first via `conn.prepare(sql)`.
-    /// If non-readonly, the statement is immediately dropped (preventing pollution of the
-    /// reader's `prepare_cached` cache) and the payload is routed to the writer channel.
-    /// Returns `GkSqliteWriteOutcome` containing rows affected and assigned sequence token.
+    /// The statement is classified by its text and a thread-local cache first, then, when those cannot tell, by
+    /// `conn.prepare(sql)` on the reader: not `prepare_cached`, so that a write's statement does not fill the reader's
+    /// statement cache. Returns `GkSqliteWriteOutcome` containing rows affected and assigned sequence token.
     pub fn execute(
         &self,
         sql: &str,
         params: impl GkParams,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
-        let params_vec = params.into_params()?;
-
-        let is_readonly = self.classify_statement(sql)?;
-
-        if is_readonly {
-            self.execute_on_reader(sql, &params_vec)
-        } else {
-            let cmd = GkSqliteWriteCommand::Execute {
-                sql: GkSqlText::from_copy(sql),
-                params: params_vec,
-            };
-            self.send_write(cmd)
+        let params = params.into_params()?;
+        if self.classify_statement(sql)? {
+            return self.execute_on_reader(sql, &params);
         }
+        self.send_write(GkSqliteWriteCommand::Execute {
+            sql: GkSqlText::from_copy(sql),
+            params,
+        })
     }
 
     fn send_write(
@@ -97,22 +91,15 @@ impl GkSqliteDb {
         }
         let is_readonly =
             !for_writer && self.on_reader_or_writer(|conn| router::is_readonly_batch(conn, sql))?;
-
         if is_readonly {
-            self.with_reader(|conn| {
+            return self.with_reader(|conn| {
                 conn.execute_batch(sql)?;
-                Ok(GkSqliteWriteOutcome {
-                    rows: 0,
-                    seq: self.last_committed(),
-                    last_insert_rowid: 0,
-                })
-            })
-        } else {
-            let cmd = GkSqliteWriteCommand::ExecuteBatch {
-                sql: GkSqlText::from_copy(sql),
-            };
-            self.send_write(cmd)
+                Ok(self.read_only_outcome())
+            });
         }
+        self.send_write(GkSqliteWriteCommand::ExecuteBatch {
+            sql: GkSqlText::from_copy(sql),
+        })
     }
 
     /// Runs an `INSERT` of one row and returns its rowid. A statement that inserts no row (`INSERT OR IGNORE` on a
