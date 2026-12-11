@@ -93,9 +93,7 @@ impl GkMemoryBudget {
 
     /// Checks the values: mmap at least 0, cache from 1 KiB to `i32::MAX` KiB.
     pub fn validate(self) -> Result<(), GkSqliteErrorEnum> {
-        self.pragmas()
-            .validate()
-            .map_err(|e| GkSqliteErrorEnum::InvalidInput(e.message()))
+        Ok(self.pragmas().validate()?)
     }
 
     /// Sets it on `pragmas`, keeping the rest.
@@ -389,9 +387,7 @@ impl GkSqliteConfig {
                 budget.validate()?;
             }
         }
-        self.writer_pragmas
-            .validate()
-            .map_err(|e| GkSqliteErrorEnum::InvalidInput(e.message()))?;
+        self.writer_pragmas.validate()?;
         // BRANCH: an exclusive lock on the writer keeps every reader out, past `busy_timeout`, on every read
         if self.writer_pragmas.locking_mode == Some(GkLockingMode::Exclusive) {
             return Err(GkSqliteErrorEnum::InvalidInput(
@@ -404,9 +400,7 @@ impl GkSqliteConfig {
                 "writer query_only refuses every write",
             ));
         }
-        self.reader_pragmas
-            .validate()
-            .map_err(|e| GkSqliteErrorEnum::InvalidInput(e.message()))?;
+        self.reader_pragmas.validate()?;
         // BRANCH: an exclusive lock on a reader keeps the writer out (and, in WAL mode, fails its first write)
         if self.reader_pragmas.locking_mode == Some(GkLockingMode::Exclusive) {
             return Err(GkSqliteErrorEnum::InvalidInput(

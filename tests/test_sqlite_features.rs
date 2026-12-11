@@ -1770,26 +1770,26 @@ mod pooled_reads {
     fn a_read_waits_in_the_queue_while_every_thread_is_busy() {
         let (_dir, db) = open_seeded();
         let pool = pool(1, 2);
+        static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let release = occupy(&db, &pool);
         let db_ref: &GkSqliteDb = &db;
+        let (handed, was_handed) = mpsc::channel::<()>();
         thread::scope(|scope| {
+            // The pool's one thread is freed once the read is handed over, or after 10 s if the hand-over waits.
             scope.spawn(move || {
-                thread::sleep(Duration::from_millis(100));
+                let _ = was_handed.recv_timeout(Duration::from_secs(10));
+                RELEASED.store(true, Ordering::SeqCst);
                 release.send(()).unwrap();
             });
             // Handing the read over does not wait; its future does.
-            let started = Instant::now();
-            let read = db_ref.read_on(&pool, |_| Ok(thread_name()));
-            assert!(
-                started.elapsed() < Duration::from_millis(50),
-                "the hand-over waited"
-            );
-            let name = block_on(read).unwrap();
+            let read = db_ref.read_on(&pool, |_| {
+                Ok((thread_name(), RELEASED.load(Ordering::SeqCst)))
+            });
+            assert!(!RELEASED.load(Ordering::SeqCst), "the hand-over waited");
+            handed.send(()).unwrap();
+            let (name, ran_after_release) = block_on(read).unwrap();
             assert!(name.starts_with("gk-read-"));
-            assert!(
-                started.elapsed() >= Duration::from_millis(50),
-                "it ran before the thread was free"
-            );
+            assert!(ran_after_release, "it ran before the thread was free");
         });
     }
 
@@ -2444,13 +2444,35 @@ fn a_refused_begin_session_does_not_leave_the_writer_held() {
             .unwrap(),
     );
     db.execute_batch("CREATE TABLE t(a)").unwrap();
-    for _ in 0..20 {
-        thread::sleep(Duration::from_millis(2));
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let begin_where_blocking_is_forbidden = || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
                 db.begin_session().map(|id| drop(db.end_session(id, false)))
             }))
-        }));
+        }))
+    };
+    // Refused or not, depending on whether the writer is free at once.
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(2));
+        let _ = begin_where_blocking_is_forbidden();
+        db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    }
+    // Refused for certain: another thread's session holds the writer, so the begin would have to wait.
+    let db_ref: &GkSqliteDb = &db;
+    for _ in 0..5 {
+        let (end, ended) = mpsc::channel::<()>();
+        let (begun, has_begun) = mpsc::channel::<()>();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let id = db_ref.begin_session().unwrap();
+                begun.send(()).unwrap();
+                ended.recv().unwrap();
+                db_ref.end_session(id, false).unwrap();
+            });
+            has_begun.recv().unwrap();
+            assert!(begin_where_blocking_is_forbidden().is_err(), "not refused");
+            end.send(()).unwrap();
+        });
         db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
     }
 }

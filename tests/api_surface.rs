@@ -65,6 +65,9 @@ fn the_parameter_and_optional_helpers_resolve() {
     );
     let missing: Result<(), GkSqliteErrorEnum> = Err(rusqlite::Error::QueryReturnedNoRows.into());
     assert!(missing.optional().is_ok_and(|row| row.is_none()));
+    let invalid: GkSqliteErrorEnum =
+        adaptif_gatotkaca_sqlite::pragma::GkPragmaError::INVALID_NAME.into();
+    assert!(matches!(invalid, GkSqliteErrorEnum::InvalidInput(_)));
 }
 
 #[test]

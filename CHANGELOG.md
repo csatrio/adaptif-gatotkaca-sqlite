@@ -23,6 +23,9 @@
   - `GkReadPool::from_threadpool` reads on a `GkThreadPool` the application already has; `GkReadPool::get_threadpool` hands out the pool for other work. Only the owner of a `GkThreadPool` (the handle `new` or `build` returned) shuts it down: given a clone, dropping the `GkReadPool` leaves the pool running; given the owner, it shuts it down. `GkReadPool::threads` counts the threads running at the moment.
   - `GkThreadOptions` has no `on_start` / `on_stop` hooks any more, only the name prefix and the stack size; `GkReadPool::with_options` takes the same two settings. The crate no longer calls application code on its own threads' start and stop, and keeps no thread index.
 
+### Added
+- `GkSqliteErrorEnum` converts from `GkPragmaError` (to `InvalidInput`), so `?` works on `GkSqlitePragmas::validate` in a function returning the crate's error.
+
 ### Changed
 - The async API never blocks the thread, also when the writer is busy: a send to the writer queue no longer waits for room. `writer_queue_size` is the slab each producing thread starts with, not a bound: a thread with more messages queued grows by a chunk of the same size, and gives the chunks back at its first send or read once they are all taken (under steady load, after as many calls as it holds messages). Its writes stay in the order it sent them. Inside `gk_forbid_blocking` a burst of `*_async` writes used to panic once the queue was full; it is sent. A synchronous call still waits for its own answer.
 - Inside a task wrapped by `adaptif_gatotkaca_utils::gk_forbid_blocking`, `GkReplyReceiver::wait` (when the value is not there yet) panics instead of blocking, as the utils' own blocking calls do. Nothing changes outside such a task.
@@ -33,6 +36,7 @@
 - `DROP TRIGGER IF EXISTS` and `CREATE TRIGGER IF NOT EXISTS` could run on a read-only connection and fail with `attempt to write a readonly database`, for good on that thread. `CREATE`, `DROP` and `REINDEX` now always go to the writer.
 - A thread that exited holding a transaction could keep the file's write lock for up to an hour when nothing was queued behind it, and a write waiting behind it got `Timeout`: the exit is now noticed within 10 ms.
 - The writer's list of exited threads grew for as long as its queue never emptied.
+- A read can no longer panic on finding this thread's map of readers already borrowed (only possible from a destructor that reads while the map changes; no such sequence is known): it is `InvalidInput`.
 - A pooled read (`read_on` and the other `*_on` methods) whose closure panicked with a payload that panics when dropped answered `ReadNotRun` instead of `Panic`.
 - An `on_connection_open` hook that panicked with a payload that panics when dropped could kill the writer as it started (the open failed with `WRITER_START`), or reach the caller's read; it is now the hook's own `Panic`.
 - The `config()` of an in-memory database asked for `journal_mode=MEMORY`, so a file database opened with it had no WAL.

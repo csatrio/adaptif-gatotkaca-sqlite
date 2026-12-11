@@ -139,6 +139,30 @@ fn a_transaction_nobody_ends_is_rolled_back_by_default() {
         GkSqliteConfig::default().idle_transaction_timeout,
         Some(Duration::from_secs(15))
     );
+    // What the default does, shortened so that the test does not wait 15 s.
+    let config = GkSqliteConfig::builder()
+        .idle_transaction_timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    let (dir, db) = open_with(config);
+    db.execute("BEGIN", ()).unwrap();
+    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    thread::sleep(Duration::from_millis(500));
+    // The file is free again: another connection writes without waiting.
+    let other = other_connection(&dir);
+    other.busy_timeout(Duration::ZERO).unwrap();
+    other.execute("INSERT INTO t VALUES (2)", []).unwrap();
+    // The idle thread is told, its write is gone, and the database goes on.
+    let told = db.execute("INSERT INTO t VALUES (3)", ());
+    assert!(
+        matches!(told, Err(GkSqliteErrorEnum::TransactionAborted)),
+        "{told:?}"
+    );
+    db.execute("ROLLBACK", ()).unwrap();
+    let ids: Vec<i64> = db
+        .query_map("SELECT id FROM t ORDER BY id", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(ids, [2]);
 }
 
 #[test]

@@ -497,10 +497,17 @@ impl GkSqliteReader {
         F: FnOnce(&mut Connection) -> Result<R, GkSqliteErrorEnum>,
     {
         // The map is let go before `f`: a read callback may use another database of this thread.
-        // `Err`: called from a thread-local destructor, after the readers are gone.
+        // `Err`: called from a thread-local destructor, after the readers are gone. `None`: the map is borrowed
+        // already, by a destructor that reads while it changes; an error rather than a panic.
         let (slot, made) = SLOTS
-            .try_with(|cell| slot_in(&mut cell.borrow_mut(), target.id, target.registry))
-            .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::THREAD_EXITING))?;
+            .try_with(|cell| {
+                let mut map = cell.try_borrow_mut().ok()?;
+                Some(slot_in(&mut map, target.id, target.registry))
+            })
+            .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::THREAD_EXITING))?
+            .ok_or(GkSqliteErrorEnum::InvalidInput(
+                "a read callback must not read from the database again",
+            ))?;
         *created = made;
         // BRANCH: an outer read of this database on this thread holds the connection
         let Some(mut slot) = slot.enter() else {

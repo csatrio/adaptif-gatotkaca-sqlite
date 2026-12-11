@@ -178,8 +178,9 @@ async, errors) is in [README.md](README.md). See "Documents" at the end for what
 - Order the fields of every struct from the largest to the smallest, so any padding sits at the end. Judge a field by
   the size of its own type: `&T`, `Box<T>` and counted pointers are pointer-sized, not the size of `T`. Ties may be in
   any order; keep related fields next to each other. New structs are written ordered, and a struct you touch is
-  reordered in the same change. This applies to the crate, its tests and its benches. The exception is a type whose
-  layout is fixed by attribute, such as a `#[repr(transparent)]` newtype.
+  reordered in the same change. This applies to the crate, its tests and its benches. The exceptions: a type whose
+  layout is fixed by attribute, such as a `#[repr(transparent)]` newtype, and `GkScratch` in `tests/test_parity.rs`,
+  whose fields are in drop order so that the database closes before its directory is removed.
 
 ## Layout
 

@@ -351,44 +351,46 @@ fn test_10_mode_switch_under_load_no_writes_lost() {
     )
     .expect("create table");
 
-    static RUNNING: AtomicBool = AtomicBool::new(true);
-    let db_writer = db.clone();
-
-    static WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
-
-    // Spawn writers
-    let writer_handle = thread::spawn(move || {
-        let mut i = 0;
-        while RUNNING.load(Ordering::Relaxed) || i < 200 {
-            db_writer
-                .execute("INSERT INTO toggle (n) VALUES (?1);", (i as i64,))
-                .expect("insert during mode switch");
-            WRITE_COUNT.fetch_add(1, Ordering::Relaxed);
-            i += 1;
-            if i >= 400 {
-                break;
-            }
+    let running = AtomicBool::new(true);
+    let written = AtomicU64::new(0);
+    // Waits until the writer has written past `seen`, so that every switch happens with writes in flight.
+    let writes_after = |seen: u64| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while written.load(Ordering::Acquire) <= seen {
+            assert!(Instant::now() < deadline, "the writer stalled");
+            thread::yield_now();
         }
+    };
+
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut i: i64 = 0;
+            while running.load(Ordering::Acquire) {
+                db.execute("INSERT INTO toggle (n) VALUES (?1);", (i,))
+                    .expect("insert during mode switch");
+                i += 1;
+                written.store(i as u64, Ordering::Release);
+            }
+        });
+
+        // Toggle autocommit mode back and forth while the writer writes.
+        for _ in 0..10 {
+            writes_after(written.load(Ordering::Acquire));
+            db.set_autocommit_mode(false).expect("set non-autocommit");
+            writes_after(written.load(Ordering::Acquire));
+            db.set_autocommit_mode(true).expect("set autocommit");
+        }
+        running.store(false, Ordering::Release);
     });
 
-    // Concurrently toggle autocommit mode back and forth
-    for _ in 0..10 {
-        db.set_autocommit_mode(false).expect("set non-autocommit");
-        thread::sleep(Duration::from_millis(2));
-        db.set_autocommit_mode(true).expect("set autocommit");
-        thread::sleep(Duration::from_millis(2));
-    }
-
-    RUNNING.store(false, Ordering::Relaxed);
-    writer_handle.join().unwrap();
-
-    let expected = WRITE_COUNT.load(Ordering::Relaxed);
-    let actual: i64 = db
-        .query_row("SELECT COUNT(*) FROM toggle;", (), |r| r.get(0))
-        .expect("count");
-
+    let expected = written.load(Ordering::Acquire) as i64;
+    let rows: Vec<i64> = db
+        .query_map("SELECT n FROM toggle ORDER BY id;", (), |r| r.get(0))
+        .expect("rows");
+    // None lost, and the one thread's writes in the order it made them.
     assert_eq!(
-        actual, expected as i64,
+        rows,
+        (0..expected).collect::<Vec<_>>(),
         "No writes should be lost during mode switch"
     );
 }

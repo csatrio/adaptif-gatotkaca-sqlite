@@ -208,11 +208,17 @@ fn wait_timeout_then_late_send_drops_value_once() {
         static DROPS: AtomicUsize = AtomicUsize::new(0);
         let (tx, rx) = reply_channel::<GkTestCounted>();
         let value = counted(&DROPS);
-        let h = after(Duration::from_millis(80), move || tx.send(value));
+        // The value is sent only once the wait has given up, however loaded the machine is.
+        let (gave_up, told) = mpsc::channel::<()>();
+        let h = thread::spawn(move || {
+            told.recv().unwrap();
+            tx.send(value);
+        });
         let start = Instant::now();
         let res = rx.wait_timeout(Duration::from_millis(20));
         assert!(matches!(res, Err(GkReplyError::TIMEOUT)));
-        assert!(start.elapsed() < Duration::from_millis(70));
+        assert!(start.elapsed() >= Duration::from_millis(20));
+        gave_up.send(()).unwrap();
         h.join().unwrap();
         assert_eq!(DROPS.load(Ordering::SeqCst), 1);
     });
@@ -398,9 +404,41 @@ fn received_value_is_not_double_dropped() {
 #[test]
 fn sender_dropped_after_receiver() {
     bounded(LIMIT, || {
-        let (tx, rx) = reply_channel::<GkTestCounted>();
+        let (tx, mut rx) = reply_channel::<GkTestCounted>();
+        let (inner, waker) = thread_waker();
+        assert!(
+            Pin::new(&mut rx)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
         drop(rx);
         drop(tx);
+        // Nobody is left to tell: no wake, and the waker the receiver left is released.
+        assert_eq!(inner.wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(Arc::strong_count(&inner), 2);
+    });
+}
+
+/// An unanswered sender wakes the receiver's task as it drops, which runs the executor's code: on the writer thread,
+/// a waker that panics must not take the dropping thread down with it.
+#[test]
+fn an_unanswered_sender_whose_wake_panics_drops_quietly() {
+    struct GkPanics;
+    impl Wake for GkPanics {
+        fn wake(self: Arc<Self>) {
+            panic!("expected by the test: wake");
+        }
+    }
+    bounded(LIMIT, || {
+        let (tx, mut rx) = reply_channel::<u8>();
+        let waker = Waker::from(Arc::new(GkPanics));
+        assert!(
+            Pin::new(&mut rx)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(tx);
+        assert_eq!(rx.try_take(), Err(GkReplyError::DISCONNECTED));
     });
 }
 
