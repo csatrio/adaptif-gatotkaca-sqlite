@@ -2149,7 +2149,8 @@ impl GkWriter {
                 Ok(u64::from(mode))
             }
             CTL_SET_BATCH => {
-                self.max_batch = (arg as usize).max(1);
+                // Saturates where `usize` is narrower than `u64`, where `as` would truncate (2^32 to 0).
+                self.max_batch = usize::try_from(arg).unwrap_or(usize::MAX).max(1);
                 Ok(self.max_batch as u64)
             }
             CTL_SET_AUTOBATCH => {

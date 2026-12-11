@@ -1,6 +1,6 @@
-//! The two design goals, which outrank rusqlite parity (see AGENTS.md):
+//! The three design goals, which outrank rusqlite parity (see AGENTS.md for them and their order):
 //! 1. NO CALLER SHALL SEE `SQLITE_BUSY`, IN ANY CONDITION.
-//! 2. THROUGHPUT UNDER MULTITHREADING: WRITES ARE SERIALIZED AND SHARE COMMITS.
+//! 2. WRITES UNDER MULTITHREADING ARE SIGNIFICANTLY FASTER, BECAUSE THEY ARE SERIALIZED; READS ARE NO SLOWER.
 //! 3. NO PANIC, IN ANY CASE, SHALL KILL THE LONE WRITER THREAD.
 
 use adaptif_gatotkaca_sqlite::{
