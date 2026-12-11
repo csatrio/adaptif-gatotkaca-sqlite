@@ -66,16 +66,16 @@ What that asks of a change:
 
 These instructions are for changing this repository. Why the crate is built the way it is (one writer, batches,
 routing, the seat, who holds a transaction, the read path, containment, ownership) is in [DESIGN.md](DESIGN.md): read
-it before changing the read or write path. What the crate does, and how an application uses it (install,
-API, transactions, sessions, async, errors), is in [README.md](README.md). Usage recipes belong in the
-README; rules for working on the code belong here.
+it before changing the read or write path. How an application uses the crate (install, API, transactions, sessions,
+async, errors) is in [README.md](README.md). See "Documents" at the end for what goes where.
 
 ## Gate and commands
 
 - `just verify` is the done gate: format check, clippy with `-D warnings` (with no features, with all of them, and
-  with each feature that gates code on its own), the shell lint, and the tests (with all features, then with none). Run it before you
-  report work as finished, and report what it printed. Code behind a feature is built only with it: gate tests of it
-  with the same `#[cfg(feature = ..)]`. A feature turns on the crate features its rusqlite feature turns on.
+  with each feature that gates code on its own), the shell lint, and the tests (with all features, then with none).
+  Run it before you report work as finished, and report what it printed. Code behind a feature is built only with
+  it: gate tests of it with the same `#[cfg(feature = ..)]`. A feature turns on the crate features its rusqlite
+  feature turns on.
 - While editing: `just check` (format check, clippy, shell lint), `just test`, `just test-watch <filter>` for one
   test, `just fmt` to format, `just build` to build.
 - Benchmarks are ignored tests: `cargo test --release --test <name> -- --ignored --nocapture` (names in README.md).
@@ -112,28 +112,33 @@ README; rules for working on the code belong here.
   the Treiber channel and `reply_channel`.
 - No `std::sync::Arc`, in the crate or its tests. Shared ownership is intrusive: the shared struct has its own
   `refs: GkCount` field, implements the count with `intrusive_refcount!` (`refcount.rs`) and is held as
-  `GkArc<ThatStruct>` (`adaptif-gatotkaca-threadpool`). Don't add a generic counted box, or a handle struct whose only field is the counted
-  pointer. Tests rarely need either: use a `static` or `thread::scope`. The exception is a signature the standard
-  library fixes, such as `Wake`, which takes an `Arc`.
+  `GkArc<ThatStruct>` (`adaptif-gatotkaca-threadpool`). Don't add a generic counted box, or a handle struct whose
+  only field is the counted pointer. Tests rarely need either: use a `static` or `thread::scope`. The exception is a
+  signature the standard library fixes, such as `Wake`, which takes an `Arc`.
 - Tests and benchmarks use no `Mutex` either. Give each thread its own state instead of sharing it behind a lock.
-- The crate starts one `std::thread`, the writer, and no other of its own accord; reads run on the calling thread,
-  or on a thread of the `GkDbAsyncRead` the caller hands them to. `GkReadPool` (`read_pool.rs`) is the one pool the
-  crate has: on a `GkThreadPool` (`adaptif-gatotkaca-threadpool`), a fixed one it builds or one the application passes
-  in (`from_threadpool`). It keeps no ownership flag: the thread pool's owner handle alone can shut it down (0.3.0), so
-  `Drop` just calls `shutdown_timeout`, which does nothing on a clone. It has no bound of its own: a read waits in the
-  thread pool's queue. A `GkThreadPool` is `Send + Sync`: `GkReadPool` holds one and every thread spawns on it, the library keeping each spawning
-  thread's queue lane in its own thread-local (freed when the thread exits, or when it spawns on another new pool; the last handle's
-  dropper frees its own at once). Don't add a handle cache, a lock or a map of handles around it. A read handed to `GkReadPool` waits for the executor, always: it is never handed back
-  or run elsewhere (the owner's decision). Waiting belongs to the channel and the thread pool, tuned through their
-  builder options: don't add sleep, snooze or backoff loops of the crate's own around them. A plain synchronous
-  write may run on the calling thread too, through the writer's seat (`GkWriterSeat` in `writer.rs`): only the thread
-  holding the seat touches the writer's state; the writer lends it only while it sleeps with no transaction, session,
-  batch or queued work, in autocommit mode, and reclaims it before each message; a caller backs off while anything is
-  queued, so that it never overtakes its own earlier writes. Transaction control and connection statements never take
-  the seat. Keep `tests/test_sqlite_features.rs`' "calling thread" tests passing when changing it. Don't add another thread
-  pool, a pluggable executor or an MPMC queue: the writer's `GkTreiberChannel` (many producers, one consumer) is the
-  writer's only queue, and reads go to a pool only through `GkDbAsyncRead`, whose
-  `spawn_read` is generic over the closure and its result, never a trait object.
+- The crate starts one `std::thread`, the writer, and no other of its own accord. Reads run on the calling thread,
+  or on a thread of the `GkDbAsyncRead` the caller hands them to. Don't add another thread pool, a pluggable
+  executor or an MPMC queue: the writer's `GkTreiberChannel` (many producers, one consumer) is the writer's only
+  queue, and reads go to a pool only through `GkDbAsyncRead`, whose `spawn_read` is generic over the closure and its
+  result, never a trait object.
+- `GkReadPool` (`read_pool.rs`) is the one pool the crate has: on a `GkThreadPool` (`adaptif-gatotkaca-threadpool`),
+  a fixed one it builds or one the application passes in (`from_threadpool`).
+  - It keeps no ownership flag: the thread pool's owner handle alone can shut it down (threadpool 0.3.0), so `Drop`
+    just calls `shutdown_timeout`, which does nothing on a clone.
+  - It has no bound of its own: a read waits in the thread pool's queue. A read handed to it waits for the executor,
+    always: it is never handed back or run elsewhere (the owner's decision).
+  - A `GkThreadPool` is `Send + Sync`: `GkReadPool` holds one and every thread spawns on it. The library keeps each
+    spawning thread's queue lane in that thread's own thread-local (freed when the thread exits, or when it spawns on
+    another new pool; the last handle's dropper frees its own at once). Don't add a handle cache, a lock or a map of
+    handles around it.
+  - Waiting belongs to the channel and the thread pool, tuned through their builder options: don't add sleep, snooze
+    or backoff loops of the crate's own around them.
+- A plain synchronous write may run on the calling thread, through the writer's seat (`GkWriterSeat` in
+  `writer.rs`). Only the thread holding the seat touches the writer's state. The writer lends it only while it sleeps
+  with no transaction, session, batch or queued work, in autocommit mode, and reclaims it before each message. A
+  caller backs off while anything is queued, so that it never overtakes its own earlier writes. Transaction control
+  and connection statements never take the seat. Keep the "calling thread" tests of `tests/test_sqlite_features.rs`
+  passing when changing it.
 - Two APIs: `sync_api.rs` returns results, `async_api.rs` returns futures driven by `poll` alone. Don't add an async
   runtime, not even as a dev-dependency, or a blocking wait to the async API. Sending to the writer never waits: a
   thread's share of the writer queue grows past `writer_queue_size` for a burst and shrinks back after it
@@ -161,14 +166,15 @@ README; rules for working on the code belong here.
 - A command only the crate may send (closing the slots, pruning) travels as `GkSqliteMsg::Internal`, whose payload
   cannot be built outside the crate, never as a public `Control` number: a public message reaches the writer from any
   caller.
-- The public API is a compatibility surface, except what comes from `rusqlite` (above). Crate-defined public types carry the `Gk` prefix. `tests/api_surface.rs`
-  must keep compiling. When a public path changes on purpose, update that test and add the change to CHANGELOG.md.
+- The public API is a compatibility surface, except what comes from `rusqlite` (above). Crate-defined public types
+  carry the `Gk` prefix. `tests/api_surface.rs` must keep compiling. When a public path changes on purpose, update
+  that test and add the change to CHANGELOG.md.
 - `dyn` is not allowed. Don't write `dyn Trait` or `dyn Fn` in new code, in the crate, its tests or its benches. Where
   a trait object seems to be needed, write an inline `macro_rules!` inside the function or module that uses it instead:
   the macro expands to the concrete types, so the compiler sees no trait object. Agents are encouraged to do this.
-  Exception: a signature the standard library fixes, such as `std::error::Error::source`, must keep its `dyn`.
-  The only `dyn` left is that `source` signature. A closure that must be stored (a hook, the transaction body) goes in
-  a type made by `erased_closure!` (`erased.rs`).
+  The one exception is a signature the standard library fixes, which must keep its `dyn`: today that is only
+  `std::error::Error::source`. A closure that must be stored (a hook, the transaction body) goes in a type made by
+  `erased_closure!` (`erased.rs`).
 - Order the fields of every struct from the largest to the smallest, so any padding sits at the end. Judge a field by
   the size of its own type: `&T`, `Box<T>` and counted pointers are pointer-sized, not the size of `T`. Ties may be in
   any order; keep related fields next to each other. New structs are written ordered, and a struct you touch is
@@ -189,8 +195,9 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `queue.rs`: the writer queue (the Treiber channel).
 - `reply.rs`: the reply oneshot (the `adaptif-gatotkaca-utils` oneshot, with pooled nodes).
 - `spin.rs`: how the writer and a blocked caller wait awake before sleeping, with the settings per platform. Measure
-  throughput and CPU use before changing them (the last section of `bench_vs_rusqlite` prints both). `GkSpinOptions`
-  (`config.rs`) turns either side off (not the read pool's `pool_window`); keep the spinning-off test in `tests/test_sqlite_features.rs` passing.
+  throughput and CPU use before changing them (the last section of `tests/bench_vs_rusqlite.rs` prints both).
+  `GkSpinOptions` (`config.rs`) turns either side off (not the read pool's `pool_window`); keep
+  `every_kind_of_write_works_with_spinning_off` (`tests/test_sqlite_features.rs`) passing.
 - `counter.rs`: values, parameters, the write outcome and the commit counter.
 - `thread_options.rs`: `GkThreadOptions` (name prefix, stack size), for the writer thread and the read pool.
 - `erased.rs`: `erased_closure!`, which stores a closure without a trait object.

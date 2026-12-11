@@ -6,14 +6,16 @@
 Part of the adaptif-gatotkaca engine: the SQLite storage layer,
 developed by [PT Adaptif Sinergi Dinamis](https://adaptif.co.id/).
 
-A high-performance, zero-contention, lock-free SQLite read/write routing engine for Rust built over SQLite in Write-Ahead Logging (WAL) mode.
+A lock-free SQLite read/write routing engine for Rust, over SQLite in Write-Ahead Logging (WAL) mode.
 
-Callers see a unified connection-like handle (`GkSqliteDb`) with two APIs, a synchronous one and a poll-based asynchronous one. Queries and statements are automatically classified and routed:
+Callers see one connection-like handle (`GkSqliteDb`) with two APIs, a synchronous one and a poll-based asynchronous one. Each statement is classified and routed:
 - **Reads** execute lock-free on thread-local read-only connections with zero channel hops and zero thread contention.
 - **Writes** use one writer connection. They route through a queue (the gatotkaca Treiber channel) to a single dedicated writer thread, which commits what queued up together; a plain `execute` runs on the calling thread instead while the writer has nothing to do (see below).
 - **Async reads and writes** (`execute_async`, `query_*_async`, `read`) return runtime-agnostic futures. A write future waits for the writer thread; a read runs on the calling thread and its future is already complete.
 - **One thread of its own**: the writer. The crate starts no other thread unless you make a `GkReadPool`, and needs no async runtime.
 - **Transactions** (`db.transaction(...)`) execute directly on the writer thread, in a transaction of their own (`BEGIN IMMEDIATE` and a real `COMMIT`; a savepoint inside your own `BEGIN`), and read their own uncommitted writes.
+
+Why it is built this way is in [DESIGN.md](DESIGN.md); how it compares with rusqlite, in [RUSQLITE_PARITY.md](RUSQLITE_PARITY.md).
 
 ---
 
@@ -40,7 +42,7 @@ Callers see a unified connection-like handle (`GkSqliteDb`) with two APIs, a syn
   - `execute_many`, `RETURNING` writes and the writer-side reads use `prepare_cached`.
   - SQL keyword checks (`BEGIN`/`COMMIT`/..., `PRAGMA ...`) work on bytes, compare ASCII case-insensitively in place, and read a statement's first keyword once per check. `RETURNING` is detected from the prepared statement's column count, not by scanning the text.
   - Searches over a whole text use SIMD (`sqlscan.rs`): `memchr` for comment ends, quotes and keywords in a batch (the text folded to lowercase, then one search per keyword), `simdutf8` for the UTF-8 of text values from 32 bytes. Shorter text goes byte by byte, which is faster there. A batch's statements are read back from SQLite (a copy each) only when the batch holds a keyword that needs it.
-  - `query_row`/`query_map` no longer clone and convert the parameters up front; they are converted once, on whichever path runs.
+  - `query_row`/`query_map` convert their parameters once, on whichever path runs, without cloning them first.
 - **Causal Read-Your-Writes Consistency**:
   - Each write receives a monotonically increasing sequence token from the writer (`GkSqliteWriteOutcome`).
   - The writer commits to the WAL and publishes the sequence with `Release` memory ordering *before* it replies. A caller that holds an acknowledgement can therefore read its write at once: reads never wait and never fall back to the writer.
@@ -159,15 +161,13 @@ let id: Option<i64> = db.query_row("SELECT id FROM users WHERE name = ?1", ("zoe
 
 A row callback must not read from the database again on the same thread: it gets an `InvalidInput` error. Collect the rows first, then query.
 
-`open(":memory:", ..)` gives a database of that handle's own. It has no WAL, so a read waits for the write in progress (an open session included) up to `busy_timeout`, and it is limited to 1 GiB.
-
 #### In-memory databases cannot use WAL
 
 WAL keeps a log file (`-wal`) and a shared-memory index (`-shm`) beside the database file. An in-memory database has no file, so SQLite refuses WAL for it and keeps its rollback journal in memory (`journal_mode = memory`). What that means here:
 
-- `open(":memory:", ..)` and `open_in_memory()` ask for `GkJournalMode::Memory` themselves, in place of the default `Wal`.
+- `open(":memory:", ..)` and `open_in_memory()` give a database of that handle's own, limited to 1 GiB, and ask for `GkJournalMode::Memory` themselves, in place of the default `Wal`.
 - Any other in-memory path (`file:name?mode=memory&cache=shared`, or a `vfs=memdb` URI whose name starts with `/`, such as `file:/name?vfs=memdb`) keeps your `writer_pragmas`. (A `memdb` name without the `/`, like a `mode=memory` URI without `cache=shared`, gives each connection a database of its own, and `open` refuses it.) With the default (`Wal`) the open fails with `GkSqliteErrorEnum::JournalModeRefused { kept: "memory", requested: Wal }`, whose message says why and what to set: `writer_pragmas.journal_mode = Some(GkJournalMode::Memory)` (or `None`).
-- Without WAL, readers and the writer take turns: a read waits for the write or transaction in progress, up to `busy_timeout`, instead of reading the last commit beside it. Keep in-memory databases for tests and scratch data; for reads that run beside writes, use a database file.
+- Without WAL, readers and the writer take turns: a read waits for the write, transaction or session in progress, up to `busy_timeout`, instead of reading the last commit beside it. Keep in-memory databases for tests and scratch data; for reads that run beside writes, use a database file.
 - A file database can be refused WAL too: on a network filesystem (NFS, SMB), in a directory where the `-wal` and `-shm` files cannot be created, or on a read-only medium. That is the same error, with a message for that case. The crate does not go on without WAL in silence: readers and the writer would block each other.
 
 ### Multi-Statement Transactions
@@ -296,7 +296,7 @@ What differs:
 
 ## Configuration
 
-`GkSqliteConfig::default()` reproduces the original behaviour. Use the builder to change it; `build()` validates:
+`GkSqliteConfig::default()` has the defaults in the table below. Use the builder to change them; `build()` validates:
 
 ```rust
 use adaptif_gatotkaca_sqlite::{
@@ -329,7 +329,7 @@ Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`. `open`
 | `writer_pragmas` | WAL, `synchronous=NORMAL` | `GkSqlitePragmas`: typed `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint`, `journal_size_limit`, `foreign_keys`, `locking_mode`, `query_only`, plus validated `extra` name/value pairs. Values are validated because `PRAGMA` text cannot bind parameters. |
 | `reader_pragmas` | `query_only` | `GkSqlitePragmas::reader_low_memory()` for small footprints. |
 | `reader_memory`, `writer_memory` | `GkMemorySizing::Auto` | The memory map and page cache: sized from the database file (mmap the file's size rounded up to a power of two MB, cache a quarter of it, at most `max_auto_cache_kib`, 64 MB by default), or 8 MB / 2 MB with no file; or a fixed `GkMemoryBudget`. Builder: `memory`, `reader_memory`, `writer_memory`. See [Memory](#memory-mmap-and-page-cache). |
-| `writer_thread` | `sqlite-writer-0` | `GkThreadOptions`: name prefix and stack size. |
+| `writer_thread` | prefix `sqlite-writer` (the thread is `sqlite-writer-0`) | `GkThreadOptions`: name prefix and stack size. |
 | `on_connection_open` | none | Runs on every new writer and reader connection after its pragmas. |
 | `spin` | `GkSpinOptions::ON` | `GkSpinOptions { writer, callers }`: whether the writer thread waits awake for the next write, and a blocked caller for its reply, a few microseconds before sleeping. `GkSpinOptions::OFF` (or `writer_spin(false)`, `caller_spin(false)`) sleeps at once, for battery-powered or CPU-limited hosts. See [Spinning off](#spinning-off). |
 | `committed_schema_only` | `false` | Whether `table_exists` / `column_exists` leave out tables of a transaction others have not committed. Off, a writer with a temporary or attached schema answers at once, and may report such a table. On, the question waits behind that transaction (`Timeout` after `busy_timeout`), also behind a guard the asking thread holds. |
@@ -497,6 +497,8 @@ txn.commit().await?;
 | `Timeout` | waited longer than `busy_timeout` behind another's transaction or file lock. `SQLITE_BUSY` is never returned |
 | `NotAutocommit` | a `read` closure left its reader inside a transaction |
 | `InvalidInput(&str)` | bad input, such as an invalid config |
+| `WriterSpawn(std::io::Error)` | the operating system would not start the writer thread |
+| `ReadNotRun` | a read handed to a `GkDbAsyncRead` was dropped without being run (the pool was shut down, or refused it) |
 | `JournalModeRefused { kept, requested }` | SQLite would not set the asked journal mode at open and kept `kept`: WAL on an in-memory database or a filesystem without shared memory. The message says why and what to set; see [In-memory databases cannot use WAL](#in-memory-databases-cannot-use-wal) |
 
 A write error is final for that statement: the crate does not retry it, and neither should your code. The one re-run is of writes that did nothing wrong: when another write of the same batch loses the shared commit, they run again, each alone, and only when they are certainly not committed (see [Batching](#batching-autobatch)). The reader path never retries on its own. Reads have no side effects, so you can retry them yourself if you want.
@@ -644,12 +646,22 @@ All tests live in `tests/`; every Rust file is an explicit `[[test]]` target (`a
 | `sqlite_api_surface` | `tests/api_surface.rs` | compile test: every public path of this crate (including `FastU64Map`, and `GkArc` from `adaptif-gatotkaca-threadpool`) still resolves |
 | `sqlite_features` | `tests/test_sqlite_features.rs` | writer channel, pragmas, connection hook, writer thread options, async API, session and batch regressions |
 | `sqlite_parity` | `tests/test_parity.rs` | what a `rusqlite` program expects: connection statements, attached and temporary tables, parameters, rows |
+| `sqlite_rusqlite_api` | `tests/test_rusqlite_api.rs` | the mirrored `Connection` API: parameters, query and pragma helpers, state, settings on every connection, hooks, backup, blobs, serialization, guards |
+| `sqlite_transaction_parity` | `tests/test_transaction_parity.rs` | the same transaction code through plain `rusqlite` and through this crate, compared |
+| `sqlite_design_goals` | `tests/test_design_goals.rs` | the design goals: no `SQLITE_BUSY`, shared commits, no panic kills the writer |
+| `sqlite_param_scratch` | `tests/test_param_scratch.rs` | the per-thread connection of `GkToSql` / `from_to_sql` goes away with its thread |
 | `sqlite_pragma` / `sqlite_reply` / `sqlite_queue` | `tests/test_{pragma,reply,queue}.rs` | the pragma, reply-oneshot and writer-queue modules |
 | `sqlite_bench_vs_rusqlite` | `tests/bench_vs_rusqlite.rs` | this crate vs plain rusqlite: reads, writes from 1, 4 and 8 clients, mixed load with one or three writers (`--ignored --nocapture`) |
 | `sqlite_bench_read_pool` | `tests/bench_read_pool.rs` | reads through a `GkReadPool` (`query_row_on`), one at a time and pipelined, beside reads on the calling thread and plain rusqlite (`--ignored --nocapture`) |
 
-Run them with `cargo test` from this directory, or with `just verify`: the gate that also runs the format check, clippy and the shell lint (see the `Justfile`). `scripts/standalone-check.sh` copies this repo alone to a scratch directory (no sibling, no
-`../adaptif-gatotkaca`) and runs fmt, `cargo build --all-targets`, clippy (`-D warnings`) and `cargo test` there (`STANDALONE_CHECK_ONLY=1` for `cargo check`). The scratch copy is made under `STANDALONE_TMP` (default `$HOME/standalone-check-scratch`, outside the `~/rust-dev` tree; its path is printed, it is removed on success and kept on failure or with `--keep`). The script also scans the copy for stray references to the main repo (explicit allow-list inside the script), asserts through `cargo metadata` (read with `jq`) that no `adaptif-gatotkaca-*` package comes from outside the closure, and runs `cargo clippy --all-targets -- -D warnings`. `Cargo.lock` is git-ignored in this repo, so a standalone build resolves fresh dependency versions from crates.io (main's lock file does not apply).
+Run them with `cargo test` from this directory, or with `just verify`: the gate that also runs the format check, clippy and the shell lint (see the `Justfile`).
+
+`scripts/standalone-check.sh` copies this repo alone to a scratch directory (no sibling, no `../adaptif-gatotkaca`) and checks it there:
+
+- It scans the copy for stray references to the main repo (an allow-list is in the script), and asserts through `cargo metadata` (read with `jq`) that no `adaptif-gatotkaca-*` package comes from outside the closure.
+- It then runs `cargo fmt --check`, `cargo build --all-targets`, `cargo clippy --all-targets -- -D warnings` and `cargo test`; with `STANDALONE_CHECK_ONLY=1`, `cargo check --all-targets` instead.
+- The copy is made under `STANDALONE_TMP` (default `$HOME/standalone-check-scratch`; not below a directory that holds the main repo). Its path is printed; it is removed on success and kept on failure or with `--keep`.
+- `Cargo.lock` is git-ignored, so the standalone build resolves fresh dependency versions from crates.io.
 
 ## License
 

@@ -18,15 +18,15 @@ its own. Callers see one handle, `GkSqliteDb`, that behaves as a rusqlite connec
 
 ## What it is for, in order
 
-1. **Correctness of the data.** No committed write is lost, no failed write is kept, one thread's writes are never
-   reordered, no read returns wrong rows.
+1. **Correctness of the data.** No committed write is lost, no write the caller was told failed is kept (beyond what
+   rusqlite itself keeps), one thread's writes are never reordered, no read returns wrong rows.
 2. **No leaks.** Whatever a thread, a queue or a database no longer needs is freed, at the latest at the next use.
 3. **No panic kills the writer.** It is the only thread that writes: if it died, every caller would fail for good.
 4. **No caller sees `SQLITE_BUSY`.** A wait that has to end, ends in `Timeout`.
 5. **Throughput.** Concurrent writes much faster than rusqlite; reads no slower.
 6. **rusqlite parity**, wherever the above allow.
 
-The order is the owner's (AGENTS.md); each section below serves one or more of these.
+The order is the owner's ([AGENTS.md](AGENTS.md)); each section below serves one or more of these.
 
 ## The shape
 
@@ -83,10 +83,11 @@ replies. A caller holding an acknowledgement can therefore read its write at onc
 for the writer and never fall back to it.
 
 **The seat.** Two thread hand-offs cost more than a small statement on a busy machine. So while the writer thread
-sleeps with nothing open and nothing queued, it lends its state (`GkWriterSeat`): a plain `execute` then runs on the
-calling thread, on the same writer connection, as rusqlite would. An atomic says who holds the seat; the writer takes
-it back before its next message, and a caller backs off while anything is queued, so it never overtakes its own
-earlier writes. Under load the writer never sleeps, and writes share commits again.
+sleeps with nothing open and nothing queued, in autocommit mode, it lends its state (`GkWriterSeat`): a plain
+synchronous `execute` then runs on the calling thread, on the same writer connection, as rusqlite would, and commits
+alone. An atomic says who holds the seat; the writer takes it back before its next message, and a caller backs off
+while anything is queued, so it never overtakes its own earlier writes. Under load the writer never sleeps, and
+writes share commits again.
 
 ## Transactions and who holds the writer
 
@@ -136,16 +137,12 @@ grows with time, with threads that came and went, or with databases opened and d
 
 ## Constraints that shape the code
 
-- No `Mutex`, `RwLock` or `Condvar` on the read or write path: atomics, the Treiber channel and a oneshot for replies.
-- No trait objects: a stored closure is kept as a pointer with functions compiled for its type (`erased_closure!`).
-- No `std::sync::Arc`: intrusive counts instead.
-- Fields ordered from largest to smallest.
-- The public API is a compatibility surface, except what is rusqlite's own, which follows the rusqlite in use.
-
-AGENTS.md has the full list, and the reasons.
+No locks on the read or write path, no trait objects (a stored closure is a pointer with functions compiled for its
+type, `erased_closure!`), no `std::sync::Arc`, fields ordered from largest to smallest: these are rules, listed in
+[AGENTS.md](AGENTS.md), "Code rules".
 
 ## Where the design falls short today
 
-Another process holding the file's lock can still make callers wait out `busy_timeout`; reads beside a busy writer are
-slower than plain rusqlite. These and the rest are listed, with what a fix would take, in RUSQLITE_PARITY.md, "Where
-the code misses the goals today".
+Another process holding the file's lock can still make callers wait out `busy_timeout`, and reads beside a busy
+writer are slower than plain rusqlite. These and the rest are listed, with what a fix would take, in
+[RUSQLITE_PARITY.md](RUSQLITE_PARITY.md), "Where the code misses the goals today".

@@ -7,7 +7,7 @@
    READS SHALL BE NO SLOWER THAN PLAIN RUSQLITE.**
 3. **NO PANIC, IN ANY CASE, SHALL EVER KILL THE LONE WRITER `std::thread`.**
 
-**ORDER OF PRIORITY (the same as in `AGENTS.md`; the higher wins): 1. CORRECTNESS OF THE DATA. 2. NO LEAKS. 3. GOAL 3.
+**ORDER OF PRIORITY (the same as in [`AGENTS.md`](AGENTS.md); the higher wins): 1. CORRECTNESS OF THE DATA. 2. NO LEAKS. 3. GOAL 3.
 4. GOAL 1. 5. GOAL 2. 6. RUSQLITE PARITY.**
 
 The owner has also decided: a wait that has to end, ends in `Timeout`; an idle transaction is rolled back; and a
@@ -16,8 +16,9 @@ The owner has also decided: a wait that has to end, ends in `Timeout`; an idle t
 Within the goals, the crate does what `rusqlite` does, as a program with one connection per caller would see it: what a
 call returns and what ends up in the table. Every difference is listed here, with its reason.
 
-`tests/test_transaction_parity.rs` runs the same code through plain `rusqlite` and through this crate and compares the
-two. `tests/test_design_goals.rs` holds the goals, and the differences they need.
+[`tests/test_transaction_parity.rs`](tests/test_transaction_parity.rs) runs the same code through plain `rusqlite` and
+through this crate and compares the two. [`tests/test_design_goals.rs`](tests/test_design_goals.rs) holds the goals,
+and the differences they need.
 
 ## What plays which part
 
@@ -94,7 +95,7 @@ Defects against the goals, not accepted differences.
 | 1 | Behind such a lock, queued writes time out one after another, each after its own wait | Each begins on its own | Fail what is queued together |
 | 2 | Reads are slower than `rusqlite` beside a busy writer: on a Linux desktop, 0.72x with four readers and one writer (point reads alone, 0.95x to 1.00x) | Not investigated | Profile before changing anything |
 
-The read figures, and the write figures in the README (1.20x with 4 clients, 1.52x with 8), were measured before the
+The read figures, and the write figures in the [README](README.md#benchmarks) (1.20x with 4 clients, 1.52x with 8), were measured before the
 changes of 2026-12-11 and have not been rerun in full.
 
 ## Accepted by the owner
