@@ -5,6 +5,11 @@
 
 use adaptif_gatotkaca_sqlite::{GkArc, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, rusqlite};
 use rusqlite::Connection;
+use std::{
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 use tempfile::TempDir;
 
 const TABLES: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY);
@@ -377,17 +382,7 @@ fn a_write_batched_with_a_failing_one_is_not_failed_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(&dir, true);
         db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let holder = db.clone();
-        let holding = std::thread::spawn(move || {
-            holder.writer_connection(move |_| {
-                started_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                Ok(())
-            })
-        });
-        started_rx.recv().unwrap();
+        let (release_tx, holding) = hold_writer(&db);
         // Queued while the writer is held: they share a commit.
         let writes = [
             "INSERT INTO t VALUES (2)",
@@ -409,13 +404,17 @@ fn pragma_busy_timeout_governs_the_wait_behind_a_transaction() {
     let db = open(&dir, true);
     db.execute_batch("PRAGMA busy_timeout = 100").unwrap();
     let transaction = db.unchecked_transaction().unwrap();
-    let started = std::time::Instant::now();
-    std::thread::scope(|scope| {
+    let started = Instant::now();
+    thread::scope(|scope| {
         let other = scope.spawn(|| db.execute("INSERT INTO t VALUES (1)", ()));
-        assert!(other.join().unwrap().is_err());
+        let waited = other.join().unwrap();
+        assert!(
+            matches!(waited, Err(GkSqliteErrorEnum::Timeout)),
+            "{waited:?}"
+        );
     });
     // The default is 5 s.
-    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert!(started.elapsed() < Duration::from_secs(3));
     transaction.rollback().unwrap();
 }
 
@@ -436,20 +435,39 @@ fn a_guard_set_to_panic_leaves_the_transaction_as_rusqlite_does() {
     assert_eq!(db.in_transaction(), !conn.is_autocommit());
 }
 
+/// Holds the writer in a `writer_connection` closure until the returned sender sends: writes queued meanwhile share a
+/// commit. The handle gives the closure's result.
+fn hold_writer(
+    db: &GkArc<GkSqliteDb>,
+) -> (
+    mpsc::Sender<()>,
+    thread::JoinHandle<Result<(), GkSqliteErrorEnum>>,
+) {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let holder = db.clone();
+    let holding = thread::spawn(move || {
+        holder.writer_connection(move |_| {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        })
+    });
+    started_rx.recv().unwrap();
+    (release_tx, holding)
+}
+
 /// A minimal executor for the async writes, with a deadline.
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
             return value;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "future did not finish"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        assert!(Instant::now() < deadline, "future did not finish");
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -509,12 +527,9 @@ fn ending_no_transaction_does_not_wait_for_anothers() {
     let db = open(&dir, true);
     let session = db.begin_session().unwrap();
     for sql in ["COMMIT", "ROLLBACK"] {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let gk = db.execute(sql, ()).map(drop).map_err(words);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "{sql}"
-        );
+        assert!(started.elapsed() < Duration::from_secs(2), "{sql}");
         let rusqlite = conn.execute(sql, []).map(drop).map_err(|e| e.to_string());
         assert_eq!(gk, rusqlite, "{sql}");
     }
@@ -536,20 +551,11 @@ fn a_write_committed_before_a_hooks_error_is_not_run_again() {
         Ok(())
     })
     .unwrap();
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let holder = db.clone();
-    let holding = std::thread::spawn(move || {
-        let _ = holder.writer_connection(move |_| {
-            started_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-            Ok(())
-        });
-    });
-    started_rx.recv().unwrap();
+    let (release_tx, holding) = hold_writer(&db);
     let writes = [1, 2, 3].map(|n| db.execute_async("INSERT INTO log VALUES (?1)", [n]));
     release_tx.send(()).unwrap();
-    holding.join().unwrap();
+    // The holding closure's own result is not what is tested here.
+    let _ = holding.join().unwrap();
     for write in writes {
         assert!(block_on(write).is_err());
     }

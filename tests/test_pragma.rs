@@ -2,6 +2,7 @@
 // Import Definition
 // ============================================================================
 
+use adaptif_gatotkaca_sqlite::counter::GkCompactStr;
 use adaptif_gatotkaca_sqlite::error::GkSqliteErrorEnum;
 use adaptif_gatotkaca_sqlite::pragma::*;
 use adaptif_gatotkaca_sqlite::rusqlite::{Connection, OpenFlags};
@@ -31,8 +32,6 @@ fn fresh() -> (TempDir, String, Connection) {
 fn name(s: &str) -> GkCompactStr {
     GkCompactStr::new(s)
 }
-
-use adaptif_gatotkaca_sqlite::counter::GkCompactStr;
 
 // ============================================================================
 // Defaults

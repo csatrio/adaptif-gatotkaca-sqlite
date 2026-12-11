@@ -763,6 +763,8 @@ fn a_byte_order_mark_does_not_hide_the_keyword() {
     assert_eq!(on_writer(db, "PRAGMA foreign_keys"), 0);
     db.execute_batch("\u{FEFF}BEGIN; CREATE TABLE b(a); COMMIT;")
         .unwrap();
+    assert!(!db.in_transaction());
+    assert_eq!(int(db, "SELECT count(*) FROM b"), 0);
 }
 
 #[test]
@@ -783,6 +785,10 @@ fn reading_the_journal_mode_first_does_not_stop_a_batch_changing_it() {
     assert_eq!(int(db, "SELECT count(*) FROM j"), 0); // opens this thread's reader
     db.execute_batch("PRAGMA journal_mode; PRAGMA journal_mode=DELETE;")
         .unwrap();
+    let mode: String = db
+        .query_row("PRAGMA journal_mode", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
 }
 
 /// Only the database being read is off limits inside a row callback.

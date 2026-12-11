@@ -3,9 +3,12 @@
 //! 2. THROUGHPUT UNDER MULTITHREADING: WRITES ARE SERIALIZED AND SHARE COMMITS.
 //! 3. NO PANIC, IN ANY CASE, SHALL KILL THE LONE WRITER THREAD.
 
-use adaptif_gatotkaca_sqlite::{GkArc, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, rusqlite};
+use adaptif_gatotkaca_sqlite::{
+    GkArc, GkJournalMode, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqlitePragmas, rusqlite,
+};
 use rusqlite::Connection;
 use std::{
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -51,8 +54,13 @@ fn is_busy<T>(result: &Result<T, GkSqliteErrorEnum>) -> bool {
 fn write_beside(path: std::path::PathBuf) {
     let other = Connection::open(path).unwrap();
     other.busy_timeout(Duration::ZERO).unwrap();
-    // Refused: the writer holds the write lock from the start.
-    assert!(other.execute("INSERT INTO t VALUES (1)", []).is_err());
+    // Refused as busy: the writer holds the write lock from the start.
+    let refused = other.execute("INSERT INTO t VALUES (1)", []);
+    assert!(
+        matches!(&refused, Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::DatabaseBusy),
+        "{refused:?}"
+    );
 }
 
 // ============================================================================
@@ -209,11 +217,11 @@ fn every_way_of_setting_busy_timeout_sets_the_wait_behind_a_transaction() {
 fn a_commit_refused_by_another_connection_is_waited_for_once() {
     let config = GkSqliteConfig::builder()
         .busy_timeout(Duration::from_millis(500))
-        .writer_pragmas(adaptif_gatotkaca_sqlite::GkSqlitePragmas {
-            journal_mode: Some(adaptif_gatotkaca_sqlite::GkJournalMode::Delete),
+        .writer_pragmas(GkSqlitePragmas {
+            journal_mode: Some(GkJournalMode::Delete),
             ..GkSqliteConfig::default().writer_pragmas
         })
-        .reader_pragmas(adaptif_gatotkaca_sqlite::GkSqlitePragmas {
+        .reader_pragmas(GkSqlitePragmas {
             journal_mode: None,
             ..GkSqliteConfig::default().reader_pragmas
         })
@@ -318,8 +326,7 @@ fn a_waker_that_panics_leaves_the_writer_running() {
     let (_dir, db) = open();
     let waker = std::task::Waker::from(std::sync::Arc::new(GkPanics));
     let mut context = std::task::Context::from_waker(&waker);
-    // Queued behind a session, so that the waker is in place when the writer answers; and one left unanswered, which
-    // is woken as it is dropped.
+    // Queued behind a session, so that the waker is in place when the writer answers.
     let session = db.begin_session().unwrap();
     let mut answered = std::pin::pin!(db.execute_async("INSERT INTO t VALUES (1)", ()));
     assert!(std::future::Future::poll(answered.as_mut(), &mut context).is_pending());
@@ -331,15 +338,14 @@ fn a_waker_that_panics_leaves_the_writer_running() {
 /// The net under everything else: the writer's own code, here made to panic by the application's logger.
 #[test]
 fn a_panic_anywhere_on_the_writer_thread_is_survived() {
-    static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ARMED: AtomicBool = AtomicBool::new(false);
     struct GkLogger;
     impl log::Log for GkLogger {
         fn enabled(&self, _: &log::Metadata<'_>) -> bool {
             true
         }
         fn log(&self, record: &log::Record<'_>) {
-            if record.args().to_string().contains("was idle")
-                && ARMED.swap(false, std::sync::atomic::Ordering::SeqCst)
+            if record.args().to_string().contains("was idle") && ARMED.swap(false, Ordering::SeqCst)
             {
                 panic!("expected by the test: the logger");
             }
@@ -353,14 +359,11 @@ fn a_panic_anywhere_on_the_writer_thread_is_survived() {
         .build()
         .unwrap();
     let (_dir, db) = open_with(config);
-    ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+    ARMED.store(true, Ordering::SeqCst);
     db.execute("BEGIN", ()).unwrap();
     db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
     thread::sleep(Duration::from_millis(500));
-    assert!(
-        !ARMED.load(std::sync::atomic::Ordering::SeqCst),
-        "it panicked"
-    );
+    assert!(!ARMED.load(Ordering::SeqCst), "it panicked");
     // The transaction is gone, its thread is told, and the writer goes on.
     assert!(matches!(
         db.execute("INSERT INTO t VALUES (2)", ()),

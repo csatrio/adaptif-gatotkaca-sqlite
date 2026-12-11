@@ -459,8 +459,8 @@ fn payload_types() {
     });
 }
 
-/// 4 requester threads x 5_000 pairs; every 4th mode uses a different receive style, every
-/// other reply is delayed (park path), every 7th sender is dropped unsent.
+/// 4 requester threads x 5_000 pairs; the receive style cycles over four (`wait` twice, the future,
+/// `wait_timeout`), every odd reply is delayed (park path), every 7th sender is dropped unsent.
 #[test]
 fn stress_four_threads() {
     const THREADS: usize = 4;

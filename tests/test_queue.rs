@@ -56,7 +56,7 @@ fn join_all(handles: Vec<thread::JoinHandle<()>>) {
 }
 
 /// A payload of about the size of the real writer message.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct GkPayload {
     pad: [u8; 184],
     seq: u64,
@@ -307,7 +307,8 @@ fn creating_and_dropping_many_queues_is_fast() {
     // the open queues still work from this thread
     for (tx, rx) in &mut live {
         assert!(tx.send(GkPayload::new(1, 1)).is_ok(), "queue is open");
-        recv_limited(rx);
+        // the message of its round first, then this one
+        assert_eq!(recv_limited(rx).producer, 0);
         assert_eq!(recv_limited(rx).seq, 1);
     }
     assert!(
