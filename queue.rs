@@ -285,11 +285,8 @@ impl GkTlsSender {
     /// else after as many uses as the sender holds nodes, so that the walk of its nodes costs one step per use. Whether
     /// the sender still holds more than its slab. `sending` is 1 when called for a send, which counts as queued already.
     fn trim(&mut self, sending: usize) -> bool {
-        let slab = self.shared.slab;
-        // SAFETY: `sender` is the live box `new` made, and nothing else borrows it while `self` is borrowed.
-        let nodes = unsafe { (self.nodes)(self.sender) };
         // BRANCH: not grown, the usual case
-        if nodes <= slab {
+        if !self.grown() {
             return false;
         }
         // BRANCH: messages are queued and the last try is recent: the burst may go on
@@ -297,11 +294,18 @@ impl GkTlsSender {
             self.shrink_in -= 1;
             return true;
         }
-        // SAFETY: as above.
+        // SAFETY: `sender` is the live box `new` made, and nothing else borrows it while `self` is borrowed.
         let nodes = unsafe { (self.shrink)(self.sender) };
-        let grown = nodes > slab;
+        let grown = nodes > self.shared.slab;
         self.shrink_in = if grown { nodes } else { 0 };
         grown
+    }
+
+    /// Whether the sender holds more nodes than its slab: it grew for a burst.
+    #[inline]
+    fn grown(&self) -> bool {
+        // SAFETY: `sender` is the live box `new` made, and nothing else borrows it while `self` is borrowed.
+        unsafe { (self.nodes)(self.sender) > self.shared.slab }
     }
 
     /// The sender, if it is one for messages of type `T`.
@@ -336,6 +340,7 @@ thread_local! {
 fn note_grown(grown: bool) {
     // BRANCH: nothing to note (the usual case: no sender grew)
     if grown {
+        // `Err`: the thread is exiting, and its senders are freed with it.
         let _ = GROWN.try_with(|cell| cell.set(true));
     }
 }
@@ -368,7 +373,8 @@ pub fn sweep_thread_senders() {
     let _ = SENDERS.try_with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut() {
             sweep_closed(&mut map, &mut dead);
-            // BRANCH: a sender grew (rare): try to shrink every grown one
+            // BRANCH: a sender grew (rare): try to shrink every grown one. `Err` (read as `false`): the thread is
+            // exiting, and its senders are freed with it.
             if GROWN.try_with(Cell::get).unwrap_or(false) {
                 let mut grown = false;
                 for entry in map.values_mut() {
@@ -430,15 +436,15 @@ fn send_treiber<T: Send + 'static>(tx: &GkWriterTx<T>, value: T) -> Result<(), T
             return create_and_send(&mut map, tx, &mut slot);
         };
         // Before the send, which would hold a node. `GkWriterTx::send` counted it as queued already.
-        note_grown(entry.trim(1));
+        entry.trim(1);
         // BRANCH: this thread already has a sender for the queue (the hot path; ids are unique, so the type matches)
-        match entry.sender::<T>() {
-            Some(sender) => {
-                send_slot(sender, &mut slot);
-                true
-            }
-            None => false,
-        }
+        let Some(sender) = entry.sender::<T>() else {
+            return false;
+        };
+        send_slot(sender, &mut slot);
+        // After the send, which may be the one that grew the sender: the thread's reads then shrink it.
+        note_grown(entry.grown());
+        true
     });
     // The borrow is over: dead senders may run message destructors now.
     drop(dead);
@@ -744,5 +750,20 @@ mod tests {
         sweep_thread_senders();
         assert_eq!(sender_nodes(id), Some(4));
         assert!(!GROWN.with(Cell::get), "nothing is left grown to look at");
+    }
+
+    #[test]
+    fn a_thread_whose_last_send_grew_its_sender_shrinks_back_at_its_next_read() {
+        let config = GkWriterQueueConfig { capacity: 4 };
+        let (tx, mut rx) = writer_queue::<u32>(&config).unwrap();
+        // The fifth send is the one that grows the sender, and the thread sends nothing after it.
+        for i in 0..5 {
+            tx.send(i).unwrap();
+        }
+        let id = tx.id();
+        assert!(sender_nodes(id).unwrap() > 4);
+        assert_eq!(drain(&mut rx).len(), 5);
+        sweep_thread_senders();
+        assert_eq!(sender_nodes(id), Some(4));
     }
 }

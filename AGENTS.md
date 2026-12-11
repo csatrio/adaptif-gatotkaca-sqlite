@@ -64,7 +64,9 @@ What that asks of a change:
 - The code does not meet every goal everywhere today. The gaps are listed in `RUSQLITE_PARITY.md`, "Where the code
   misses the goals today": don't widen them, and take a gap off the list only with a test that shows it closed.
 
-These instructions are for changing this repository. What the crate does, and how an application uses it (install,
+These instructions are for changing this repository. Why the crate is built the way it is (one writer, batches,
+routing, the seat, who holds a transaction, the read path, containment, ownership) is in [DESIGN.md](DESIGN.md): read
+it before changing the read or write path. What the crate does, and how an application uses it (install,
 API, transactions, sessions, async, errors), is in [README.md](README.md). Usage recipes belong in the
 README; rules for working on the code belong here.
 
@@ -225,6 +227,8 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 
 ## Documents
 
+- `DESIGN.md`: the design and its reasons. Update it when a change alters the shape it describes (a new thread, queue,
+  connection, way of committing or of holding the writer); keep the rules here and the usage in the README.
 - `README.md`: the usage recipe, configuration, benchmarks and tests. Update it when the public API or its behaviour
   changes.
 - `RUSQLITE_PARITY.md`: how transactions and commits compare with rusqlite, and where the code misses the design goals.
