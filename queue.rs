@@ -502,12 +502,6 @@ impl<T: Send + 'static> GkWriterTx<T> {
         send_treiber(self, value).map(|()| std::mem::forget(counted))
     }
 
-    /// The id this thread's sender of the queue is kept under.
-    #[cfg(test)]
-    pub(crate) fn id(&self) -> u64 {
-        self.shared.id
-    }
-
     /// Messages sent to this queue that its consumer has not yet [`taken`](GkWriterRx::taken). A message this thread
     /// sent is counted from the moment `send` began.
     #[inline]
@@ -721,7 +715,7 @@ mod tests {
         for i in 0..100 {
             tx.send(i).unwrap();
         }
-        let id = tx.id();
+        let id = tx.queue_id();
         assert!(
             sender_nodes(id).unwrap() > 4,
             "the sender grew for the burst"
@@ -744,7 +738,7 @@ mod tests {
         for i in 0..50 {
             tx.send(i).unwrap();
         }
-        let id = tx.id();
+        let id = tx.queue_id();
         assert!(sender_nodes(id).unwrap() > 4);
         assert_eq!(drain(&mut rx).len(), 50);
         // The database sweeps at every read.
@@ -761,7 +755,7 @@ mod tests {
         for i in 0..5 {
             tx.send(i).unwrap();
         }
-        let id = tx.id();
+        let id = tx.queue_id();
         assert!(sender_nodes(id).unwrap() > 4);
         assert_eq!(drain(&mut rx).len(), 5);
         sweep_thread_senders();

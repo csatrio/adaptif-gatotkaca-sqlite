@@ -529,7 +529,7 @@ mod slot_tests {
             })
             .ok()
             .unwrap();
-        let closed = a.writer.sender().id();
+        let closed = a.writer.sender().queue_id();
         thread::scope(|scope| {
             scope.spawn(move || drop(a));
         });

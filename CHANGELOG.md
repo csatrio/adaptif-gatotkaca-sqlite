@@ -34,6 +34,7 @@
 - A thread that exited holding a transaction could keep the file's write lock for up to an hour when nothing was queued behind it, and a write waiting behind it got `Timeout`: the exit is now noticed within 10 ms.
 - The writer's list of exited threads grew for as long as its queue never emptied.
 - A pooled read (`read_on` and the other `*_on` methods) whose closure panicked with a payload that panics when dropped answered `ReadNotRun` instead of `Panic`.
+- An `on_connection_open` hook that panicked with a payload that panics when dropped could kill the writer as it started (the open failed with `WRITER_START`), or reach the caller's read; it is now the hook's own `Panic`.
 - The `config()` of an in-memory database asked for `journal_mode=MEMORY`, so a file database opened with it had no WAL.
 - `execute_batch` reported 0 changed rows (`GkSqliteWriteOutcome::rows`, `changes()`); `execute` of a statement that changes no row (DDL) could report another caller's count.
 - A temporary table made with `execute_many`, and a `PRAGMA temp.*` setting, were read from the reader's own `temp`.
