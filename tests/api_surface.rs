@@ -150,11 +150,15 @@ fn async_guards_and_pooled_reads_resolve_and_are_send() {
     let _ = begin;
     let new: fn(std::num::NonZeroUsize, usize) -> std::io::Result<GkReadPool> = GkReadPool::new;
     let _ = new;
-    let shared: fn(adaptif_gatotkaca_sqlite::GkThreadPool) -> GkReadPool =
-        GkReadPool::from_threadpool;
+    // The pool is the interface: any `BlockingExecutor` goes in, and the same type comes back out.
+    let shared: fn(adaptif_gatotkaca_sqlite::GkThreadPool) -> GkReadPool = GkReadPool::with_pool;
     let get: fn(&GkReadPool) -> &adaptif_gatotkaca_sqlite::GkThreadPool =
         GkReadPool::get_threadpool;
     let _ = (shared, get);
+    let built: fn(adaptif_gatotkaca_sqlite::GkThreadPool) -> GkReadPool =
+        |pool| GkReadPool::builder().with_pool(pool).build();
+    let own: fn() -> std::io::Result<GkReadPool> = || GkReadPool::builder().build();
+    let _ = (built, own);
     let db = GkSqliteDb::open(":memory:", GkSqliteConfig::default()).unwrap();
     let read = db.read_on(&GkInline, |conn| {
         Ok(conn.query_row("SELECT 7", [], |r| r.get::<_, i64>(0))?)

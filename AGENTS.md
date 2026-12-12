@@ -121,8 +121,9 @@ async, errors) is in [README.md](README.md). See "Documents" at the end for what
   executor or an MPMC queue: the writer's `GkTreiberChannel` (many producers, one consumer) is the writer's only
   queue, and reads go to a pool only through `GkDbAsyncRead`, whose `spawn_read` is generic over the closure and its
   result, never a trait object.
-- `GkReadPool` (`read_pool.rs`) is the one pool the crate has: on a `GkThreadPool` (`adaptif-gatotkaca-threadpool`),
-  a fixed one it builds or one the application passes in (`from_threadpool`).
+- `GkReadPool` (`read_pool.rs`) is the one pool the crate has: over the `BlockingExecutor` interface of `adaptif-gatotkaca-threadpool`
+  (generic, static dispatch, no `dyn`): a `GkThreadPool` it builds (the default), or any executor the application passes in
+  (`with_pool`, also on `GkReadPoolBuilder`). `GkThreadPool` stays for the default and for tests.
   - It keeps no ownership flag: the thread pool's owner handle alone can shut it down (threadpool 0.3.0), so `Drop`
     just calls `shutdown_timeout`, which does nothing on a clone.
   - It has no bound of its own: a read waits in the thread pool's queue. A read handed to it waits for the executor,
@@ -214,7 +215,7 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `async_transaction.rs`: `GkAsyncTransaction` and `GkAsyncSavepoint`, the async guards, and `GkBeginFuture`. A
   future dropped before its answer must leave no session holding the writer (`GkBeginTicket` in `writer.rs`), and a
   guard's undo sent from `Drop` must not be overtaken by its next message.
-- `read_pool.rs`: `GkDbAsyncRead` and `GkReadPool` (on `adaptif-gatotkaca-threadpool`'s `GkThreadPool`).
+- `read_pool.rs`: `GkDbAsyncRead` and `GkReadPool` (over `adaptif-gatotkaca-threadpool`'s `BlockingExecutor`; `GkThreadPool` by default).
 - `u64map.rs`: `FastU64Map` / `SqliteFastU64Map`, the identity-hashed `u64` map of the thread-local registries.
 - `sqltext.rs`: `GkSqlText`.
 - `sqlscan.rs`: byte-level and SIMD string helpers (blanks and comments, words, whole-word search, UTF-8, quoted

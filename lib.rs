@@ -27,7 +27,7 @@ mod transaction_api;
 mod u64map;
 pub mod writer;
 
-pub use adaptif_gatotkaca_threadpool::GkThreadPool;
+pub use adaptif_gatotkaca_threadpool::{BlockingExecutor, GkThreadPool};
 pub use adaptif_gatotkaca_threadpool::{GkArc, GkCount, Intrusive};
 pub use async_api::GkSqliteFuture;
 pub use async_transaction::{
@@ -39,7 +39,7 @@ pub use crossbeam_utils;
 pub use error::{GkOptionalExtension, GkPanicError, GkSqliteError, GkSqliteErrorEnum};
 pub use pragma::{GkJournalMode, GkSqlitePragmas};
 pub use queue::GkQueueError;
-pub use read_pool::{GkDbAsyncRead, GkReadPool};
+pub use read_pool::{GkDbAsyncRead, GkGivenPool, GkOwnThreads, GkReadPool, GkReadPoolBuilder};
 pub use reader::{GkSqliteReader, query_map, query_row};
 pub use router::{is_explicit_transaction_sql, is_readonly_batch, is_readonly_statement};
 pub use rusqlite;

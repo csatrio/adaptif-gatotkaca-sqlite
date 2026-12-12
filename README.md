@@ -56,7 +56,7 @@ Add `adaptif-gatotkaca-sqlite` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-adaptif-gatotkaca-sqlite = "0.5"
+adaptif-gatotkaca-sqlite = "0.6"
 ```
 
 SQLite is bundled (`rusqlite` with the `bundled` feature), so no system library is needed. The minimum Rust version is 1.93.
@@ -252,7 +252,7 @@ A `rusqlite` program has one connection. Here there is a writer connection and a
 `GkSqliteDb` mirrors the methods of rusqlite's `Connection`, with the same names and arguments where the design allows. The ones behind a rusqlite feature are behind the same feature of this crate, which turns rusqlite's on:
 
 ```toml
-adaptif-gatotkaca-sqlite = { version = "0.5", features = ["functions", "hooks", "backup"] } # or "modern-full" for all
+adaptif-gatotkaca-sqlite = { version = "0.6", features = ["functions", "hooks", "backup"] } # or "modern-full" for all
 ```
 
 Where each runs, since there are several connections:
@@ -395,7 +395,7 @@ pragmas.validate().expect("valid pragmas");
 The cargo feature `hooks` (off by default) adds the methods that register hooks, as rusqlite's feature of the same name does. It changes nothing about transactions.
 
 ```toml
-adaptif-gatotkaca-sqlite = { version = "0.5", features = ["hooks"] }
+adaptif-gatotkaca-sqlite = { version = "0.6", features = ["hooks"] }
 ```
 
 `preupdate_hook`, `session` and `modern-full` turn it on too. `db.commit_hook`, `db.rollback_hook`, `db.update_hook` and `db.wal_hook` register on the writer connection, and `db.authorizer` on every connection; `None` removes a hook. They are rusqlite's hooks, with what follows from one writer serving every caller:
@@ -435,7 +435,7 @@ On an async runtime, a read on the calling thread stalls that worker thread for 
 
 A pool is anything that implements `GkDbAsyncRead`: one method, `spawn_read(&self, read)`, which takes a `FnOnce() -> R` when it is called, runs it once on a thread of its choosing (or drops it), and returns a future of `Option<R>`: `None` ends the read with `GkSqliteErrorEnum::ReadNotRun`. With tokio that is `let task = tokio::task::spawn_blocking(read); async move { task.await.ok() }`.
 
-`GkReadPool` is the ready-made one. `GkReadPool::new(threads, queue_capacity)` (or `with_options`) builds its own thread pool; `GkReadPool::from_threadpool(pool)` reads on a `GkThreadPool` you already have, and `get_threadpool()` hands it out, so other blocking work can share the threads. A thread pool is shut down by its owner, the handle `new` or `build` returned, never by a clone. So dropping a `GkReadPool` shuts down a thread pool it built (for every clone of it) or one you handed over by passing the owner; pass a clone to keep the pool.
+`GkReadPool` is the ready-made one. `GkReadPool::new(threads, queue_capacity)` (or `with_options`) builds its own thread pool; `GkReadPool::builder().threads(n).build()` is the same with named settings. `GkReadPool::with_pool(pool)` (or `builder().with_pool(pool).build()`) reads on any executor that implements `adaptif-gatotkaca-threadpool`'s `BlockingExecutor` interface: a `GkThreadPool` you already have, or an adapter over another engine. `get_threadpool()` hands it out as that type, so other blocking work can share the threads. A `GkThreadPool` is shut down by its owner, the handle `new` or `build` returned, never by a clone. So dropping a `GkReadPool` shuts down and waits for a thread pool it built (for every clone of it); one handed to `with_pool` as the owner has its shutdown begun, without the wait (the interface has no shutdown call). Pass a clone to keep the pool.
 
 Its own pool is a fixed set of threads of `adaptif-gatotkaca-threadpool`'s `GkThreadPool` (lock-free per-producer rings; any free thread takes the next read). Handing a read over never waits: the read waits in the pool's queue for a free thread, and you await its future. It never hands a read back or runs it elsewhere. The second argument of `new` is the room each spawning thread's queue starts with (the thread pool's `queue_capacity`); a burst beyond it doubles that queue, which keeps its largest size until the pool drops.
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0 - the read pool over the BlockingExecutor interface
+
+### Breaking
+- `adaptif-gatotkaca-threadpool` 0.4.0. `GkReadPool<E: BlockingExecutor = GkThreadPool>` is generic over that crate's `BlockingExecutor` interface (re-exported at the root), so reads can run on any blocking executor, such as an adapter over tokio's `spawn_blocking`. `GkThreadPool` stays the default, for `new` / `with_options` and for tests.
+  - `GkReadPool::from_threadpool` is replaced by `GkReadPool::with_pool(impl BlockingExecutor)`, and `get_threadpool` returns `&E`, the executor as the interface's type (`&GkThreadPool` for the default). The interface has no shutdown call: dropping a pool given to `with_pool` begins the executor's own shutdown if it owns it, and no longer waits for the threads to exit. A pool the crate built (`new`, `with_options`, `builder().build()`) still waits.
+
+### Added
+- `GkReadPool::builder()` (`GkReadPoolBuilder`): `threads`, `queue_capacity`, `options`, `build`, or `with_pool(executor)` to read on the application's own executor, which takes the place of the three thread settings.
+
 ## 0.5.0 - design goals first: no SQLITE_BUSY, no writer death, async never blocks, rusqlite 0.44
 
 ### Breaking

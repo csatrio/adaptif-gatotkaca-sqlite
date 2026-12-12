@@ -1714,7 +1714,7 @@ fn a_batch_whose_commit_fails_reports_sqlites_message() {
 
 mod pooled_reads {
     use super::*;
-    use adaptif_gatotkaca_sqlite::{GkDbAsyncRead, GkReadPool, GkThreadPool};
+    use adaptif_gatotkaca_sqlite::{BlockingExecutor, GkDbAsyncRead, GkReadPool, GkThreadPool};
     use std::num::NonZeroUsize;
 
     fn pool(threads: usize, queue: usize) -> GkReadPool {
@@ -1882,7 +1882,7 @@ mod pooled_reads {
     fn a_thread_pool_given_to_the_read_pool_outlives_it() {
         let (_dir, db) = open_seeded();
         let shared = GkThreadPool::new(1);
-        let reads = GkReadPool::from_threadpool(shared.clone());
+        let reads = GkReadPool::with_pool(shared.clone());
         // Other work of the application's, on the same threads.
         let thread = block_on(reads.get_threadpool().spawn(|| thread::current().id())).unwrap();
         let read = db.read_on(&reads, |_| Ok(thread::current().id()));
@@ -1895,7 +1895,7 @@ mod pooled_reads {
         );
 
         // Shut down by the application: a read handed over afterwards is not run.
-        let reads = GkReadPool::from_threadpool(shared.clone());
+        let reads = GkReadPool::with_pool(shared.clone());
         shared.shutdown_timeout(Duration::MAX);
         assert!(
             reads.get_threadpool().is_shutdown(),
@@ -1913,9 +1913,75 @@ mod pooled_reads {
         let owner = GkThreadPool::new(1);
         let clone = owner.clone();
         assert!(owner.is_my_pool() && !clone.is_my_pool());
-        drop(GkReadPool::from_threadpool(owner));
+        drop(GkReadPool::with_pool(owner));
+        // The interface has no call to wait with: the shutdown has begun, and the threads exit on their own.
         assert!(clone.is_shutdown());
-        assert_eq!(clone.stats().threads, 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while clone.stats().threads != 0 {
+            assert!(Instant::now() < deadline, "the threads never exited");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// An executor that is not the crate's pool: it runs each closure on a thread of its own and counts them.
+    struct GkOneThreadEach;
+
+    impl BlockingExecutor for GkOneThreadEach {
+        type Error = std::convert::Infallible;
+        type Handle<R: Send + 'static> = std::future::Ready<Result<R, Self::Error>>;
+
+        fn spawn<F, R>(&self, func: F) -> Self::Handle<R>
+        where
+            F: FnOnce() -> R + Send + 'static,
+            R: Send + 'static,
+        {
+            let value = thread::spawn(func)
+                .join()
+                .unwrap_or_else(|_| unreachable!());
+            std::future::ready(Ok(value))
+        }
+
+        fn is_my_pool(&self) -> bool {
+            false
+        }
+
+        fn is_shutdown(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_read_pool_runs_on_any_blocking_executor() {
+        let (_dir, db) = open_seeded();
+        let reads = GkReadPool::with_pool(GkOneThreadEach);
+        let here = thread::current().id();
+        let ran_on = block_on(db.read_on(&reads, |_| Ok(thread::current().id()))).unwrap();
+        assert_ne!(ran_on, here, "the executor's thread ran the read");
+        assert!(!reads.get_threadpool().is_shutdown());
+
+        let built = GkReadPool::builder().with_pool(GkOneThreadEach).build();
+        assert!(block_on(db.read_on(&built, |_| Ok(()))).is_ok());
+    }
+
+    #[test]
+    fn the_builder_starts_its_own_threads_without_with_pool() {
+        let (_dir, db) = open_seeded();
+        let reads = GkReadPool::builder()
+            .threads(NonZeroUsize::new(2).unwrap())
+            .queue_capacity(8)
+            .build()
+            .unwrap();
+        assert_eq!(reads.threads(), 2);
+        let shared = reads.get_threadpool().clone();
+        assert!(
+            block_on(db.read_on(&reads, |_| Ok(thread::current().name().map(str::to_owned))))
+                .unwrap()
+                .unwrap()
+                .starts_with("gk-read")
+        );
+        drop(reads);
+        assert!(shared.is_shutdown());
+        assert_eq!(shared.stats().threads, 0);
     }
 
     #[test]
