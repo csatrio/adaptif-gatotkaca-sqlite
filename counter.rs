@@ -652,7 +652,8 @@ impl<T: Into<GkSqliteValue>> FromIterator<T> for GkSqliteParams {
 pub struct GkSqliteWriteOutcome {
     /// Number of rows modified by the write statement
     pub rows: usize,
-    /// Strictly increasing sequence token from `committed` atomic counter
+    /// The write's sequence token: strictly increasing, never handed out twice. Once `last_committed()` has reached
+    /// it, the write is settled: committed, or (inside a transaction that was rolled back) known not to be
     pub seq: u64,
     /// Last inserted row ID on the writer connection
     pub last_insert_rowid: i64,
@@ -662,7 +663,8 @@ pub struct GkSqliteWriteOutcome {
 // Atomic Commit Counter
 // ============================================================================
 
-/// Atomic counter tracking the highest sequence number whose COMMIT has returned. The database and the writer thread
+/// Atomic counter of the highest sequence number that is settled: its `COMMIT` has returned, or the transaction it
+/// was numbered in is rolled back. It never goes back. The database and the writer thread
 /// share it as `GkArc<GkSqliteCommitCounter>`.
 #[derive(Debug)]
 pub struct GkSqliteCommitCounter {

@@ -79,6 +79,9 @@ pub(crate) struct GkThreadSlot {
     changes: AtomicU64,
     refs: GkCount,
     state: AtomicU8,
+    /// The thread's transaction was rolled back without its asking, and it has not been told: set and cleared by the
+    /// writer thread, read by the owner before a read.
+    lost: AtomicBool,
 }
 
 intrusive_refcount!(GkThreadSlot);
@@ -92,6 +95,11 @@ unsafe impl Send for GkThreadSlot {}
 unsafe impl Sync for GkThreadSlot {}
 
 impl GkThreadSlot {
+    /// Marks, or clears, that the thread's transaction was lost and it is yet to be told. The writer thread's.
+    pub(crate) fn set_lost(&self, lost: bool) {
+        self.lost.store(lost, Ordering::Release);
+    }
+
     /// Whether its thread still has it: not closed, nor being closed.
     #[inline]
     pub(crate) fn is_open(&self) -> bool {
@@ -406,6 +414,16 @@ pub(crate) fn note_last_write(
     Some(created)
 }
 
+/// Whether this thread's transaction on database `id` was rolled back without its asking, and it has yet to be told.
+pub(crate) fn transaction_lost(id: u64) -> bool {
+    existing_slot(id).is_some_and(|slot| slot.lost.load(Ordering::Acquire))
+}
+
+/// Whether a read of this thread on database `id` is under way: the call comes from its row callback.
+pub(crate) fn in_row_callback(id: u64) -> bool {
+    existing_slot(id).is_some_and(|slot| slot.state.load(Ordering::Acquire) == SLOT_BUSY)
+}
+
 /// What [`note_last_write`] remembered: (rowid, changed rows). `None`: the thread has no slot of the database.
 pub(crate) fn last_write(id: u64) -> Option<(i64, u64)> {
     let slot = existing_slot(id)?;
@@ -445,6 +463,13 @@ pub(crate) fn set_thread_memory(
     applied.unwrap_or(Err(GkSqliteErrorEnum::InvalidInput(
         "a read callback must not change its own reader's memory",
     )))
+}
+
+/// This thread's own memory budget for its reader of database `id`, if it set one.
+pub(crate) fn thread_memory(id: u64) -> Option<GkMemoryBudget> {
+    let slot = existing_slot(id)?;
+    let mut slot = slot.enter()?;
+    slot.owned().memory
 }
 
 /// This thread's slot of database `id`, if it has made one. The map is let go before it is handed out.
@@ -500,6 +525,7 @@ fn new_slot(registry: &GkArc<GkSlotRegistry>) -> GkSlotHandle {
         changes: AtomicU64::new(0),
         refs: GkCount::new(),
         state: AtomicU8::new(SLOT_OPEN),
+        lost: AtomicBool::new(false),
     }
     .into_counted();
     registry.link(&slot);

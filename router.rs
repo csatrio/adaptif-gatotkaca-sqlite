@@ -168,6 +168,35 @@ pub(crate) fn transaction_verb(sql: &str) -> Option<GkTxnVerb> {
     verb_of(keyword, rest)
 }
 
+/// The savepoint a `RELEASE` or `ROLLBACK TO` names, as SQLite reads it (`RELEASE [SAVEPOINT] name`,
+/// `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name`). `None` for any other statement, or with no name.
+pub(crate) fn savepoint_named(sql: &str) -> Option<&str> {
+    let (keyword, mut rest) = head(sql);
+    if keyword == GkKeyword::Rollback {
+        let (mut word, mut after) = split_word(skip_blank(rest, false));
+        if word.eq_ignore_ascii_case(TRANSACTION) {
+            (word, after) = split_word(skip_blank(after, false));
+        }
+        if !word.eq_ignore_ascii_case(TO) {
+            return None;
+        }
+        rest = after;
+    } else if keyword != GkKeyword::Release {
+        return None;
+    }
+    let rest = skip_blank(rest, false);
+    // `SAVEPOINT` before the name is a word of the statement, unless it is the name itself (nothing follows it).
+    let (word, after) = split_word(rest);
+    let name = if word.eq_ignore_ascii_case(SAVEPOINT)
+        && !split_name(skip_blank(after, false)).0.is_empty()
+    {
+        split_name(skip_blank(after, false)).0
+    } else {
+        split_name(rest).0
+    };
+    (!name.is_empty()).then_some(name)
+}
+
 /// Whether the statement is a `BEGIN` that takes no write lock yet: one that says neither `IMMEDIATE` nor `EXCLUSIVE`.
 pub(crate) fn is_deferred_begin(sql: &str) -> bool {
     let (GkKeyword::Begin, rest) = head(sql) else {

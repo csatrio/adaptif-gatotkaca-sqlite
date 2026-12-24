@@ -1100,9 +1100,11 @@ fn a_panicking_connection_hook_is_an_error() {
         })
         .build()
         .unwrap();
-    let (_dir, db) = open_with(reader);
-    let read = db.query_records("SELECT 1", ()).map(drop);
-    assert!(panicked(read, GkPanicError::CONNECTION_HOOK));
+    // The opening thread's reader is opened by `open`, which is where a hook that fails for readers is heard of.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reader_hook.db");
+    let opened = GkSqliteDb::open(path.to_str().unwrap(), reader).map(drop);
+    assert!(panicked(opened, GkPanicError::CONNECTION_HOOK));
 }
 
 #[test]

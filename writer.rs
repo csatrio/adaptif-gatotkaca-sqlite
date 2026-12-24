@@ -18,8 +18,9 @@ use crate::{
     router::{
         GkTxnVerb, batch_may_control_transactions, batch_may_create_private_schema,
         batch_needs_a_look, changes_by_text, creates_private_schema, is_deferred_begin,
-        is_explicit_transaction_sql, may_defer_foreign_keys, may_set_busy_timeout,
-        needs_autocommit, reads_writer_setting, runs_outside_a_transaction, transaction_verb,
+        is_explicit_transaction_sql, may_change_journal_mode, may_defer_foreign_keys,
+        may_set_busy_timeout, needs_autocommit, reads_writer_setting, runs_outside_a_transaction,
+        savepoint_named, transaction_verb,
     },
     spin::{WRITER_WINDOW, wait_awake},
     sqlscan::{push_quoted_identifier, skip_blank},
@@ -40,7 +41,7 @@ use std::{
     fmt,
     ops::Deref,
     ptr::NonNull,
-    sync::atomic::{AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
     thread::{JoinHandle, Thread},
     time::{Duration, Instant},
 };
@@ -539,12 +540,16 @@ pub(crate) struct GkWriterFlags {
     /// thread alone, by the registration that sets it.
     busy_timeout: AtomicU64,
     refs: GkCount,
+    /// How many threads have a transaction that was rolled back without their asking and have not been told yet.
+    lost: AtomicU32,
     /// Autocommit mode: 1 on, 0 off.
     autocommit: AtomicU8,
     /// Whether writes of different callers may share a transaction: 1 yes, 0 no.
     autobatch: AtomicU8,
     /// 1 once the writer connection may hold an attached database or a temporary object, which readers lack.
     private_schema: AtomicU8,
+    /// 1 while the database is in WAL: a commit then waits for no reader.
+    wal: AtomicU8,
 }
 
 intrusive_refcount!(GkWriterFlags);
@@ -772,6 +777,9 @@ impl GkSqliteWriterHandle {
             holder: AtomicU64::new(0),
             private_schema: AtomicU8::new(0),
             busy_timeout: AtomicU64::new(0),
+            lost: AtomicU32::new(0),
+            // Until the writer has asked: a write from a row callback is not refused for a mode not yet known.
+            wal: AtomicU8::new(1),
         }
         .into_counted();
         let flags_clone = flags.clone();
@@ -975,6 +983,18 @@ impl GkSqliteWriterHandle {
     #[inline]
     pub(crate) fn has_private_schema(&self) -> bool {
         self.flags.private_schema.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether some thread has lost a transaction it has not been told of.
+    #[inline]
+    pub(crate) fn any_lost(&self) -> bool {
+        self.flags.lost.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether the database is in WAL, where a commit waits for no reader.
+    #[inline]
+    pub(crate) fn is_wal(&self) -> bool {
+        self.flags.wal.load(Ordering::Acquire) != 0
     }
 
     /// Whether the calling thread holds a transaction it opened with `BEGIN` or `SAVEPOINT`.
@@ -1208,6 +1228,8 @@ struct GkWriter {
     holder_may_wait: bool,
     /// A statement set `PRAGMA busy_timeout`, and the connection has yet to be asked what it took.
     busy_timeout_set: bool,
+    /// A statement that may have changed the journal mode has run, and the mode is to be read back.
+    journal_mode_set: bool,
 }
 
 impl GkWriter {
@@ -1266,6 +1288,21 @@ impl GkWriter {
             // `admit` answers a caller whose transaction was lost to the idle limit, and runs nothing for it.
             if let Some(job) = self.admit(caller, job) {
                 job.fail(no_transaction(verb));
+            }
+            return;
+        }
+        // BRANCH: likewise a lone `RELEASE` or `ROLLBACK TO`: the caller has no savepoint, whatever another holds
+        if let GkJob::Command(GkSqliteWriteCommand::Execute { sql, .. }, _) = &job
+            && matches!(job.verb(), Some(GkTxnVerb::Release | GkTxnVerb::RollbackTo))
+            && !self.pending_jobs.iter().any(|(id, _, _)| *id == caller)
+            && let Some(name) = savepoint_named(sql)
+        {
+            let gone = GkSqliteErrorEnum::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some(format!("no such savepoint: {name}")),
+            ));
+            if let Some(job) = self.admit(caller, job) {
+                job.fail(gone);
             }
             return;
         }
@@ -1336,6 +1373,7 @@ impl GkWriter {
     fn on_setting(&mut self, body: GkTransactionBody, reply: GkCounterReply) {
         let was_open = !self.conn.is_autocommit();
         let mut result = run_body(body, &mut self.conn, GkPanicError::CONNECTION_CLOSURE);
+        self.journal_mode_set = true;
         // BRANCH: the closure opened a transaction and left it, which a setting must not: undone, and the call fails
         if !was_open && !self.conn.is_autocommit() {
             self.rollback();
@@ -1395,6 +1433,8 @@ impl GkWriter {
     ) {
         let mut result = run_body(body, &mut self.conn, GkPanicError::CONNECTION_CLOSURE);
         self.look_for_private_schema();
+        // It may have changed the journal mode, with no SQL for the writer to see.
+        self.journal_mode_set = true;
         if self.lease.is_none() {
             // BRANCH: it left a transaction open
             if !self.conn.is_autocommit() {
@@ -1443,7 +1483,9 @@ impl GkWriter {
             verb,
             Some(GkTxnVerb::Begin | GkTxnVerb::Commit | GkTxnVerb::Rollback | GkTxnVerb::Release)
         ) {
-            self.aborted.swap_remove(index);
+            let (_, slot) = self.aborted.swap_remove(index);
+            slot.set_lost(false);
+            self.count_lost();
         }
         // Judged by the text: preparing a statement would apply a flag PRAGMA of a batch that is refused. A `;` in a
         // comment or a name only makes a batch count as several statements.
@@ -1538,7 +1580,9 @@ impl GkWriter {
         if committed {
             self.committed.store(self.seq, Ordering::Release);
         } else if self.conn.is_autocommit() {
-            self.seq = self.committed.load(Ordering::Acquire);
+            // Nothing is open, so nothing numbered up to here is still to be committed: the counter catches up with
+            // the numbers handed out, which never go back and are never handed out again.
+            self.committed.store(self.seq, Ordering::Release);
         }
         result.map(|(rows, last_insert_rowid)| GkSqliteWriteOutcome {
             rows,
@@ -1639,12 +1683,35 @@ impl GkWriter {
     }
 
     /// A `PRAGMA busy_timeout` that sets a value sets how long queued work waits behind a transaction too, as
-    /// `busy_timeout` does. The connection is asked what it took, once the statement has run.
+    /// `busy_timeout` does. The connection is asked what it took, once the statement has run. So is the journal mode,
+    /// after a statement that may have changed it.
     fn note_busy_timeout(&mut self, sql: &str) {
         self.busy_timeout_set |= may_set_busy_timeout(sql);
+        self.journal_mode_set |= may_change_journal_mode(sql);
+    }
+
+    /// Publishes how many threads have a lost transaction they have not been told of.
+    fn count_lost(&self) {
+        let lost = u32::try_from(self.aborted.len()).unwrap_or(u32::MAX);
+        self.flags.lost.store(lost, Ordering::Release);
+    }
+
+    /// Asks the connection whether the database is in WAL, and publishes the answer. One that cannot be had counts as
+    /// yes: nothing is then refused for it.
+    fn read_journal_mode(&mut self) {
+        self.journal_mode_set = false;
+        let mode = self
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0));
+        let wal = mode.map_or(true, |mode| mode.eq_ignore_ascii_case("wal"));
+        self.flags.wal.store(u8::from(wal), Ordering::Release);
     }
 
     fn read_busy_timeout(&mut self) {
+        // BRANCH: a statement that may have changed the journal mode has run
+        if self.journal_mode_set && self.pending_jobs.is_empty() && self.conn.is_autocommit() {
+            self.read_journal_mode();
+        }
         // BRANCH: nothing set it, or the statement still waits its turn
         if !self.busy_timeout_set || !self.pending_jobs.is_empty() {
             return;
@@ -1896,7 +1963,11 @@ impl GkWriter {
                 log::error!("SQLite ROLLBACK failed again: {:?}", e);
             }
         }
-        self.seq = self.committed.load(Ordering::Acquire);
+        // BRANCH: nothing is open any more: what was numbered inside it is settled (not committed), and the counter
+        // catches up, so that no number is handed out twice. While the rollback could not be made, it waits.
+        if self.conn.is_autocommit() {
+            self.committed.store(self.seq, Ordering::Release);
+        }
     }
 
     /// Gives the writer to `holder`, or to nobody.
@@ -1973,7 +2044,11 @@ impl GkWriter {
             }
             Some((GkHolder::Caller(caller), _)) => match self.lease_slot.take() {
                 // BRANCH: the thread is told until it acknowledges, or until it exits
-                Some(slot) if lost && slot.is_open() => self.aborted.push((caller, slot)),
+                Some(slot) if lost && slot.is_open() => {
+                    slot.set_lost(true);
+                    self.aborted.push((caller, slot));
+                    self.count_lost();
+                }
                 // BRANCH: a thread this database has no slot of (a message built by hand): it cannot be followed
                 None if lost => log::warn!(
                     "SQLite transaction of a thread with no slot was lost; its next writes are not refused"
@@ -2003,6 +2078,7 @@ impl GkWriter {
             }
             open
         });
+        self.count_lost();
         // BRANCH: the thread holding the writer exited
         if self.holder_exited()
             && let Some((GkHolder::Caller(caller), _)) = self.lease
@@ -2500,6 +2576,7 @@ fn run_writer_loop(
         next_session_id: 1,
         holder_may_wait: false,
         busy_timeout_set: false,
+        journal_mode_set: false,
         pending_sessions: VecDeque::new(),
         lost_sessions: VecDeque::new(),
         pending_jobs: VecDeque::new(),
@@ -2509,6 +2586,7 @@ fn run_writer_loop(
     let mut writer = unsafe { seat.install(state).as_mut() };
     // `on_connection_open` may have given the writer alone a temporary table or an attached database.
     writer.look_for_private_schema();
+    writer.read_journal_mode();
     let closer = GkSeatCloser {
         seat,
         held: Cell::new(true),
@@ -2825,10 +2903,11 @@ fn run_statement(
     let query = (stmt.readonly() && changes_by_text(sql).is_none()) || stmt.is_explain() != 0;
     // BRANCH: with rusqlite's `extra_check`, refused for having columns; without, at its first row, and one that
     // returns none is `Ok`, as on a reader
+    let mut rows = stmt.query(bound)?;
     if query && cfg!(feature = "extra_check") {
+        // After the parameters are bound: a wrong number of them is said first, as rusqlite says it.
         return Err(rusqlite::Error::ExecuteReturnedResults);
     }
-    let mut rows = stmt.query(bound)?;
     let mut count = 0usize;
     while rows.next()?.is_some() {
         if query {

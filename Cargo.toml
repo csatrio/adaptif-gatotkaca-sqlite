@@ -240,3 +240,7 @@ path = "tests/test_release_and_journal.rs"
 [[test]]
 name = "sqlite_reader_and_release"
 path = "tests/test_reader_and_release.rs"
+
+[[test]]
+name = "sqlite_settled"
+path = "tests/test_settled.rs"

@@ -327,6 +327,20 @@ impl GkSqliteDb {
         result
     }
 
+    /// Refuses a call that waits for the writer from a row callback of this thread, on a database that is not in WAL:
+    /// there the writer's commit waits for the callback's own read to end, and the call for the commit, until
+    /// `busy_timeout` has passed. Said at once instead.
+    #[inline]
+    pub(crate) fn refuse_in_callback_without_wal(&self) -> Result<(), GkSqliteErrorEnum> {
+        if !self.writer.is_wal() && reader::in_row_callback(self.id) {
+            return Err(GkSqliteErrorEnum::InvalidInput(
+                "a row callback cannot use the writer on a database without WAL: the writer would wait for the \
+                 callback's own read to end",
+            ));
+        }
+        Ok(())
+    }
+
     /// The calling thread's id for a message to the writer, with its slot of this database made first: the writer
     /// finds it there when the thread starts a transaction, and so learns when the thread exits.
     #[inline]
@@ -429,6 +443,9 @@ impl GkSqliteDb {
         let db = unsafe { GkArc::from_raw(raw) };
         // Relaxed: the database is published to other threads only through a handle sent after this.
         db.this.store(raw.cast_mut(), Ordering::Relaxed);
+        // The calling thread's reader is opened now: readers that cannot open (a reader pragma SQLite refuses, a
+        // connection hook that fails for them) fail the open, not every read after it.
+        db.on_reader(false, |_| Ok(()))?;
         Ok(db)
     }
 
@@ -493,11 +510,16 @@ impl GkSqliteDb {
     /// thread's reader could not be had to ask (a row callback of this thread holds it, it could not be opened or set
     /// up), the writer takes the statement: a write needs no reader, and one that only reads is answered there as a
     /// reader would answer it. An error of the statement's own (it does not prepare) stays its error.
-    pub(crate) fn classify_for_execute(&self, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
+    ///
+    /// `None`: the reader could not be had, and nothing is known of the statement.
+    pub(crate) fn classify_for_execute(
+        &self,
+        sql: &str,
+    ) -> Result<Option<bool>, GkSqliteErrorEnum> {
         let mut had = true;
         match self.classify_noting(sql, &mut had) {
-            Err(_) if !had => Ok(false),
-            classified => classified,
+            Err(_) if !had => Ok(None),
+            classified => classified.map(Some),
         }
     }
 
@@ -506,6 +528,15 @@ impl GkSqliteDb {
         // BRANCH: a reader cannot see the caller's open transaction
         if self.in_transaction() {
             return Ok(false);
+        }
+        // BRANCH: the transaction this thread held was rolled back for being idle, and it has not been told. A read
+        // would answer from outside it, without the thread's own writes and without a word: it is told here, as its
+        // next write is. (The statement that ends or begins a transaction says the loss is known of.)
+        if self.writer.any_lost()
+            && reader::transaction_lost(self.id)
+            && router::transaction_verb(sql).is_none()
+        {
+            return Err(GkSqliteErrorEnum::TransactionAborted);
         }
         // BRANCH: about a schema the writer may have and readers lack (a temporary table, an attached database). Before
         // the cache: the answer changed when the writer got one.
@@ -580,7 +611,8 @@ impl GkSqliteDb {
     /// Read-only classification of a batch, for one that is not the writer's by its text. With a schema of the
     /// writer's own, what an earlier look remembered is not trusted: the batch may name a table only the writer has
     /// now.
-    pub(crate) fn classify_batch(&self, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
+    /// `None`: the reader could not be had, and nothing is known of the batch.
+    pub(crate) fn classify_batch(&self, sql: &str) -> Result<Option<bool>, GkSqliteErrorEnum> {
         let private_schema = self.writer.has_private_schema();
         let mut had = true;
         let classified = self.on_reader_or_writer(&mut had, |conn| {
@@ -592,8 +624,8 @@ impl GkSqliteDb {
         });
         // BRANCH: the reader could not be had: the writer runs the batch, which returns no rows wherever it runs
         match classified {
-            Err(_) if !had => Ok(false),
-            classified => classified,
+            Err(_) if !had => Ok(None),
+            classified => classified.map(Some),
         }
     }
 
@@ -629,9 +661,15 @@ impl GkSqliteDb {
     pub fn close(this: &mut GkArc<Self>) -> Result<(), GkSqliteErrorEnum> {
         GkSqliteReader::close_thread_reader(this.id);
         if let Some(db) = GkArc::get_mut(this) {
+            // The calling thread's own memory budget goes with its slot: kept, for the reader it opens next.
+            let memory = reader::thread_memory(db.id);
             // This is the only handle: no thread uses a reader of it.
             let closed = db.writer.close_slots(&db.slots);
             let stopped = db.writer.shutdown();
+            if memory.is_some() {
+                let mut created = false;
+                reader::set_thread_memory(db.id, &db.slots, memory, &mut created)?;
+            }
             closed.and(stopped)?;
         }
         Ok(())

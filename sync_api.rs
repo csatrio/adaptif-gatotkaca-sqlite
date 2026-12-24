@@ -37,24 +37,60 @@ impl GkSqliteDb {
         params: impl GkParams,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
         let params = params.into_params()?;
-        if self.classify_for_execute(sql)? {
-            let read = self.execute_on_reader(sql, &params);
-            // BRANCH: remembered as a read, and a row callback of this thread holds the reader: the writer answers, as
-            // it does for a text not yet remembered
-            if !reader::refused_in_callback(&read) {
-                return read;
+        match self.classify_for_execute(sql)? {
+            Some(true) => {
+                let read = self.execute_on_reader(sql, &params);
+                // BRANCH: remembered as a read, and a row callback of this thread holds the reader: the writer
+                // answers, as it does for a text not yet remembered
+                if !reader::refused_in_callback(&read) {
+                    return read;
+                }
             }
+            Some(false) => {
+                return self.send_write(GkSqliteWriteCommand::Execute {
+                    sql: GkSqlText::from_copy(sql),
+                    params,
+                });
+            }
+            None => {}
         }
-        self.send_write(GkSqliteWriteCommand::Execute {
+        self.execute_unclassified(sql, params)
+    }
+
+    /// `execute` of a statement nothing is known of, since the thread's reader could not be had to ask: the writer
+    /// runs it and says whether it wrote. One that only reads is answered as a reader answers it, and is not taken
+    /// for this thread's last write.
+    fn execute_unclassified(
+        &self,
+        sql: &str,
+        params: crate::GkSqliteParams,
+    ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
+        self.refuse_in_callback_without_wal()?;
+        let caller = self.caller();
+        let cmd = GkSqliteReadCommand::QueryAll {
             sql: GkSqlText::from_copy(sql),
             params,
-        })
+        };
+        let GkSqliteRows { write, records } = self
+            .writer
+            .call(|reply| GkSqliteMsg::ReadFallback { caller, cmd, reply })?;
+        match write {
+            Some(write) => {
+                self.note_write(&write);
+                Ok(write)
+            }
+            None if records.is_empty() => Ok(self.read_only_outcome()),
+            None => Err(GkSqliteErrorEnum::SqliteError(
+                rusqlite::Error::ExecuteReturnedResults,
+            )),
+        }
     }
 
     fn send_write(
         &self,
         cmd: GkSqliteWriteCommand,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
+        self.refuse_in_callback_without_wal()?;
         let caller = self.caller();
         // A write that runs here sends nothing, which is where a thread frees its senders of dropped databases.
         queue::sweep_thread_senders();
@@ -94,8 +130,13 @@ impl GkSqliteDb {
         if for_writer {
             self.make_way_for(sql);
         }
-        let is_readonly = !for_writer && self.classify_batch(sql)?;
-        if is_readonly {
+        let classified = if for_writer {
+            Some(false)
+        } else {
+            self.classify_batch(sql)?
+        };
+        let mut known = classified.is_some();
+        if classified == Some(true) {
             let read = self.with_reader(|conn| {
                 conn.execute_batch(sql)?;
                 Ok(self.read_only_outcome())
@@ -104,10 +145,20 @@ impl GkSqliteDb {
             if !reader::refused_in_callback(&read) {
                 return read;
             }
+            known = false;
         }
-        self.send_write(GkSqliteWriteCommand::ExecuteBatch {
+        // What this thread's last write reported, for a batch nothing is known of that turns out to change no row: it
+        // may only have read, and is then not the thread's last write.
+        let before = (!known).then(|| self.last_write());
+        let outcome = self.send_write(GkSqliteWriteCommand::ExecuteBatch {
             sql: GkSqlText::from_copy(sql),
-        })
+        })?;
+        if let Some((last_insert_rowid, changes)) = before
+            && outcome.rows == 0
+        {
+            self.restore_last_write(last_insert_rowid, changes);
+        }
+        Ok(outcome)
     }
 
     /// Runs an `INSERT` of one row and returns its rowid. A statement that inserts no row (`INSERT OR IGNORE` on a
@@ -210,6 +261,7 @@ impl GkSqliteDb {
         &self,
         cmd: GkSqliteReadCommand,
     ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum> {
+        self.refuse_in_callback_without_wal()?;
         let caller = self.caller();
         let GkSqliteRows { write, records } = self
             .writer
@@ -339,6 +391,7 @@ impl GkSqliteDb {
     {
         // The result comes back on this stack: the acknowledgement of the transaction already orders the threads.
         reply::refuse_if_blocking_forbidden("GkSqliteDb::transaction", "transaction_async");
+        self.refuse_in_callback_without_wal()?;
         let mut result = None;
         // SAFETY: the writer runs the body, the only place that puts, before it acknowledges the transaction, and
         // never after: the body travels with the acknowledgement's sender until it runs or is dropped. `call` waits

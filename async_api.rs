@@ -204,7 +204,8 @@ impl GkSqliteDb {
         let sql: GkSqlText = sql.into();
         let params = statement_args!(params);
         let readonly = match self.classify_for_execute(&sql) {
-            Ok(r) => r,
+            // Nothing known of it (the reader could not be had): the writer runs it.
+            Ok(r) => r.unwrap_or(false),
             // BRANCH: classification failed (bad SQL)
             Err(e) => return GkSqliteFuture::ready(Err(e)),
         };

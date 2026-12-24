@@ -122,24 +122,80 @@ impl GkSetupList {
     ///
     /// # Safety
     /// Called on the writer thread only (from a job), so that one thread at a time changes the links and `retired`.
+    #[cfg(test)]
     pub(crate) unsafe fn push(&self, key: Option<GkCompactStr>, setup: GkArc<GkConnectionSetup>) {
+        // SAFETY: the caller's contract.
+        unsafe { self.push_over(key, &[], setup) }
+    }
+
+    /// [`push`](Self::push) of a registration that also takes the place of those of the keys `over`: what it sets
+    /// undoes or covers what they set (removing a function removes it for every text encoding). All of them are
+    /// unlinked, and the new one stands where the oldest of them stood.
+    ///
+    /// # Safety
+    /// As [`push`](Self::push).
+    pub(crate) unsafe fn push_over(
+        &self,
+        key: Option<GkCompactStr>,
+        over: &[GkCompactStr],
+        setup: GkArc<GkConnectionSetup>,
+    ) {
         // SAFETY: the caller's contract: this thread alone touches `retired`.
         let retired = unsafe { &mut *self.retired.get() };
-        // Where the node goes: at the head, or, replacing an earlier one of the same key (there is at most one), in its
-        // place. A registration made after the earlier one may depend on what it set (a query of a function, a
-        // collation in an index), so a reader that applies both must apply the key's latest before it, as the writer
-        // did with the earlier one.
+        let replaces = |node: &GkSetupNode| match (&node.key, &key) {
+            (Some(theirs), Some(ours)) => theirs == ours || over.contains(theirs),
+            _ => false,
+        };
+        // BRANCH: with a key. Every one it replaces but the oldest is unlinked first, the newest first: a reader
+        // walking meanwhile sees fewer of the old ones, never the new one beside an old one made after its place,
+        // which it would apply in the wrong order and keep.
+        if key.is_some() {
+            loop {
+                // The newest replaced node that has another replaced one behind it, and the link that holds it.
+                let mut link = &self.newest;
+                let mut found: Option<(&AtomicPtr<GkSetupNode>, *mut GkSetupNode)> = None;
+                let mut candidate: Option<(&AtomicPtr<GkSetupNode>, *mut GkSetupNode)> = None;
+                loop {
+                    // The raw pointer is what is kept: it has the provenance of the `Box` that `reclaim` frees.
+                    let raw = link.load(Ordering::Acquire);
+                    // SAFETY: a linked node is alive: only this thread unlinks and frees.
+                    let Some(node) = (unsafe { raw.as_ref() }) else {
+                        break;
+                    };
+                    if replaces(node) {
+                        // BRANCH: the second found: the first is not the oldest, and goes
+                        if candidate.is_some() {
+                            found = candidate;
+                            break;
+                        }
+                        candidate = Some((link, raw));
+                    }
+                    link = &node.older;
+                }
+                let Some((link, raw)) = found else {
+                    break;
+                };
+                // SAFETY: linked, so alive; nothing else changes its `older`.
+                let older = unsafe { (*raw).older.load(Ordering::Acquire) };
+                // `SeqCst`, as below: a reader counted in after this cannot reach the node.
+                link.store(older, Ordering::SeqCst);
+                retired.current.push(raw);
+            }
+        }
+        // Where the node goes: at the head, or, replacing an earlier one (there is at most one left), in its place. A
+        // registration made after the earlier one may depend on what it set (a query of a function, a collation in
+        // an index), so a reader that applies both must apply the key's latest before it, as the writer did with
+        // the earlier one.
         let mut link = &self.newest;
         let mut replaced: *mut GkSetupNode = ptr::null_mut();
-        if let Some(key) = &key {
+        if key.is_some() {
             loop {
-                // The raw pointer is what is kept: it has the provenance of the `Box` that `reclaim` frees.
                 let raw = link.load(Ordering::Acquire);
                 // SAFETY: a linked node is alive: only this thread unlinks and frees.
                 let Some(node) = (unsafe { raw.as_ref() }) else {
                     break;
                 };
-                if node.key.as_ref() == Some(key) {
+                if replaces(node) {
                     replaced = raw;
                     break;
                 }

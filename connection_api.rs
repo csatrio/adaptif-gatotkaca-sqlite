@@ -38,13 +38,47 @@ fn apply_memory(pragmas: &crate::GkSqlitePragmas, conn: &Connection) -> rusqlite
     Ok(())
 }
 
-/// The key of a function's registrations: SQLite matches the name in any case. One key for every text encoding: a
-/// connection keeps an implementation for each, but removing the function, or registering it for `SQLITE_ANY`, reaches
-/// across them, so that entries of their own would be replayed by a reader in another order than the writer ran them.
-/// (A function registered for two encodings is therefore the later one alone on a reader: see the README.)
+/// The key of a function's registrations for one text encoding: SQLite matches the name in any case, and keeps an
+/// implementation for each encoding, so that one registered for another encoding replaces nothing.
 #[cfg(feature = "functions")]
-fn function_key(name: &str, n_arg: std::ffi::c_int) -> GkCompactStr {
-    compact_str::format_compact!("function:{}/{n_arg}", name.to_ascii_lowercase())
+fn function_key(name: &str, n_arg: std::ffi::c_int, encoding: &str) -> GkCompactStr {
+    compact_str::format_compact!("function:{}/{n_arg}/{encoding}", name.to_ascii_lowercase())
+}
+
+/// The encodings a function is registered for, as [`function_key`] names them; `"any"` is SQLite's `SQLITE_ANY`, which
+/// registers it for all three, and `"removed"` the removal, which removes it for all.
+#[cfg(feature = "functions")]
+const FUNCTION_ENCODINGS: [&str; 5] = ["utf8", "utf16le", "utf16be", "any", "removed"];
+
+/// The key of a function registered with `flags`, and the keys of the registrations it takes the place of. The
+/// encoding is read as SQLite reads it: `SQLITE_UTF16` is the machine's own byte order, and none at all is UTF-8.
+#[cfg(feature = "functions")]
+fn function_keys(
+    name: &str,
+    n_arg: std::ffi::c_int,
+    flags: rusqlite::functions::FunctionFlags,
+) -> (GkCompactStr, Vec<GkCompactStr>) {
+    /// `SQLITE_UTF8`, `SQLITE_UTF16LE`, `SQLITE_UTF16BE`, `SQLITE_UTF16` and `SQLITE_ANY`.
+    const ENCODING: std::ffi::c_int = 0x07;
+    let encoding = match flags.bits() & ENCODING {
+        rusqlite::ffi::SQLITE_UTF16LE => "utf16le",
+        rusqlite::ffi::SQLITE_UTF16BE => "utf16be",
+        rusqlite::ffi::SQLITE_UTF16 if cfg!(target_endian = "little") => "utf16le",
+        rusqlite::ffi::SQLITE_UTF16 => "utf16be",
+        rusqlite::ffi::SQLITE_ANY => "any",
+        _ => "utf8",
+    };
+    // One for every encoding covers the three that came before it; one for a single encoding covers only its own
+    // earlier self, and is listed after (and applied over) an earlier one for all.
+    let over = if encoding == "any" {
+        FUNCTION_ENCODINGS[..3]
+            .iter()
+            .map(|other| function_key(name, n_arg, other))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (function_key(name, n_arg, encoding), over)
 }
 
 /// The key of a collation's registrations.
@@ -72,8 +106,13 @@ impl GkSqliteDb {
     }
 
     /// What this thread's last write reported: (rowid, changed rows). Zeros before its first.
-    fn last_write(&self) -> (i64, u64) {
+    pub(crate) fn last_write(&self) -> (i64, u64) {
         reader::last_write(self.id).unwrap_or((0, 0))
+    }
+
+    /// Puts back what [`last_write`](Self::last_write) answered, after a call that turned out not to be a write.
+    pub(crate) fn restore_last_write(&self, last_insert_rowid: i64, changes: u64) {
+        let _ = reader::note_last_write(self.id, &self.slots, last_insert_rowid, changes);
     }
 
     /// A private in-memory database with the default configuration, as rusqlite's `Connection::open_in_memory`. All
@@ -158,7 +197,7 @@ impl GkSqliteDb {
     where
         F: Fn(&mut Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
     {
-        self.register(None, GkConnectionSetup::new(f))
+        self.register(None, Vec::new(), GkConnectionSetup::new(f))
     }
 
     /// [`apply_to_connections`](Self::apply_to_connections) for a setting that a later call of the same `key`
@@ -182,7 +221,21 @@ impl GkSqliteDb {
     where
         F: Fn(&mut Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
     {
-        self.register(Some(key), GkConnectionSetup::new(f))
+        self.register(Some(key), Vec::new(), GkConnectionSetup::new(f))
+    }
+
+    /// [`apply_keyed`](Self::apply_keyed) of a registration that also takes the place of those of the keys `over`.
+    #[cfg(feature = "functions")]
+    fn apply_keyed_over<F>(
+        &self,
+        key: GkCompactStr,
+        over: Vec<GkCompactStr>,
+        f: F,
+    ) -> Result<(), GkSqliteErrorEnum>
+    where
+        F: Fn(&mut Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
+    {
+        self.register(Some(key), over, GkConnectionSetup::new(f))
     }
 
     /// Applies a registration on the writer and lists it for the readers, both on the writer thread, so that the
@@ -190,6 +243,7 @@ impl GkSqliteDb {
     fn register(
         &self,
         key: Option<GkCompactStr>,
+        over: Vec<GkCompactStr>,
         setup: GkArc<GkConnectionSetup>,
     ) -> Result<(), GkSqliteErrorEnum> {
         let list = self.setup.clone();
@@ -204,7 +258,7 @@ impl GkSqliteDb {
                 ));
             }
             // SAFETY: a setting runs on the writer thread, the one thread that changes the list.
-            unsafe { list.push(key, setup) };
+            unsafe { list.push_over(key, &over, setup) };
             Ok(())
         })
     }
@@ -801,7 +855,8 @@ impl GkSqliteDb {
         T: rusqlite::functions::SqlFnOutput,
     {
         let name = name.to_owned();
-        self.apply_keyed(function_key(&name, n_arg), move |conn, _| {
+        let (key, over) = function_keys(&name, n_arg, flags);
+        self.apply_keyed_over(key, over, move |conn, _| {
             conn.create_scalar_function(name.as_str(), n_arg, flags, f.clone())
         })
     }
@@ -821,7 +876,8 @@ impl GkSqliteDb {
         T: rusqlite::functions::SqlFnOutput,
     {
         let name = name.to_owned();
-        self.apply_keyed(function_key(&name, n_arg), move |conn, _| {
+        let (key, over) = function_keys(&name, n_arg, flags);
+        self.apply_keyed_over(key, over, move |conn, _| {
             conn.create_aggregate_function(name.as_str(), n_arg, flags, aggregate.clone())
         })
     }
@@ -841,7 +897,8 @@ impl GkSqliteDb {
         T: rusqlite::functions::SqlFnOutput,
     {
         let name = name.to_owned();
-        self.apply_keyed(function_key(&name, n_arg), move |conn, _| {
+        let (key, over) = function_keys(&name, n_arg, flags);
+        self.apply_keyed_over(key, over, move |conn, _| {
             conn.create_window_function(name.as_str(), n_arg, flags, aggregate.clone())
         })
     }
@@ -855,7 +912,12 @@ impl GkSqliteDb {
         let name = name.to_owned();
         // Whether the writer had the function when it was removed: 0 not yet known, 1 it had, 2 it had not.
         let had = std::sync::atomic::AtomicU8::new(0);
-        self.apply_keyed(function_key(&name, n_arg), move |conn, role| {
+        // The removal is for every encoding: it takes the place of each registration of the function.
+        let over = FUNCTION_ENCODINGS[..4]
+            .iter()
+            .map(|encoding| function_key(&name, n_arg, encoding))
+            .collect();
+        self.apply_keyed_over(function_key(&name, n_arg, "removed"), over, move |conn, role| {
             use std::sync::atomic::Ordering;
             // BRANCH: the writer, which applies it first: it says what there was to remove
             if role == GkConnectionRole::Writer {

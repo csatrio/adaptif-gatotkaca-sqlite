@@ -261,29 +261,17 @@ fn a_progress_handler_set_on_the_connection_itself_costs_no_acknowledged_write()
 // 3. PARITY / AVAILABILITY: a write is refused because the calling thread's reader cannot be opened
 // ============================================================================
 
-/// What happens: the readers cannot be opened (here: `on_connection_open` fails for the reader role; the same goes
-/// for a thread that meets `EMFILE`, `SQLITE_CANTOPEN`, at its first use of the database). `execute("INSERT ..")`,
-/// `execute_batch`, `execute_async` and `query_row("INSERT .. RETURNING")` then fail with the reader's error and
-/// nothing is sent to the writer, while `execute_many`, `transaction`, a guard, a session, and `execute("CREATE ..")`
-/// with the same thread and database succeed. A reader whose hook *panics* does not stop the same `INSERT`
-/// (`Panic(CONNECTION_HOOK)` falls to `Err(_) => Ok(false)`).
-///
-/// Expected: what the comment of `or_to_the_writer` promises: "When this thread's reader could not
-/// be asked, for a reason that is not the statement's (a row callback of this thread holds it, it could not be set
-/// up), the writer takes the statement: a write needs no reader". On a rusqlite connection that is open, an `INSERT`
-/// does not need a second connection.
-///
-/// Cause: `or_to_the_writer` returns every `SqliteError(_)` of the classification as the statement's
-/// own, but `on_reader` answers with the same variant when `GkReaderConn::open` fails
-///, before the statement was ever looked at.
-/// `query_row`/`query_map`/`query_records` use `classify_statement(sql)?` with no
-/// fallback at all.
+/// Readers that stop opening once the database is open (here a hook that starts to fail; in the field, a thread that
+/// finds no file descriptor left): `execute` needs no reader and goes to the writer. A statement that returns rows
+/// asks the reader, and is the reader's error. (Readers that cannot open at all fail `open` itself.)
 #[test]
 fn execute_needs_no_reader_when_the_threads_reader_cannot_be_opened() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static READERS_FAIL: AtomicBool = AtomicBool::new(false);
     let config = GkSqliteConfig::builder()
         .busy_timeout(Duration::from_millis(300))
         .on_connection_open(|_, role| {
-            if role == GkConnectionRole::Reader {
+            if role == GkConnectionRole::Reader && READERS_FAIL.load(Ordering::SeqCst) {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             Ok(())
@@ -292,18 +280,28 @@ fn execute_needs_no_reader_when_the_threads_reader_cannot_be_opened() {
         .unwrap();
     let (_dir, path, db) = open_with(config);
     db.execute("CREATE TABLE t(a)", ()).unwrap();
-    // The same statement, as one row of `execute_many`: the writer runs it, no reader is asked.
-    db.execute_many("INSERT INTO t VALUES (?1)", [(1,)])
-        .unwrap();
-    let plain = db.execute("INSERT INTO t VALUES (?1)", (2,));
-    let returning = db.query_row("INSERT INTO t VALUES (3) RETURNING a", (), |r| {
-        r.get::<_, i64>(0)
+    READERS_FAIL.store(true, Ordering::SeqCst);
+    // A thread that has no reader yet, and cannot open one.
+    let (plain, returning) = thread::scope(|s| {
+        s.spawn(|| {
+            // The same statement, as one row of `execute_many`: the writer runs it, no reader is asked.
+            db.execute_many("INSERT INTO t VALUES (?1)", [(1,)])
+                .unwrap();
+            let plain = db
+                .execute("INSERT INTO t VALUES (?1)", (2,))
+                .map(|o| o.rows);
+            let returning = db.query_row("INSERT INTO t VALUES (3) RETURNING a", (), |r| {
+                r.get::<_, i64>(0)
+            });
+            (plain, returning)
+        })
+        .join()
+        .unwrap()
     });
     drop(db);
     let rows = rows_of(&path);
-    // A statement that returns rows asks the reader, and is the reader's error; `execute` needs none.
     assert!(
-        plain.is_ok() && returning.is_err(),
+        matches!(plain, Ok(1)) && returning.is_err(),
         "execute {plain:?}, query_row RETURNING {returning:?}; rows {rows:?}"
     );
     assert_eq!(rows, [1, 2]);
