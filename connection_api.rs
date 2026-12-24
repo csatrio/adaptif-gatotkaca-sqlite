@@ -38,10 +38,21 @@ fn apply_memory(pragmas: &crate::GkSqlitePragmas, conn: &Connection) -> rusqlite
     Ok(())
 }
 
-/// The key of a function's registrations: SQLite matches the name in any case.
+/// The key of a function's registrations: SQLite matches the name in any case, and keeps one implementation for each
+/// text encoding (the low bits of the flags), so that one registered for another encoding replaces nothing.
 #[cfg(feature = "functions")]
-fn function_key(name: &str, n_arg: std::ffi::c_int) -> GkCompactStr {
-    compact_str::format_compact!("function:{}/{n_arg}", name.to_ascii_lowercase())
+fn function_key(
+    name: &str,
+    n_arg: std::ffi::c_int,
+    flags: rusqlite::functions::FunctionFlags,
+) -> GkCompactStr {
+    /// `SQLITE_UTF8`, `SQLITE_UTF16LE`, `SQLITE_UTF16BE`, `SQLITE_UTF16` and `SQLITE_ANY`.
+    const ENCODING: std::ffi::c_int = 0x07;
+    compact_str::format_compact!(
+        "function:{}/{n_arg}/{}",
+        name.to_ascii_lowercase(),
+        flags.bits() & ENCODING
+    )
 }
 
 /// The key of a collation's registrations.
@@ -763,7 +774,7 @@ impl GkSqliteDb {
         T: rusqlite::functions::SqlFnOutput,
     {
         let name = name.to_owned();
-        self.apply_keyed(function_key(&name, n_arg), move |conn, _| {
+        self.apply_keyed(function_key(&name, n_arg, flags), move |conn, _| {
             conn.create_scalar_function(name.as_str(), n_arg, flags, f.clone())
         })
     }
@@ -783,7 +794,7 @@ impl GkSqliteDb {
         T: rusqlite::functions::SqlFnOutput,
     {
         let name = name.to_owned();
-        self.apply_keyed(function_key(&name, n_arg), move |conn, _| {
+        self.apply_keyed(function_key(&name, n_arg, flags), move |conn, _| {
             conn.create_aggregate_function(name.as_str(), n_arg, flags, aggregate.clone())
         })
     }
@@ -803,7 +814,7 @@ impl GkSqliteDb {
         T: rusqlite::functions::SqlFnOutput,
     {
         let name = name.to_owned();
-        self.apply_keyed(function_key(&name, n_arg), move |conn, _| {
+        self.apply_keyed(function_key(&name, n_arg, flags), move |conn, _| {
             conn.create_window_function(name.as_str(), n_arg, flags, aggregate.clone())
         })
     }
@@ -815,7 +826,13 @@ impl GkSqliteDb {
         n_arg: std::ffi::c_int,
     ) -> Result<(), GkSqliteErrorEnum> {
         let name = name.to_owned();
-        self.apply_keyed(function_key(&name, n_arg), move |conn, _| {
+        // The UTF-8 one, which is the one rusqlite removes.
+        let key = function_key(
+            &name,
+            n_arg,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        );
+        self.apply_keyed(key, move |conn, _| {
             conn.remove_function(name.as_str(), n_arg)
         })
     }

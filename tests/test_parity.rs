@@ -942,3 +942,74 @@ fn a_temporary_schema_named_with_its_database_is_read_where_it_lives() {
     assert_eq!(int(db, "SELECT count(*) FROM temp.sqlite_schema"), 1);
     assert_eq!(int(db, "SELECT count(*) FROM TEMP.sqlite_master"), 1);
 }
+
+/// `execute` runs one statement. What follows a `BEGIN` is refused, as rusqlite refuses it, and is not dropped with
+/// the transaction left open; so is a word SQLite does not take after `BEGIN`.
+#[test]
+fn a_begin_is_not_run_with_what_follows_it_dropped() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "CREATE TABLE t(id INTEGER PRIMARY KEY)");
+    for sql in ["BEGIN; INSERT INTO t VALUES (1)", "BEGIN; COMMIT"] {
+        assert!(
+            matches!(
+                db.execute(sql, ()),
+                Err(GkSqliteErrorEnum::SqliteError(
+                    rusqlite::Error::MultipleStatement
+                ))
+            ),
+            "{sql}"
+        );
+        assert!(db.is_autocommit(), "{sql}");
+    }
+    assert!(matches!(
+        db.execute("BEGIN WORK", ()),
+        Err(GkSqliteErrorEnum::SqliteError(
+            rusqlite::Error::SqlInputError { .. }
+        ))
+    ));
+    assert!(db.is_autocommit());
+    // A `BEGIN` alone, with blanks after it, still begins.
+    run(db, "BEGIN; -- the thread's own");
+    assert!(!db.is_autocommit());
+    run(db, "ROLLBACK");
+    assert_eq!(int(db, "SELECT count(*) FROM t"), 0);
+}
+
+/// `EXPLAIN` of a write is not read-only to SQLite, so the writer runs it: `execute` refuses its rows, as rusqlite
+/// does, and does not count the plan's lines as rows written.
+#[test]
+fn execute_refuses_the_rows_of_an_explained_write() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "CREATE TABLE t(id INTEGER PRIMARY KEY)");
+    assert!(matches!(
+        db.execute("EXPLAIN INSERT INTO t VALUES (1)", ()),
+        Err(GkSqliteErrorEnum::SqliteError(
+            rusqlite::Error::ExecuteReturnedResults
+        ))
+    ));
+    let plan = db
+        .query_records("EXPLAIN INSERT INTO t VALUES (1)", ())
+        .unwrap();
+    assert!(!plan.is_empty());
+    assert_eq!(int(db, "SELECT count(*) FROM t"), 0);
+}
+
+/// The table-valued form of a PRAGMA that does something runs on the writer: a reader cannot write.
+#[test]
+fn selecting_from_a_pragma_that_acts_goes_to_the_writer() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v)");
+    run(db, "CREATE INDEX t_v ON t(v)");
+    run(
+        db,
+        "INSERT INTO t(v) SELECT value FROM json_each('[1,2,3,4,5,6,7,8,9,10,11,12]')",
+    );
+    let rows = db
+        .query_map("SELECT * FROM pragma_optimize(0x10002)", (), |_| Ok(()))
+        .unwrap();
+    assert!(rows.is_empty());
+    assert!(int(db, "SELECT count(*) FROM sqlite_stat1") > 0);
+}

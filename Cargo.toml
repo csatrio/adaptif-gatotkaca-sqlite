@@ -196,3 +196,15 @@ path = "tests/test_design_goals.rs"
 [[test]]
 name = "sqlite_param_scratch"
 path = "tests/test_param_scratch.rs"
+
+[[test]]
+name = "sqlite_shared_commit"
+path = "tests/test_shared_commit.rs"
+
+[[test]]
+name = "sqlite_relative_path"
+path = "tests/test_relative_path.rs"
+
+[[test]]
+name = "sqlite_exit_and_open"
+path = "tests/test_exit_and_open.rs"

@@ -1304,7 +1304,7 @@ impl GkWriter {
                         "the closure left a transaction open; it was rolled back",
                     )));
                 } else {
-                    self.hold(Some(GkHolder::Caller(caller)));
+                    self.hold_for(caller);
                 }
             }
             // Whatever it wrote may be committed: published, so that a read after the reply sees it.
@@ -1497,7 +1497,7 @@ impl GkWriter {
         self.flush();
         let result = self.run_native(&cmd);
         if !self.conn.is_autocommit() {
-            self.hold(Some(GkHolder::Caller(caller)));
+            self.hold_for(caller);
         }
         reply.send(result);
     }
@@ -1591,6 +1591,19 @@ impl GkWriter {
             && !self.conn.is_autocommit()
         {
             return self.script(caller, cmd, reply);
+        }
+        // BRANCH: it left a deferred foreign key broken, which its own `COMMIT` would refuse. The shared one must not
+        // judge it by what another caller writes after it: it gets a commit of its own, now.
+        if result.is_ok() && !self.conn.is_autocommit() && breaks_a_deferred_key(&self.conn) {
+            self.settle(result, cmd, reply);
+            // BRANCH: others share the batch: all run again, each alone, as after a commit that was lost
+            if self.acks.len() > 1 {
+                self.rollback();
+                self.batch_len = 0;
+                let lost = std::mem::take(&mut self.acks);
+                return self.run_again(lost);
+            }
+            return self.flush();
         }
         self.settle(result, cmd, reply);
     }
@@ -1758,6 +1771,21 @@ impl GkWriter {
         self.lease_slot = slot;
         self.holder_may_wait = caller != 0;
         self.flags.holder.store(caller, Ordering::Release);
+    }
+
+    /// Gives the writer to the thread `caller`, whose statement left a transaction open. A thread with no open slot has
+    /// exited since it sent the statement (every caller makes its slot before it sends), and its slot may be unlinked
+    /// already, so that no later look would find it gone: its transaction is rolled back at once, instead of holding
+    /// the writer until it goes idle.
+    fn hold_for(&mut self, caller: GkCallerId) {
+        self.hold(Some(GkHolder::Caller(caller)));
+        if self.lease_slot.is_none() {
+            log::warn!("SQLite transaction of a thread that exited; rolling back");
+            remember_departed(&mut self.departed, caller);
+            self.release(false);
+            // What it queued behind its own transaction fails now, as `departed`.
+            self.drain_pending();
+        }
     }
 
     /// The held transaction is idle from now on: from the end of its last statement, so that a long one is not
@@ -2630,9 +2658,14 @@ fn run_statement(
     if stmt.readonly() && changes_by_text(sql).is_none() {
         return Err(rusqlite::Error::ExecuteReturnedResults);
     }
+    // BRANCH: `EXPLAIN` of a write, which SQLite does not call read-only: its rows are the plan, not rows written
+    let explains = stmt.is_explain() != 0;
     let mut rows = stmt.query(bound)?;
     let mut count = 0usize;
     while rows.next()?.is_some() {
+        if explains {
+            return Err(rusqlite::Error::ExecuteReturnedResults);
+        }
         count += 1;
     }
     // Read after stepping: before it, this is the rowid of an earlier insert. What the statement returns is not
@@ -2701,6 +2734,24 @@ fn execute_write_command(
     }
 }
 
+/// Whether the open transaction has a foreign key constraint outstanding: a deferred one that a `COMMIT` now would
+/// refuse.
+fn breaks_a_deferred_key(conn: &Connection) -> bool {
+    let (mut current, mut highest) = (0, 0);
+    // SAFETY: the handle is the open connection's, used on the thread that owns it, and the two integers outlive
+    // the call, which writes nothing else.
+    let code = unsafe {
+        rusqlite::ffi::sqlite3_db_status(
+            conn.handle(),
+            rusqlite::ffi::SQLITE_DBSTATUS_DEFERRED_FKS,
+            &mut current,
+            &mut highest,
+            0,
+        )
+    };
+    code == rusqlite::ffi::SQLITE_OK && current != 0
+}
+
 /// Whether a statement that has just finished, with this transaction verb, left something committed.
 fn left_committed(conn: &Connection, verb: Option<GkTxnVerb>, readonly: bool) -> bool {
     conn.is_autocommit()
@@ -2719,12 +2770,16 @@ fn execute_one(
     committed: &mut bool,
 ) -> Result<(usize, i64), GkSqliteErrorEnum> {
     // A `BEGIN` that does not say how takes the write lock at once, as `begin_sql` has it.
+    let mut stmt = conn.prepare_cached(sql)?;
+    // BRANCH: prepared as written first, so that what SQLite refuses of it (a statement after it, a word it does not
+    // know) is refused here too, and not dropped with the text
     let sql = if is_deferred_begin(sql) {
+        drop(stmt);
+        stmt = conn.prepare_cached(SQL_BEGIN_IMMEDIATE)?;
         SQL_BEGIN_IMMEDIATE
     } else {
         sql
     };
-    let mut stmt = conn.prepare_cached(sql)?;
     let done = run_statement(conn, &mut stmt, params, sql)?;
     *committed |= left_committed(conn, transaction_verb(sql), stmt.readonly());
     Ok(done)

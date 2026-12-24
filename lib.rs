@@ -63,9 +63,9 @@ fn database_file_len(path: &str) -> Option<u64> {
     let file = match path.strip_prefix("file:") {
         Some(uri) => {
             let (name, query) = split_uri(uri);
-            if name == ":memory:"
-                || has_uri_param(query, "mode", "memory")
-                || has_uri_param(query, "vfs", "memdb")
+            if is_memory_name(name)
+                || has_uri_param(query, "mode", "memory", true)
+                || has_uri_param(query, "vfs", "memdb", false)
             {
                 return None;
             }
@@ -105,11 +105,24 @@ fn split_uri(uri: &str) -> (&str, &str) {
     uri.split_once('?').unwrap_or((uri, ""))
 }
 
-/// Whether a URI's query sets `key` to `value`.
-fn has_uri_param(query: &str, key: &str, value: &str) -> bool {
-    query
-        .split('&')
-        .any(|param| param.split_once('=') == Some((key, value)))
+/// Whether a URI's query sets `key` to `value`, read as SQLite reads it: `%XX` escapes decoded in both, and of a key
+/// given twice the last one counts (`mode`, `cache`) or the first (`vfs`), as `last` says.
+fn has_uri_param(query: &str, key: &str, value: &str, last: bool) -> bool {
+    let mut values = query.split('&').filter_map(|param| {
+        let (name, given) = param.split_once('=').unwrap_or((param, ""));
+        (percent_decode(name).as_deref() == Some(key)).then(|| percent_decode(given))
+    });
+    let found = if last {
+        values.next_back()
+    } else {
+        values.next()
+    };
+    found.flatten().as_deref() == Some(value)
+}
+
+/// Whether a URI's name is `:memory:`, escapes decoded.
+fn is_memory_name(name: &str) -> bool {
+    percent_decode(name).as_deref() == Some(":memory:")
 }
 
 /// A URI's name with its `%XX` escapes decoded, as SQLite decodes them. `None` when it is not UTF-8 once decoded.
@@ -143,15 +156,59 @@ fn gives_each_connection_its_own(path: &str) -> bool {
     };
     let (name, query) = split_uri(uri);
     // BRANCH: the memdb VFS shares a database only under a name that starts with `/`
-    if has_uri_param(query, "vfs", "memdb") {
-        return !name.starts_with('/');
+    if has_uri_param(query, "vfs", "memdb", false) {
+        return !percent_decode(name).is_some_and(|name| name.starts_with('/'));
     }
     // BRANCH: in memory: one database only through a shared cache
-    if name == ":memory:" || has_uri_param(query, "mode", "memory") {
-        return !has_uri_param(query, "cache", "shared");
+    if is_memory_name(name) || has_uri_param(query, "mode", "memory", true) {
+        return !has_uri_param(query, "cache", "shared", true);
     }
     // No file named: SQLite gives each connection a temporary database.
     uri_file(name).is_some_and(str::is_empty)
+}
+
+/// `path` with a relative file name made absolute, against the directory the process is in now. Every reader opens the
+/// path when its thread first reads, which may be after the process has moved to another directory: it would open
+/// another file of that name there, or none. A path that cannot be resolved (no current directory, a name that is not
+/// UTF-8 once joined) is kept as given, and so is a URI for a VFS of its own, whose names are its own business.
+fn resolved_once(path: &str) -> Box<str> {
+    let Some(uri) = path.strip_prefix("file:") else {
+        return std::path::absolute(path)
+            .ok()
+            .and_then(|absolute| absolute.to_str().map(Box::from))
+            .unwrap_or_else(|| path.into());
+    };
+    let (name, query) = split_uri(uri);
+    let named_by_vfs = query.split('&').any(|param| {
+        percent_decode(param.split_once('=').map_or(param, |(key, _)| key)).as_deref()
+            == Some("vfs")
+    });
+    // BRANCH: absolute already (an authority is followed by one), in memory, or not ours to read
+    if name.starts_with('/') || named_by_vfs || database_file_len(path).is_none() {
+        return path.into();
+    }
+    let Some(directory) = std::env::current_dir()
+        .ok()
+        .and_then(|directory| directory.to_str().map(str::to_owned))
+    else {
+        return path.into();
+    };
+    // What a URI reads as its own is escaped: `%`, and the `?` and `#` that would end the name.
+    let mut resolved = String::with_capacity(path.len() + directory.len() + 8);
+    resolved.push_str("file:");
+    for c in directory.chars() {
+        match c {
+            '%' => resolved.push_str("%25"),
+            '?' => resolved.push_str("%3F"),
+            '#' => resolved.push_str("%23"),
+            c => resolved.push(c),
+        }
+    }
+    if !resolved.ends_with('/') {
+        resolved.push('/');
+    }
+    resolved.push_str(uri);
+    resolved.into()
 }
 
 /// Whether a read failed with SQLite's plain `SQLITE_ERROR`, which is what a table or column that is not there gives.
@@ -306,7 +363,7 @@ impl GkSqliteDb {
             // `busy_timeout`. A shared cache fails at once while the writer is busy.
             format!("file:/gk_mem_{id}?vfs=memdb").into()
         } else {
-            path.into()
+            resolved_once(path)
         };
         let committed = GkSqliteCommitCounter::new(0);
         let setup = setup::GkSetupList::new();
@@ -456,6 +513,9 @@ impl GkSqliteDb {
     ) -> Result<bool, GkSqliteErrorEnum> {
         match self.on_reader(false, |conn| classify(conn)) {
             Err(GkSqliteErrorEnum::SqliteError(_)) if self.writer.has_private_schema() => Ok(false),
+            // BRANCH: the thread is exiting and its reader is gone (a thread-local destructor): the writer runs the
+            // statement, whatever it is, instead of a write being refused for want of a reader to ask
+            Err(GkSqliteErrorEnum::Panic(GkPanicError::THREAD_EXITING)) => Ok(false),
             result => result,
         }
     }

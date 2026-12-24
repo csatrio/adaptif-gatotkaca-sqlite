@@ -711,6 +711,9 @@ All tests live in `tests/`; every Rust file is an explicit `[[test]]` target (`a
 | `sqlite_bench_write_path` | `tests/bench_write_path.rs` | write-path measurement; an in-tests bench, `#[ignore]`d: `cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` |
 | `sqlite_api_surface` | `tests/api_surface.rs` | compile test: every public path of this crate (including `FastU64Map`, and `GkArc` from `adaptif-gatotkaca-threadpool`) still resolves |
 | `sqlite_features` | `tests/test_sqlite_features.rs` | writer channel, pragmas, connection hook, writer thread options, async API, session and batch regressions |
+| `sqlite_shared_commit` | `tests/test_shared_commit.rs` | a write that shares a commit is answered as on a connection of its own (a deferred foreign key); no transaction is held for a thread that has exited |
+| `sqlite_relative_path` | `tests/test_relative_path.rs` | a relative path names one file wherever the process goes (alone in its binary: it changes the process's directory) |
+| `sqlite_exit_and_open` | `tests/test_exit_and_open.rs` | writes and `BEGIN` from a thread-local destructor, URIs spelt with escapes, functions registered for two encodings |
 | `sqlite_parity` | `tests/test_parity.rs` | what a `rusqlite` program expects: connection statements, attached and temporary tables, parameters, rows |
 | `sqlite_rusqlite_api` | `tests/test_rusqlite_api.rs` | the mirrored `Connection` API: parameters, query and pragma helpers, state, settings on every connection, hooks, backup, blobs, serialization, guards |
 | `sqlite_transaction_parity` | `tests/test_transaction_parity.rs` | the same transaction code through plain `rusqlite` and through this crate, compared |

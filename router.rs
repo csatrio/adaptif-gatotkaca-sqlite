@@ -320,7 +320,8 @@ pub fn is_state_modifying_pragma(sql: &str) -> bool {
 }
 
 /// Whether the text selects from the table-valued form of a PRAGMA that reads a setting of the writer connection
-/// (`SELECT * FROM pragma_cache_size`): a reader would answer with its own.
+/// (`SELECT * FROM pragma_cache_size`): a reader would answer with its own. Or of one that does something
+/// (`SELECT * FROM pragma_optimize`), which a reader cannot do.
 fn selects_a_writer_setting(sql: &str) -> bool {
     const PREFIX: &[u8] = b"pragma_";
     let bytes = sql.as_bytes();
@@ -335,12 +336,13 @@ fn selects_a_writer_setting(sql: &str) -> bool {
         // Past ASCII bytes only: both ends are character boundaries.
         let start = at + PREFIX.len();
         let end = start + bytes[start..].iter().take_while(|&b| of_name(b)).count();
-        GkPragma {
+        let pragma = GkPragma {
             name: &sql[start..end],
             has_value: false,
             temporary: false,
-        }
-        .reads_writer_setting()
+        };
+        // One that does something (`pragma_optimize`) writes, though SQLite calls the `SELECT` read-only.
+        pragma.reads_writer_setting() || pragma.is_one_of(&ACTION_PRAGMAS)
     })
 }
 
