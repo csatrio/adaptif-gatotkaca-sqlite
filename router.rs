@@ -541,6 +541,14 @@ pub fn is_readonly_batch(conn: &Connection, sql: &str) -> Result<bool, GkSqliteE
     if let Some(readonly) = cached_readonly(sql) {
         return Ok(readonly);
     }
+    ask_sqlite_about_batch(conn, sql)
+}
+
+/// [`is_readonly_batch`] for a caller that does not trust the cache: SQLite is asked, and its answer remembered.
+pub(crate) fn ask_sqlite_about_batch(
+    conn: &Connection,
+    sql: &str,
+) -> Result<bool, GkSqliteErrorEnum> {
     let mut readonly = !batch_belongs_to_writer(sql);
     // SQLite calls transaction control read-only, and a `CREATE` or `DROP` with nothing to do, so a statement's text is
     // looked at, but only when the batch may hold one: fetching it copies it.

@@ -107,6 +107,7 @@ macro_rules! guard_statements {
                 self.db,
                 depth,
                 compact_str::format_compact!("_gk_sp_{depth}"),
+                true,
             )
         }
 
@@ -115,12 +116,12 @@ macro_rules! guard_statements {
             &mut self,
             name: &str,
         ) -> Result<GkSavepoint<'_>, GkSqliteErrorEnum> {
-            GkSavepoint::start(self.db, self.depth + 1, name.into())
+            GkSavepoint::start(self.db, self.depth + 1, name.into(), true)
         }
 
         /// Ends the guard by its drop behavior, and reports how that went, as rusqlite's `finish`.
         pub fn finish(mut self) -> Result<(), GkSqliteErrorEnum> {
-            let ended = self.end();
+            let ended = self.end(true);
             self.done = true;
             ended
         }
@@ -142,11 +143,15 @@ impl GkSqliteDb {
         self.execute(sql, ()).map(drop)
     }
 
-    /// For a guard whose thread holds no transaction any more: there is nothing to do, as for a `Transaction` on a
+    /// For a guard whose transaction its thread holds no more: there is nothing to undo, as for a `Transaction` on a
     /// connection back in autocommit. A `ROLLBACK` still goes, to say that a transaction rolled back for being idle
-    /// is known of; SQLite's "no transaction is active" is the usual answer.
-    fn nothing_open(&self) {
-        let _ = self.control("ROLLBACK");
+    /// is known of. Returns whether it was: the writer answers `Ok` to that, and with SQLite's "no transaction is
+    /// active" for one that ended in SQL or was rolled back by SQLite.
+    ///
+    /// Only the guard the transaction belongs to calls this. A savepoint inside it must not: the thread would carry
+    /// on in a transaction it no longer has, and what it wrote next would be committed on its own.
+    fn lost_transaction_is_known(&self) -> bool {
+        self.control("ROLLBACK").is_ok()
     }
 }
 
@@ -185,10 +190,14 @@ impl GkTransaction<'_> {
         Ok(())
     }
 
-    fn end(&mut self) -> Result<(), GkSqliteErrorEnum> {
-        // BRANCH: ended already: by SQL, or by SQLite
+    /// Ends the transaction by the guard's drop behavior; `finish` and a drop do the same.
+    fn end(&mut self, _finishing: bool) -> Result<(), GkSqliteErrorEnum> {
+        // BRANCH: ended already: by SQL, by SQLite, or for being idle
         if !self.db.in_transaction() {
-            self.db.nothing_open();
+            // BRANCH: rolled back for being idle, and it was to be committed: nothing of it was kept
+            if self.db.lost_transaction_is_known() && self.drop_behavior == DropBehavior::Commit {
+                return Err(GkSqliteErrorEnum::TransactionAborted);
+            }
             return Ok(());
         }
         match self.drop_behavior {
@@ -209,7 +218,7 @@ impl GkTransaction<'_> {
 impl Drop for GkTransaction<'_> {
     fn drop(&mut self) {
         if !self.done {
-            on_drop("a transaction", || self.end());
+            on_drop("a transaction", || self.end(false));
         }
     }
 }
@@ -235,14 +244,24 @@ pub struct GkSavepoint<'a> {
 }
 
 impl<'a> GkSavepoint<'a> {
+    /// `nested`: asked of a guard, not of the database.
     fn start(
         db: &'a GkSqliteDb,
         depth: u32,
         name: GkCompactStr,
+        nested: bool,
     ) -> Result<Self, GkSqliteErrorEnum> {
         // A savepoint alone would take the write lock only when it first writes, and could be refused it then.
         let outer = !db.in_transaction();
         if outer {
+            // BRANCH: the guard's transaction is gone. Rolled back for being idle, the thread has yet to be told, and
+            // a `BEGIN` would take that as said and start anew, to commit what follows without what came before. A
+            // `SAVEPOINT` is refused (`TransactionAborted`) until the thread has been told. Ended otherwise, it opens
+            // a transaction that its release ends again: the savepoint is then one on its own, as on a connection.
+            if nested {
+                db.control(&named("SAVEPOINT ", &name))?;
+                db.control(&named("RELEASE ", &name))?;
+            }
             db.control("BEGIN IMMEDIATE")?;
         }
         if let Err(e) = db.control(&named("SAVEPOINT ", &name)) {
@@ -285,7 +304,7 @@ impl<'a> GkSavepoint<'a> {
     fn release(&self) -> Result<(), GkSqliteErrorEnum> {
         // BRANCH: the transaction is gone: said at once, not after whatever another caller holds by now
         if !self.db.in_transaction() {
-            return Err(no_savepoint(&self.name));
+            return Err(self.gone());
         }
         self.db.control(&named("RELEASE ", &self.name))?;
         if self.outer {
@@ -297,20 +316,41 @@ impl<'a> GkSavepoint<'a> {
     /// Undoes and releases, stopping at the first error: a release after a failed `ROLLBACK TO` would keep what it was
     /// asked to undo.
     fn undo(&mut self) -> Result<(), GkSqliteErrorEnum> {
-        // BRANCH: the transaction is this savepoint's: the whole of it goes
+        // BRANCH: the transaction is this savepoint's: the whole of it goes. In one message, which stops at the first
+        // error: with the savepoint gone (its transaction ended in SQL), what is open now is not this guard's, and
+        // stays, as a dropped `Savepoint` leaves it.
         if self.outer {
-            return self.db.control("ROLLBACK");
+            let mut sql = named("ROLLBACK TO ", &self.name);
+            sql.push_str("; ROLLBACK");
+            return self.db.execute_batch(&sql).map(drop);
         }
         self.rollback()?;
         self.release()
     }
 
-    fn end(&mut self) -> Result<(), GkSqliteErrorEnum> {
+    /// Why the savepoint cannot be used once its transaction is gone: SQLite's answer about a savepoint it does not
+    /// have, or, for the guard the transaction belonged to, that it was rolled back for being idle (which is then
+    /// known of). A savepoint inside another guard's transaction leaves that to the other guard.
+    fn gone(&self) -> GkSqliteErrorEnum {
+        if self.outer && self.db.lost_transaction_is_known() {
+            return GkSqliteErrorEnum::TransactionAborted;
+        }
+        no_savepoint(&self.name)
+    }
+
+    /// Ends the savepoint by the guard's drop behavior. `finishing`: `finish` asked, and hears of a savepoint that is
+    /// gone with its transaction, as rusqlite's does; a drop only of writes that were to be kept and are lost.
+    fn end(&mut self, finishing: bool) -> Result<(), GkSqliteErrorEnum> {
         // BRANCH: its transaction is gone, and it with it. (A statement about a savepoint would wait behind whatever
         // another caller holds by now, to be told there is none.)
         if !self.db.in_transaction() {
-            self.db.nothing_open();
-            return Ok(());
+            let gone = self.gone();
+            let lost = matches!(gone, GkSqliteErrorEnum::TransactionAborted);
+            return match self.drop_behavior {
+                DropBehavior::Commit if lost => Err(gone),
+                DropBehavior::Commit | DropBehavior::Rollback if finishing => Err(gone),
+                _ => Ok(()),
+            };
         }
         match self.drop_behavior {
             DropBehavior::Commit => self.release().or_else(|_| self.undo()),
@@ -326,7 +366,7 @@ impl<'a> GkSavepoint<'a> {
 impl Drop for GkSavepoint<'_> {
     fn drop(&mut self) {
         if !self.done {
-            on_drop("a savepoint", || self.end());
+            on_drop("a savepoint", || self.end(false));
         }
     }
 }
@@ -385,6 +425,6 @@ impl GkSqliteDb {
     /// [`savepoint`](Self::savepoint) with a name, as rusqlite's `savepoint_with_name`.
     pub fn savepoint_with_name(&self, name: &str) -> Result<GkSavepoint<'_>, GkSqliteErrorEnum> {
         reply::refuse_if_blocking_forbidden("GkSqliteDb::savepoint", "transaction_async");
-        GkSavepoint::start(self, 1, name.into())
+        GkSavepoint::start(self, 1, name.into(), false)
     }
 }

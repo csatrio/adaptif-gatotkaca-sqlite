@@ -69,18 +69,7 @@ fn database_file_len(path: &str) -> Option<u64> {
             {
                 return None;
             }
-            // `file://localhost/x` and `file:///x` name `/x`; SQLite refuses any other authority, and so does `open`.
-            let name = match name.strip_prefix("//") {
-                Some(rest) => {
-                    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-                    if !authority.is_empty() && authority != "localhost" {
-                        return None;
-                    }
-                    path
-                }
-                None => name,
-            };
-            percent_decode(name)?
+            percent_decode(uri_file(name)?)?
         }
         None if path == ":memory:" || path.is_empty() => return None,
         None => path.to_owned(),
@@ -98,6 +87,16 @@ fn database_file_len(path: &str) -> Option<u64> {
     };
     let wal = format!("{file}-wal");
     Some(len_of(&file)?.saturating_add(len_of(&wal)?))
+}
+
+/// The file a URI's name stands for, without its authority: `file://localhost/x` and `file:///x` name `/x`. `None` for
+/// any other authority, which SQLite refuses, and so does `open`.
+fn uri_file(name: &str) -> Option<&str> {
+    let Some(rest) = name.strip_prefix("//") else {
+        return Some(name);
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    (authority.is_empty() || authority == "localhost").then_some(path)
 }
 
 /// A URI's name and its query, without the fragment.
@@ -135,8 +134,9 @@ fn percent_decode(name: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Whether SQLite opens `path` as a database private to each connection: the empty path, an in-memory URI without a
-/// shared cache, or a `memdb` name that does not start with `/` (only those are shared between connections).
+/// Whether SQLite opens `path` as a database private to each connection: the empty path, a URI that names no file
+/// (`file:`, a temporary database), an in-memory URI without a shared cache, or a `memdb` name that does not start with
+/// `/` (only those are shared between connections).
 fn gives_each_connection_its_own(path: &str) -> bool {
     let Some(uri) = path.strip_prefix("file:") else {
         return path.is_empty();
@@ -146,8 +146,22 @@ fn gives_each_connection_its_own(path: &str) -> bool {
     if has_uri_param(query, "vfs", "memdb") {
         return !name.starts_with('/');
     }
-    (name == ":memory:" || has_uri_param(query, "mode", "memory"))
-        && !has_uri_param(query, "cache", "shared")
+    // BRANCH: in memory: one database only through a shared cache
+    if name == ":memory:" || has_uri_param(query, "mode", "memory") {
+        return !has_uri_param(query, "cache", "shared");
+    }
+    // No file named: SQLite gives each connection a temporary database.
+    uri_file(name).is_some_and(str::is_empty)
+}
+
+/// Whether a read failed with SQLite's plain `SQLITE_ERROR`, which is what a table or column that is not there gives.
+#[inline]
+fn is_sql_error<R>(result: &Result<R, GkSqliteErrorEnum>) -> bool {
+    matches!(
+        result,
+        Err(GkSqliteErrorEnum::SqliteError(rusqlite::Error::SqliteFailure(failure, _)))
+            if failure.extended_code.get() == rusqlite::ffi::SQLITE_ERROR
+    )
 }
 
 // ============================================================================
@@ -206,6 +220,16 @@ impl GkSqliteDb {
     where
         F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteErrorEnum>,
     {
+        self.on_reader(true, f)
+    }
+
+    /// Runs `f` on this thread's reader. `running`: `f` runs a read, and is not only asking whether the reader can
+    /// prepare a statement (which fails every time for a table only the writer has).
+    #[inline]
+    fn on_reader<F, R>(&self, running: bool, f: F) -> Result<R, GkSqliteErrorEnum>
+    where
+        F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteErrorEnum>,
+    {
         let target = reader::GkReaderTarget {
             path: &self.path,
             options: &self.reader_options,
@@ -216,7 +240,16 @@ impl GkSqliteDb {
         // A thread that reads but no longer writes gives back the sender slabs of databases that dropped.
         queue::sweep_thread_senders();
         let mut created = false;
-        let result = GkSqliteReader::with_setup(&target, &mut created, f);
+        let result = GkSqliteReader::with_setup(&target, &mut created, |conn| {
+            let result = f(conn);
+            // BRANCH: the reader could not run it, and the writer has a schema of its own. A statement prepared while
+            // its table was the database's, and is the writer's alone now, fails when it is stepped: forgotten here,
+            // so that the next look at the text (`reader_prepares`) prepares it anew and sends it to the writer.
+            if running && is_sql_error(&result) && self.writer.has_private_schema() {
+                conn.flush_prepared_statement_cache();
+            }
+            result
+        });
         self.slot_made(created);
         result
     }
@@ -386,10 +419,16 @@ impl GkSqliteDb {
         }
         // BRANCH: about a schema the writer may have and readers lack (a temporary table, an attached database). Before
         // the cache: the answer changed when the writer got one.
-        if self.writer.has_private_schema() && router::reads_schema(sql) {
+        let private_schema = self.writer.has_private_schema();
+        if private_schema && router::reads_schema(sql) {
             return Ok(false);
         }
         if let Some(readonly) = router::cached_readonly(sql) {
+            // BRANCH: remembered as a read, of another database of this thread perhaps, or from before the writer had a
+            // schema of its own: the text may name a table only the writer has now, which the reader cannot prepare
+            if readonly && private_schema {
+                return self.reader_prepares(sql);
+            }
             // Transaction-control SQL is never cached as classified, so this is safe to short-circuit.
             return Ok(readonly);
         }
@@ -415,10 +454,35 @@ impl GkSqliteDb {
         &self,
         classify: impl FnOnce(&rusqlite::Connection) -> Result<bool, GkSqliteErrorEnum>,
     ) -> Result<bool, GkSqliteErrorEnum> {
-        match self.with_reader(classify) {
+        match self.on_reader(false, |conn| classify(conn)) {
             Err(GkSqliteErrorEnum::SqliteError(_)) if self.writer.has_private_schema() => Ok(false),
             result => result,
         }
+    }
+
+    /// Whether this thread's reader can prepare a statement known to be read-only. When it cannot, the statement goes
+    /// to the writer, which has the attached databases and temporary objects the reader lacks, or reports the error.
+    /// The statement stays in the reader's cache for the read that follows.
+    fn reader_prepares(&self, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
+        match self.on_reader(false, |conn| Ok(conn.prepare_cached(sql).map(drop)?)) {
+            Ok(()) => Ok(true),
+            Err(GkSqliteErrorEnum::SqliteError(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Read-only classification of a batch, for one that is not the writer's by its text. With a schema of the
+    /// writer's own, what an earlier look remembered is not trusted: the batch may name a table only the writer has
+    /// now.
+    pub(crate) fn classify_batch(&self, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
+        let private_schema = self.writer.has_private_schema();
+        self.on_reader_or_writer(|conn| {
+            if private_schema {
+                router::ask_sqlite_about_batch(conn, sql)
+            } else {
+                router::is_readonly_batch(conn, sql)
+            }
+        })
     }
 
     /// `execute` of a read-only statement: it runs on this thread's reader and changes no rows.

@@ -564,3 +564,288 @@ fn a_write_committed_before_a_hooks_error_is_not_run_again() {
         .unwrap();
     assert_eq!(count, 3);
 }
+
+// ============================================================================
+// Guards Whose Transaction Is Gone, And What Follows rusqlite
+// ============================================================================
+
+/// What the guards do once their transaction is gone (lost to the idle limit, ended in SQL, rolled back by SQLite),
+/// `execute` of a query, and a blob read after the schema changed.
+mod guards_and_parity {
+    use adaptif_gatotkaca_sqlite::{
+        GkArc, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, rusqlite,
+    };
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const TABLE: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY)";
+
+    fn open_with(config: GkSqliteConfig) -> (tempfile::TempDir, GkArc<GkSqliteDb>) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = GkSqliteDb::open(dir.path().join("f.db").to_str().unwrap(), config).unwrap();
+        db.execute_batch(TABLE).unwrap();
+        (dir, db)
+    }
+
+    /// A database whose idle transactions are rolled back after `millis`.
+    fn idle(millis: u64) -> GkSqliteConfig {
+        GkSqliteConfig::builder()
+            .idle_transaction_timeout(Duration::from_millis(millis))
+            .build()
+            .unwrap()
+    }
+
+    fn ids(db: &GkSqliteDb) -> Vec<i64> {
+        db.query_map("SELECT id FROM t ORDER BY id", (), |r| r.get(0))
+            .unwrap()
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "future did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    // ==== A transaction lost to the idle limit, and the guards ====
+
+    /// A transaction lost to the idle limit must be told to its owner before anything of theirs runs on its own. A
+    /// savepoint guard dropped inside the lost transaction must not acknowledge the loss on the owner's behalf.
+    #[test]
+    fn a_dropped_savepoint_guard_does_not_acknowledge_a_lost_transaction() {
+        let (_dir, db) = open_with(idle(50));
+        let mut transaction = db.unchecked_transaction().unwrap();
+        transaction.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+        {
+            let savepoint = transaction.savepoint().unwrap();
+            savepoint.execute("INSERT INTO t VALUES (2)", ()).unwrap();
+            // The transaction goes idle and is rolled back by the writer.
+            thread::sleep(Duration::from_millis(400));
+        }
+        // The owner has not been told yet: this write must not run on its own.
+        let later = transaction.execute("INSERT INTO t VALUES (3)", ());
+        let committed = transaction.commit();
+        assert!(
+            matches!(later, Err(GkSqliteErrorEnum::TransactionAborted)),
+            "the write after the loss ran on its own: {later:?}; commit said {committed:?}; the table holds {:?}",
+            ids(&db)
+        );
+        assert!(ids(&db).is_empty(), "{:?}", ids(&db));
+    }
+
+    /// A savepoint asked of a guard whose transaction was lost must not silently begin a new transaction and commit in it.
+    #[test]
+    fn a_savepoint_of_a_lost_transaction_does_not_begin_another() {
+        let (_dir, db) = open_with(idle(50));
+        let mut transaction = db.unchecked_transaction().unwrap();
+        transaction.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        let inner = transaction.savepoint().and_then(|savepoint| {
+            savepoint.execute("INSERT INTO t VALUES (2)", ())?;
+            savepoint.commit()
+        });
+        let committed = transaction.commit();
+        assert!(
+            committed.is_ok() || ids(&db).is_empty(),
+            "the savepoint said {inner:?}, the commit said {committed:?}, yet the table holds {:?}",
+            ids(&db)
+        );
+    }
+
+    /// `finish` is how a guard that commits when dropped learns whether its writes were kept: a transaction lost to the
+    /// idle limit kept none, and `finish` must not say `Ok`.
+    #[test]
+    fn finish_of_a_lost_transaction_that_was_to_commit_is_not_ok() {
+        let (_dir, db) = open_with(idle(50));
+        let mut transaction = db.unchecked_transaction().unwrap();
+        transaction.set_drop_behavior(rusqlite::DropBehavior::Commit);
+        transaction.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        let finished = transaction.finish();
+        assert!(
+            finished.is_err() || ids(&db) == [1],
+            "finish said {finished:?}, and the table holds {:?}",
+            ids(&db)
+        );
+    }
+
+    /// A lost async transaction: once a statement has been told so, a rollback is still what was asked, as it is when
+    /// the rollback is the first to hear of the loss (`a_transaction_lost_to_idleness_says_so`).
+    #[test]
+    fn an_async_rollback_after_the_loss_was_told_is_not_an_error() {
+        let (_dir, db) = open_with(idle(50));
+        let mut transaction = block_on(db.transaction_async()).unwrap();
+        block_on(transaction.execute("INSERT INTO t VALUES (1)", ())).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        let told = block_on(transaction.execute("INSERT INTO t VALUES (2)", ()));
+        assert!(
+            matches!(told, Err(GkSqliteErrorEnum::TransactionAborted)),
+            "{told:?}"
+        );
+        let rolled_back = block_on(transaction.rollback());
+        assert!(rolled_back.is_ok(), "{rolled_back:?}");
+    }
+
+    // ==== `execute` of a statement that returns rows ====
+
+    /// `execute` of a `SELECT`: rusqlite refuses it (`ExecuteReturnedResults`), inside a transaction as outside. So does
+    /// this crate outside one, on a reader; inside one, on the writer, it says `Ok`.
+    #[test]
+    fn execute_of_a_select_is_refused_inside_a_transaction_as_outside() {
+        let (_dir, db) = open_with(GkSqliteConfig::default());
+        let plain = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(matches!(
+            plain.execute("SELECT 1", []),
+            Err(rusqlite::Error::ExecuteReturnedResults)
+        ));
+        plain.execute_batch("BEGIN").unwrap();
+        assert!(matches!(
+            plain.execute("SELECT 1", []),
+            Err(rusqlite::Error::ExecuteReturnedResults)
+        ));
+        let outside = db.execute("SELECT 1", ());
+        assert!(
+            matches!(
+                outside,
+                Err(GkSqliteErrorEnum::SqliteError(
+                    rusqlite::Error::ExecuteReturnedResults
+                ))
+            ),
+            "outside: {outside:?}"
+        );
+        let transaction = db.unchecked_transaction().unwrap();
+        let inside = transaction.execute("SELECT 1", ());
+        assert!(
+            matches!(
+                inside,
+                Err(GkSqliteErrorEnum::SqliteError(
+                    rusqlite::Error::ExecuteReturnedResults
+                ))
+            ),
+            "inside: {inside:?}"
+        );
+    }
+
+    /// The same through an async guard.
+    #[test]
+    fn execute_of_a_select_is_refused_in_an_async_transaction() {
+        let (_dir, db) = open_with(GkSqliteConfig::default());
+        let mut transaction = block_on(db.transaction_async()).unwrap();
+        let inside = block_on(transaction.execute("SELECT 1", ()));
+        assert!(
+            matches!(
+                inside,
+                Err(GkSqliteErrorEnum::SqliteError(
+                    rusqlite::Error::ExecuteReturnedResults
+                ))
+            ),
+            "inside: {inside:?}"
+        );
+    }
+
+    // ==== `blob_read` on a reader whose copy of the schema is stale ====
+
+    /// A blob of a table created after this thread's reader last looked at the schema can be read, as on a connection.
+    #[cfg(feature = "blob")]
+    #[test]
+    fn a_blob_of_a_table_created_after_the_readers_last_read_can_be_read() {
+        use std::io::Read;
+        let (_dir, db) = open_with(GkSqliteConfig::default());
+        // This thread's reader opens, and loads the schema as it is now.
+        assert!(ids(&db).is_empty());
+        db.execute_batch(
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, d BLOB); INSERT INTO b VALUES (1, x'01020304')",
+        )
+        .unwrap();
+        let read = |column: &str| {
+            db.blob_read("main", "b", column, 1, |blob| {
+                let mut bytes = Vec::new();
+                blob.read_to_end(&mut bytes)
+                    .map_err(|_| GkSqliteErrorEnum::InvalidInput("read"))?;
+                Ok(bytes)
+            })
+        };
+        let first = read("d");
+        // It does not heal by itself: a thread that only reads blobs is refused every time.
+        let second = read("d");
+        assert!(
+            matches!(&first, Ok(bytes) if bytes == &[1, 2, 3, 4]),
+            "first: {first:?}; second: {second:?}"
+        );
+        // The same for a column added since.
+        db.execute_batch("ALTER TABLE b ADD COLUMN e BLOB; UPDATE b SET e = x'0506'")
+            .unwrap();
+        let added = read("e");
+        assert!(matches!(&added, Ok(bytes) if bytes == &[5, 6]), "{added:?}");
+    }
+
+    // ==== A savepoint guard with no transaction around it, against rusqlite's ====
+
+    /// A savepoint guard on its own whose savepoint is gone (its transaction was ended in SQL) and a transaction begun
+    /// since: rusqlite's guard, dropped, fails to find its savepoint and leaves that transaction alone. The crate's sends
+    /// `ROLLBACK` and ends it.
+    #[test]
+    fn a_savepoint_guard_on_its_own_leaves_a_transaction_that_is_not_its_own() {
+        let mut plain = rusqlite::Connection::open_in_memory().unwrap();
+        plain.execute_batch(TABLE).unwrap();
+        {
+            let savepoint = plain.savepoint().unwrap();
+            savepoint.execute_batch("COMMIT").unwrap();
+            savepoint
+                .execute_batch("BEGIN; INSERT INTO t VALUES (1)")
+                .unwrap();
+        }
+        let plain_open = !plain.is_autocommit();
+        let _ = plain.execute_batch("COMMIT");
+        let plain_ids: Vec<i64> = plain
+            .prepare("SELECT id FROM t ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        let (_dir, db) = open_with(GkSqliteConfig::default());
+        {
+            let savepoint = db.savepoint().unwrap();
+            savepoint.execute_batch("COMMIT").unwrap();
+            savepoint
+                .execute_batch("BEGIN; INSERT INTO t VALUES (1)")
+                .unwrap();
+        }
+        let open = db.in_transaction();
+        let _ = db.execute_batch("COMMIT");
+        assert_eq!((open, ids(&db)), (plain_open, plain_ids));
+    }
+
+    /// `finish` of a savepoint guard whose transaction SQLite rolled back: rusqlite's says its savepoint is gone, the
+    /// crate's says `Ok`.
+    #[test]
+    fn finish_of_a_savepoint_guard_sqlite_rolled_back_says_what_rusqlites_says() {
+        let mut plain = rusqlite::Connection::open_in_memory().unwrap();
+        plain.execute_batch(TABLE).unwrap();
+        plain.execute_batch("INSERT INTO t VALUES (1)").unwrap();
+        let savepoint = plain.savepoint().unwrap();
+        let _ = savepoint.execute_batch("INSERT OR ROLLBACK INTO t VALUES (1)");
+        let plain_finished = savepoint.finish().map_err(|e| e.to_string());
+
+        let (_dir, db) = open_with(GkSqliteConfig::default());
+        db.execute_batch("INSERT INTO t VALUES (1)").unwrap();
+        let savepoint = db.savepoint().unwrap();
+        let _ = savepoint.execute_batch("INSERT OR ROLLBACK INTO t VALUES (1)");
+        let finished = savepoint.finish().map_err(|e| e.to_string());
+        assert_eq!(
+            finished.is_ok(),
+            plain_finished.is_ok(),
+            "rusqlite: {plain_finished:?}; the crate: {finished:?}"
+        );
+    }
+}

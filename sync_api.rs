@@ -89,8 +89,7 @@ impl GkSqliteDb {
         if for_writer {
             self.make_way_for(sql);
         }
-        let is_readonly =
-            !for_writer && self.on_reader_or_writer(|conn| router::is_readonly_batch(conn, sql))?;
+        let is_readonly = !for_writer && self.classify_batch(sql)?;
         if is_readonly {
             return self.with_reader(|conn| {
                 conn.execute_batch(sql)?;

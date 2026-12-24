@@ -1102,7 +1102,7 @@ struct GkWriter {
     pending_jobs: VecDeque<(GkCallerId, GkJob, Instant)>,
     pending_sessions: VecDeque<GkPendingSession>,
     /// Sessions rolled back without their asking (idle, or a dropped savepoint that could not be undone), newest last,
-    /// so that their next message says so: until it comes, and at most `LOST_SESSIONS` of them.
+    /// so that their messages say so: until the one that ends the session, and at most `LOST_SESSIONS` of them.
     lost_sessions: VecDeque<u64>,
     /// Who holds the writer, and when their last statement ended.
     lease: Option<(GkHolder, Instant)>,
@@ -1217,8 +1217,12 @@ impl GkWriter {
                 let writes = self.writes(&cmd);
                 let before = self.conn.total_changes();
                 let result = execute_read_command(&self.conn, cmd);
-                // BRANCH: a write on its own (`INSERT ... RETURNING`) committed when it finished
-                if writes && result.is_ok() && self.conn.is_autocommit() {
+                // BRANCH: a write on its own (`INSERT ... RETURNING`) committed when it finished. So did one that
+                // changed rows and is an error all the same: a `query_row` of a write that returns no row.
+                if writes
+                    && self.conn.is_autocommit()
+                    && (result.is_ok() || self.conn.total_changes() != before)
+                {
                     self.publish_commit();
                 }
                 reply.send(result.map(|records| self.rows(records, writes, before)));
@@ -2056,11 +2060,13 @@ impl GkWriter {
     }
 
     /// Why session `id`, which does not hold the writer, cannot be used: it was lost without its asking
-    /// (`TransactionAborted`, said once), or it is over or unknown.
-    fn session_gone(&mut self, id: u64) -> GkSqliteErrorEnum {
+    /// (`TransactionAborted`, said until the session is ended: `ending`), or it is over or unknown.
+    fn session_gone(&mut self, id: u64, ending: bool) -> GkSqliteErrorEnum {
         match self.lost_sessions.iter().position(|lost| *lost == id) {
             Some(index) => {
-                self.lost_sessions.remove(index);
+                if ending {
+                    self.lost_sessions.remove(index);
+                }
                 GkSqliteErrorEnum::TransactionAborted
             }
             None => invalid_session(),
@@ -2083,7 +2089,7 @@ impl GkWriter {
     ) {
         // BRANCH: not the active session
         if !self.holds_session(id) {
-            reply.send(Err(self.session_gone(id)));
+            reply.send(Err(self.session_gone(id, false)));
             return;
         }
         let result = run(self);
@@ -2095,7 +2101,7 @@ impl GkWriter {
     fn end_session(&mut self, id: u64, commit: bool, reply: Option<GkWriteReply>) {
         // BRANCH: not the active session
         if !self.holds_session(id) {
-            let gone = self.session_gone(id);
+            let gone = self.session_gone(id, true);
             if let Some(r) = reply {
                 r.send(match gone {
                     // BRANCH: a rollback of a session already rolled back: done, as asked
@@ -2168,7 +2174,7 @@ impl GkWriter {
                 .prepare_cached(SQL_CHECKPOINT)
                 .and_then(|mut stmt| stmt.raw_query().next().map(|_| ()))
                 .map(|()| self.committed.load(Ordering::Acquire))
-                .map_err(GkSqliteErrorEnum::SqliteError),
+                .map_err(GkSqliteErrorEnum::from),
             _ => Err(GkSqliteErrorEnum::InvalidInput("Unknown control command")),
         };
         if let Some(reply) = reply {
@@ -2606,6 +2612,7 @@ fn run_statement(
     conn: &Connection,
     stmt: &mut Statement<'_>,
     params: &GkSqliteParams,
+    sql: &str,
 ) -> rusqlite::Result<(usize, i64)> {
     // A statement that yields columns (INSERT/UPDATE/DELETE ... RETURNING) must be stepped as a query; SQLite reports
     // this exactly, with no scan of the SQL text.
@@ -2616,6 +2623,12 @@ fn run_statement(
         let before = conn.total_changes();
         stmt.execute(bound)?;
         return Ok((changes_since(conn, before), conn.last_insert_rowid()));
+    }
+    // BRANCH: a query, which `execute` refuses as rusqlite's does, on the writer as on a reader. A statement about
+    // the connection is let through: a `PRAGMA` that sets something may answer with a row. (The text is looked at
+    // only here, for a statement that returns rows and writes nothing.)
+    if stmt.readonly() && changes_by_text(sql).is_none() {
+        return Err(rusqlite::Error::ExecuteReturnedResults);
     }
     let mut rows = stmt.query(bound)?;
     let mut count = 0usize;
@@ -2636,7 +2649,7 @@ fn execute_write_command(
         // The one statement was checked for transaction control before it got here.
         GkSqliteWriteCommand::Execute { sql, params } => {
             let mut stmt = conn.prepare_cached(sql)?;
-            Ok(run_statement(conn, &mut stmt, params)?)
+            Ok(run_statement(conn, &mut stmt, params, sql)?)
         }
         GkSqliteWriteCommand::ExecuteBatch { sql } => {
             // Fetching a statement's text copies it: done only when the batch has a word that needs it.
@@ -2712,7 +2725,7 @@ fn execute_one(
         sql
     };
     let mut stmt = conn.prepare_cached(sql)?;
-    let done = run_statement(conn, &mut stmt, params)?;
+    let done = run_statement(conn, &mut stmt, params, sql)?;
     *committed |= left_committed(conn, transaction_verb(sql), stmt.readonly());
     Ok(done)
 }

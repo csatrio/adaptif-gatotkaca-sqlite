@@ -610,3 +610,129 @@ fn bench_messages_per_second() {
         println!("producers={producers}: {:.2} M msgs/s", rate / 1_000_000.0);
     }
 }
+
+// ============================================================================
+// Sends From A Thread-Local Destructor
+// ============================================================================
+
+mod late_sends {
+    use adaptif_gatotkaca_sqlite::queue::{GkWriterQueueConfig, GkWriterTx, writer_queue};
+    use adaptif_gatotkaca_sqlite::{GkArc, GkSqliteConfig, GkSqliteDb};
+    use std::{
+        cell::RefCell,
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    /// Waits for a thread-local destructor to say it ran: a scope ends before its threads' destructors do.
+    fn wait_for(flag: &AtomicBool) {
+        let start = Instant::now();
+        while !flag.load(Ordering::SeqCst) {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "the destructor never ran"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    static QUEUE_DONE: AtomicBool = AtomicBool::new(false);
+    static DB_DONE: AtomicBool = AtomicBool::new(false);
+
+    /// Sends from its destructor, which runs after the thread's senders are gone when it was made before them.
+    struct GkLateSender {
+        tx: RefCell<Option<GkArc<GkWriterTx<u32>>>>,
+    }
+
+    impl Drop for GkLateSender {
+        fn drop(&mut self) {
+            if let Some(tx) = self.tx.borrow_mut().take() {
+                for i in 1..=8 {
+                    tx.send(i).unwrap();
+                }
+            }
+            QUEUE_DONE.store(true, Ordering::SeqCst);
+        }
+    }
+
+    thread_local! {
+        static LATE: GkLateSender = const { GkLateSender { tx: RefCell::new(None) } };
+    }
+
+    /// A thread that sends from a thread-local destructor, after the queue's own thread-local senders were destroyed,
+    /// used to get a new sender for each message, and the receiver took them in another order.
+    #[test]
+    fn sends_from_a_thread_local_destructor_keep_the_order_sent() {
+        let (tx, mut rx) = writer_queue::<u32>(&GkWriterQueueConfig::default()).unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                // Registered first, so destroyed last: after the queue's thread-local senders.
+                LATE.with(|late| *late.tx.borrow_mut() = Some(tx.clone()));
+                tx.send(0).unwrap();
+            });
+        });
+        wait_for(&QUEUE_DONE);
+        let mut got = Vec::new();
+        while let Some(value) = rx.try_recv() {
+            rx.taken();
+            got.push(value);
+        }
+        assert_eq!(got.len(), 9, "{got:?}");
+        // What the thread sent before its senders went is another sender's: only the late sends are ordered.
+        got.retain(|value| *value != 0);
+        assert_eq!(got, (1..=8).collect::<Vec<_>>());
+        assert_eq!(tx.queued(), 0);
+    }
+
+    struct GkLateWriter {
+        db: RefCell<Option<GkArc<GkSqliteDb>>>,
+    }
+
+    impl Drop for GkLateWriter {
+        fn drop(&mut self) {
+            if let Some(db) = self.db.borrow_mut().take() {
+                for i in 1..=50i64 {
+                    // By its text a statement for the writer: no reader is needed to tell.
+                    drop(db.execute_async(format!("CREATE TABLE made_{i:02}(x)"), ()));
+                }
+            }
+            DB_DONE.store(true, Ordering::SeqCst);
+        }
+    }
+
+    thread_local! {
+        static LATE_DB: GkLateWriter = const { GkLateWriter { db: RefCell::new(None) } };
+    }
+
+    /// The same through the database: one thread's writes are never reordered.
+    #[test]
+    fn async_writes_from_a_thread_local_destructor_keep_the_order_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.db");
+        let db = GkSqliteDb::open(path.to_str().unwrap(), GkSqliteConfig::default()).unwrap();
+        db.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, x INTEGER)",
+            (),
+        )
+        .unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                LATE_DB.with(|late| *late.db.borrow_mut() = Some(db.clone()));
+                db.execute("INSERT INTO t(x) VALUES (0)", ()).unwrap();
+            });
+        });
+        wait_for(&DB_DONE);
+        // Behind everything the thread sent.
+        db.execute("INSERT INTO t(x) VALUES (51)", ()).unwrap();
+        let got = db
+            .query_map(
+                "SELECT name FROM sqlite_master WHERE name LIKE 'made_%' ORDER BY rowid",
+                (),
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap();
+        let sent: Vec<String> = (1..=50).map(|i| format!("made_{i:02}")).collect();
+        assert_eq!(got, sent);
+    }
+}

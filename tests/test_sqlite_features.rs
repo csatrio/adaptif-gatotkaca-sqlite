@@ -928,7 +928,8 @@ fn an_idle_transaction_is_rolled_back_and_its_thread_is_told() {
     // In use, it stays: the limit counts from the last statement.
     for _ in 0..3 {
         thread::sleep(Duration::from_millis(150));
-        run(&db, "SELECT 1").unwrap();
+        db.query_row("SELECT 1", (), |r| r.get::<_, i64>(0))
+            .unwrap();
     }
     assert!(db.in_transaction());
     thread::sleep(Duration::from_millis(500));

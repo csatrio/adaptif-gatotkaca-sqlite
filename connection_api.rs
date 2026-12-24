@@ -78,9 +78,10 @@ impl GkSqliteDb {
 
     /// Runs `f` on the writer's connection, on the writer thread, outside any transaction but the calling thread's own
     /// (it waits while another thread or a session holds one). Use it for what rusqlite offers on `&mut Connection`
-    /// and this crate does not wrap. What `f` writes is committed when it returns; a transaction it leaves open is
-    /// rolled back, and the call fails. Inside the calling thread's own transaction, what `f` did is undone when it
-    /// fails or panics; it may commit or roll that transaction back (see RUSQLITE_PARITY.md).
+    /// and this crate does not wrap. Nothing is put around `f`: it is the connection. What it writes outside a
+    /// transaction is committed as it goes, also when `f` then fails; a transaction it opens and leaves open is the
+    /// calling thread's, as one begun with `BEGIN`. Inside the calling thread's own transaction its writes are part
+    /// of that transaction, which `f` may commit or roll back (see RUSQLITE_PARITY.md).
     ///
     /// `f` must not call back into this database: that waits for the writer thread, which is the one running `f`.
     pub fn writer_connection<F, R>(&self, f: F) -> Result<R, GkSqliteErrorEnum>
@@ -1100,6 +1101,8 @@ impl GkSqliteDb {
         f: impl FnOnce(&mut rusqlite::blob::Blob<'_>) -> Result<R, GkSqliteErrorEnum>,
     ) -> Result<R, GkSqliteErrorEnum> {
         self.with_reader(|conn| {
+            // `sqlite3_blob_open` looks the table up in the reader's copy of the schema, which may predate it.
+            refresh_schema(conn, Some(schema))?;
             let mut blob = conn.blob_open(schema, table, column, row_id, true)?;
             f(&mut blob)
         })

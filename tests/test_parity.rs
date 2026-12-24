@@ -273,6 +273,48 @@ fn a_temporary_table_works() {
     assert!(wrong.unwrap_err().to_string().contains("no such table"));
 }
 
+/// A text is remembered as a read once per thread, whatever database it was asked of. Where the table it names is one
+/// only the writer has, the reader cannot prepare it, and the writer answers.
+#[test]
+fn a_read_remembered_from_another_database_finds_the_writers_table() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    let other = GkScratch::new();
+    other
+        .db
+        .execute_batch("CREATE TABLE staging(a); INSERT INTO staging VALUES (7);")
+        .unwrap();
+    let sql = "SELECT count(*) FROM staging";
+    assert_eq!(int(&other.db, sql), 1);
+    run(db, "CREATE TEMP TABLE staging(a)");
+    run(db, "INSERT INTO staging VALUES (1), (2)");
+    assert_eq!(int(db, sql), 2);
+    assert_eq!(db.query_map(sql, (), |r| r.get::<_, i64>(0)).unwrap(), [2]);
+    assert_eq!(db.query_records(sql, ()).unwrap().len(), 1);
+    db.execute_batch(sql).unwrap();
+    // The other database still reads its own table, on its reader.
+    assert_eq!(int(&other.db, sql), 1);
+}
+
+/// A table dropped and made again as a temporary one: this thread's reader still holds the statement it prepared
+/// for the real table. The read that finds it stale forgets it, and the writer answers from then on.
+#[test]
+fn a_read_of_a_table_that_became_temporary_reaches_the_writer() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    db.execute_batch("CREATE TABLE staging(a); INSERT INTO staging VALUES (7);")
+        .unwrap();
+    let sql = "SELECT count(*) FROM staging";
+    assert_eq!(int(db, sql), 1);
+    run(db, "DROP TABLE staging");
+    run(db, "CREATE TEMP TABLE staging(a)");
+    // The one read that meets the stale statement may fail: a read is never run twice.
+    let _ = db.query_row(sql, (), |r| r.get::<_, i64>(0));
+    assert_eq!(int(db, sql), 0);
+    run(db, "INSERT INTO staging VALUES (1)");
+    assert_eq!(int(db, sql), 1);
+}
+
 #[test]
 fn a_read_that_needs_the_writer_does_not_see_another_threads_session() {
     let scratch = GkScratch::with(impatient());
@@ -334,12 +376,27 @@ fn rows_of_an_in_memory_database_are_mapped_while_it_is_locked() {
 
 #[test]
 fn a_path_that_gives_every_connection_its_own_database_is_refused() {
-    for path in ["", "file::memory:", "file:x?mode=memory"] {
-        let opened = GkSqliteDb::open(path, GkSqliteConfig::default());
-        assert!(
-            matches!(opened, Err(GkSqliteErrorEnum::InvalidInput(_))),
-            "{path:?}"
-        );
+    // A URI that names no file is a temporary database, as the empty path is. With a rollback journal too: WAL, which
+    // such a database cannot have, must not be what refuses it.
+    let mut rollback_journal = GkSqliteConfig::default();
+    rollback_journal.writer_pragmas.journal_mode = Some(GkJournalMode::Delete);
+    for path in [
+        "",
+        "file::memory:",
+        "file:x?mode=memory",
+        "file:",
+        "file:?cache=private",
+        "file:#fragment",
+        "file://",
+        "file://localhost",
+    ] {
+        for config in [GkSqliteConfig::default(), rollback_journal.clone()] {
+            let opened = GkSqliteDb::open(path, config);
+            assert!(
+                matches!(opened, Err(GkSqliteErrorEnum::InvalidInput(_))),
+                "{path:?}"
+            );
+        }
     }
     // A shared in-memory database is one database, but it cannot have WAL: the default asks for it, and the error
     // says why and what to set instead.
@@ -636,6 +693,27 @@ fn a_write_on_the_read_path_is_counted_as_committed() {
         .query_records("INSERT INTO t(name) VALUES ('c') RETURNING id", ())
         .unwrap();
     assert_eq!(rows[0].values[0], GkSqliteValue::Integer(1));
+    assert!(db.last_committed() > before);
+}
+
+/// `query_row` of a write that returns no row: the write is committed, as rusqlite commits it, though the call is
+/// `QueryReturnedNoRows`. It is counted as committed all the same, and is this thread's last write.
+#[test]
+fn a_write_on_the_read_path_that_returns_no_row_is_counted_as_committed() {
+    let scratch = GkScratch::new();
+    let db = &scratch.db;
+    run(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)");
+    let before = db.last_committed();
+    let none = db.query_row("INSERT INTO t(name) VALUES ('c')", (), |r| {
+        r.get::<_, i64>(0)
+    });
+    assert!(matches!(
+        none,
+        Err(GkSqliteErrorEnum::SqliteError(
+            rusqlite::Error::QueryReturnedNoRows
+        ))
+    ));
+    assert_eq!(int(db, "SELECT count(*) FROM t"), 1);
     assert!(db.last_committed() > before);
 }
 

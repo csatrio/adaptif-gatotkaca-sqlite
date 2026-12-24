@@ -17,7 +17,10 @@
 //! - [`GkWriterTx::release_thread_sender`] frees the calling thread's sender for one queue at once (the database calls
 //!   it after the writer has stopped); call it only when nothing is in flight from this thread, because a new sender is
 //!   a new thread channel and the receiver may take its first message before older ones still queued in the old one;
-//! - a sender dropped with its thread still delivers what it already sent.
+//! - a sender dropped with its thread still delivers what it already sent;
+//! - a thread that sends after its senders are gone (from a thread-local destructor that runs after this module's)
+//!   sends through one sender the queue keeps for that, so that what it sends then arrives in the order sent. To the
+//!   queue it is another producer by then: such a send is not ordered after what the thread sent before.
 //!
 //! Ordering: FIFO per producing thread; across threads there is no global arrival order. Writes that must be ordered
 //! across threads need the earlier reply first.
@@ -60,7 +63,7 @@ use adaptif_gatotkaca_utils::{
 };
 use std::{
     any::TypeId,
-    cell::{Cell, RefCell},
+    cell::{Cell, RefCell, UnsafeCell},
     fmt,
     ptr::NonNull,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -202,24 +205,62 @@ intrusive_refcount!(GkQueueShared);
 /// The producing end of a writer queue, held as `GkArc<GkWriterTx<T>>`: `Clone + Send + Sync`, usable from any
 /// thread. Dropping the last handle closes the queue.
 pub struct GkWriterTx<T: 'static> {
-    /// Sends the end marker (`None`). Only `drop` touches it.
-    closer: GkSender<Option<T>>,
+    /// Sends the end marker (`None`) when the handle drops. Until then it is the sender of threads that have none of
+    /// their own any more, one at a time: whoever set `late` (see [`GkLateSender`]).
+    closer: UnsafeCell<GkSender<Option<T>>>,
     channel: GkTreiberChannel<Option<T>>,
     shared: GkArc<GkQueueShared>,
     /// [`send_end_marker`], picked where `T: Send` is known. Neither this struct nor its `GkIntrinsicRefCounted` may ask
     /// for `T: Send`: the compiler then overflows on a message type that holds a handle to its own queue.
     close: fn(&mut GkSender<Option<T>>),
     refs: GkCount,
+    /// A thread is sending through `closer`.
+    late: AtomicBool,
 }
 
 intrusive_refcount!(impl[T: 'static] GkWriterTx<T>);
 
-// SAFETY: `closer` is the one field that is not `Sync`, and it is reached only through `&mut self` in `drop`.
+// SAFETY: `closer` is the one field that is not `Sync`. It is reached through `&mut self` in `drop`, or by the one
+// thread that won `late` (an `Acquire` exchange) until it gives it back (a `Release` store), so every use happens after
+// the last one.
 unsafe impl<T: Send + 'static> Sync for GkWriterTx<T> {}
 
 impl<T: 'static> Drop for GkWriterTx<T> {
     fn drop(&mut self) {
-        (self.close)(&mut self.closer);
+        (self.close)(self.closer.get_mut());
+    }
+}
+
+/// A thread's turn at the queue's own sender, for a send it has no sender of its own for. Dropping it ends the turn,
+/// also when the send panics.
+struct GkLateSender<'a, T: 'static> {
+    tx: &'a GkWriterTx<T>,
+}
+
+impl<'a, T: Send + 'static> GkLateSender<'a, T> {
+    /// Takes the turn. `None`: another thread has it, and is not waited for.
+    fn claim(tx: &'a GkWriterTx<T>) -> Option<Self> {
+        tx.late
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self { tx })
+    }
+
+    /// Sends the value in `slot` (back in it when the receiver is gone), after giving back the chunks an earlier burst
+    /// of such sends grew the sender into.
+    fn send(&mut self, slot: &mut Option<T>) {
+        // SAFETY: this thread won `late` and holds it until `self` drops: nothing else touches `closer`.
+        let sender = unsafe { &mut *self.tx.closer.get() };
+        if sender.allocated() > self.tx.shared.slab {
+            sender.shrink();
+        }
+        send_slot(sender, slot);
+    }
+}
+
+impl<T: 'static> Drop for GkLateSender<'_, T> {
+    fn drop(&mut self) {
+        self.tx.late.store(false, Ordering::Release);
     }
 }
 
@@ -426,11 +467,14 @@ fn create_and_send<T: Send + 'static>(
 fn send_treiber<T: Send + 'static>(tx: &GkWriterTx<T>, value: T) -> Result<(), T> {
     let mut slot = Some(value);
     let mut dead: Vec<GkTlsSender> = Vec::new();
+    // The thread has a map of senders to look in: it is not exiting, nor inside a send already.
+    let mut has_map = false;
     let handled = SENDERS.try_with(|cell| {
         // BRANCH: the map is borrowed already (a send re-entered from inside a send on this thread)
         let Ok(mut map) = cell.try_borrow_mut() else {
             return false;
         };
+        has_map = true;
         // Senders of closed queues go first: those of dropped databases, on every thread that sends.
         sweep_closed(&mut map, &mut dead);
         let Some(entry) = map.get_mut(&tx.shared.id) else {
@@ -449,11 +493,16 @@ fn send_treiber<T: Send + 'static>(tx: &GkWriterTx<T>, value: T) -> Result<(), T
     });
     // The borrow is over: dead senders may run message destructors now.
     drop(dead);
-    // BRANCH: no thread-local sender: use a short-lived one. Dropping it delivers what it sent.
-    if !matches!(handled, Ok(true))
-        && let Ok(mut sender) = tx.channel.sender()
-    {
-        send_slot(&mut sender, &mut slot);
+    if !matches!(handled, Ok(true)) {
+        // BRANCH: the thread's senders are gone (it is exiting, and this is a destructor that runs after theirs): the
+        // queue's own sender, which keeps such sends in the order they are made
+        if !has_map && let Some(mut late) = GkLateSender::claim(tx) {
+            late.send(&mut slot);
+        }
+        // BRANCH: no sender to be had: a short-lived one. Dropping it delivers what it sent.
+        else if let Ok(mut sender) = tx.channel.sender() {
+            send_slot(&mut sender, &mut slot);
+        }
     }
     // A value still here was refused.
     slot.map_or(Ok(()), Err)
@@ -654,8 +703,9 @@ pub fn writer_queue<T: Send + 'static>(
         refs: GkCount::new(),
         channel,
         shared: shared.clone(),
-        closer,
+        closer: UnsafeCell::new(closer),
         close: send_end_marker::<T>,
+        late: AtomicBool::new(false),
     };
     Ok((
         tx.into_counted(),

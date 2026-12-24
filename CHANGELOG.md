@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- A read whose text this thread had already run as a read, on another database or before its table moved, failed with `no such table` when the table is one only the writer has (a temporary table, an attached database): the remembered answer sent it to the reader, with no look at whether the reader has the table. It now goes to the writer, as the same text does the first time. A table dropped and made again as a temporary or attached one is found from the second read on (README, "Attached databases and temporary tables").
+- A transaction guard's loss to `idle_transaction_timeout` was acknowledged by a savepoint guard inside it, so that the owner was never told and its next writes were committed on their own:
+  - a savepoint guard dropped (or ended) inside a lost transaction no longer sends the `ROLLBACK` that says the loss is known of; only the guard the transaction belongs to does;
+  - `savepoint()` of a guard whose transaction was lost is `TransactionAborted`, instead of beginning a new transaction and committing in it;
+  - `finish()` of a lost transaction that was to commit (`DropBehavior::Commit`) is `TransactionAborted`, not `Ok`; so is `commit()` of a savepoint guard that held the lost transaction itself.
+- One thread's writes sent from a thread-local destructor, after the crate's own thread-locals were gone, arrived in another order: each got a sender of its own. They now share one sender of the queue and keep the order sent. (Such a send is still not ordered after what the thread sent before its exit began.)
+- `open("file:")`, and any other URI that names no file, is refused as the empty path is: SQLite gives each connection a temporary database of its own. With the default `Wal` it was refused by accident, as `JournalModeRefused`; with a rollback journal it opened, and reads saw an empty database.
+- `blob_read` of a table or column made after this thread's reader last looked at the schema failed with `no such table` every time, until some statement ran on the reader.
+- `query_row` of a write that returns no row (`QueryReturnedNoRows`, with the row written, as with rusqlite) left `last_committed` behind the commit.
+- An async transaction rolled back for being idle answers `TransactionAborted` until it is ended, and its `rollback()` is `Ok` whenever it comes: it was `InvalidInput` once a statement had been told of the loss. `session_execute` and the other `session_*` calls of a lost session say `TransactionAborted` until `end_session`, likewise.
+
+### Changed
+- `execute` of a statement that only reads and returns rows (`SELECT`) is `ExecuteReturnedResults` on the writer too (inside a transaction, a session or an async transaction), as it already was on a reader, and as rusqlite's is. A write with `RETURNING`, and a `PRAGMA` that answers with a row, run as before.
+- As rusqlite's `Savepoint`: `finish()` of a savepoint guard whose transaction is gone (ended in SQL, or rolled back by SQLite) is `no such savepoint`, not `Ok`; and a savepoint guard on its own that is dropped after its transaction was ended in SQL leaves a transaction begun since alone, instead of rolling it back.
+
 ## 0.6.0 - the read pool over the BlockingExecutor interface
 
 ### Breaking
