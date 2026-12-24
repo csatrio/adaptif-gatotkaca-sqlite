@@ -526,6 +526,7 @@ Small gaps that are noted rather than closed:
 - Extra pragmas are applied after `journal_mode=WAL`, so an extra `page_size` has no effect.
 - Dropping an async statement's or savepoint's future does not take its message back, and it does not count as awaiting it: from another thread, a later `commit` or rollback can overtake it.
 - The writer checks for a temporary or attached schema with a query of its own, which an authorizer or trace hook on the writer sees. An authorizer that refuses it only costs speed.
+- Statements sent without awaiting the answer to the `BEGIN` before them (`execute_async("BEGIN")`, then writes) run on their own when that `BEGIN` fails, with `Timeout` behind another transaction for one: as on a connection whose `BEGIN` failed. Await the `BEGIN`, or use `transaction_async`.
 - `busy_handler` changes the connections, not how long queued work waits behind a transaction: use `busy_timeout`, or `PRAGMA busy_timeout=...`, which sets both.
 - `backup` of a database that is not in WAL mode (`:memory:`, a rollback journal) starts over whenever the writer commits, so under steady writes it may not end.
 - `backup` and `serialize` refuse the `temp` schema: each connection has its own.
@@ -722,6 +723,7 @@ All tests live in `tests/`; every Rust file is an explicit `[[test]]` target (`a
 | `sqlite_rollback_and_functions` | `tests/test_rollback_and_functions.rs` | a `ROLLBACK` of the writer's own that is refused or interrupted leaves no transaction behind; functions registered again or removed answer alike on every connection |
 | `sqlite_failed_statements` | `tests/test_failed_statements.rs` | a failed statement whose kept rows break a deferred key is not committed, nor blamed on another caller; a removed function beside a variadic one; a read-only `execute` from a row callback |
 | `sqlite_release_and_journal` | `tests/test_release_and_journal.rs` | reads beside rolled-back transactions on a rollback journal; a closure or async savepoint whose `RELEASE` fails keeps nothing; pragma helpers refuse what is no name |
+| `sqlite_reader_and_release` | `tests/test_reader_and_release.rs` | a rollback-journal reader never writes and opens within `busy_timeout`; a `RELEASE` sent by hand in a session undoes nothing; removing a function that never was |
 | `sqlite_parity` | `tests/test_parity.rs` | what a `rusqlite` program expects: connection statements, attached and temporary tables, parameters, rows |
 | `sqlite_rusqlite_api` | `tests/test_rusqlite_api.rs` | the mirrored `Connection` API: parameters, query and pragma helpers, state, settings on every connection, hooks, backup, blobs, serialization, guards |
 | `sqlite_transaction_parity` | `tests/test_transaction_parity.rs` | the same transaction code through plain `rusqlite` and through this crate, compared |

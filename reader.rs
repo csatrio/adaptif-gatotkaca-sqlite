@@ -567,6 +567,11 @@ impl GkSqliteReader {
             }))
             .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::REGISTRATION))??;
         }
+        // BRANCH: new, or registrations ran on it: the application's own code may have let it write
+        if fresh && let Err(e) = keep_from_writing(&reader.conn) {
+            owned.reader = None;
+            return Err(e.into());
+        }
         // BRANCH: this thread's own memory budget, over the database's
         // A reader the budget could not be applied to goes: the next read opens one and tries again.
         if fresh
@@ -630,6 +635,7 @@ fn open_reader_connection(
     // rolled back, and then that of the next one, takes it for a crashed writer's and fails the read at once
     // (`SQLITE_READONLY_ROLLBACK`); one that may write looks again, through its busy handler. It is opened so, and
     // kept from writing by `query_only`: it still writes no row, and every write goes through the writer.
+    // (One that cannot be opened so, a file this process may only read, stays read-only.)
     if journal_is_a_file(&conn, options)
         && let Ok(patient) = Connection::open_with_flags(
             path,
@@ -637,12 +643,26 @@ fn open_reader_connection(
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_URI,
         )
-        && patient.pragma_update(None, "query_only", true).is_ok()
     {
+        // Before anything is asked of it: a statement waits as long as every later one does.
+        patient.busy_timeout(options.busy_timeout)?;
+        // Never left able to write: a failure here fails the open.
+        keep_from_writing(&patient)?;
         conn = patient;
     }
     options.initialise(&conn)?;
     Ok(conn)
+}
+
+/// `query_only` on a reader that was opened able to write (see `open_reader_connection`); nothing for one opened
+/// read-only. Asked again after anything of the application's ran on the connection (its pragmas, its hook, a
+/// registration), which may have turned it off.
+fn keep_from_writing(conn: &Connection) -> rusqlite::Result<()> {
+    // `Err`: no such database, which cannot be: taken for read-only, where there is nothing to do.
+    if conn.is_readonly("main").unwrap_or(true) {
+        return Ok(());
+    }
+    conn.execute_batch("PRAGMA query_only = ON")
 }
 
 /// Whether the database keeps a rollback journal in a file (`DELETE`, `TRUNCATE`, `PERSIST`). An answer that cannot be

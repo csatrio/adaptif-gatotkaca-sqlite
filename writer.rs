@@ -101,6 +101,13 @@ enum GkInternal {
         names: SmallVec<[GkCompactStr; 2]>,
         session_id: u64,
     },
+    /// The `commit` of an async savepoint guard: `RELEASE`, and when that fails, the undo the guard can no longer ask
+    /// for. (A `RELEASE` sent through the session API is a plain one: `SessionSavepoint`.)
+    GuardRelease {
+        name: GkCompactStr,
+        session_id: u64,
+        reply: GkReplySender<Result<(), GkSqliteErrorEnum>>,
+    },
 }
 
 impl GkInternalMsg {
@@ -115,6 +122,20 @@ impl GkInternalMsg {
             caller,
             behavior,
             ticket,
+            reply,
+        })
+    }
+
+    /// Releases the savepoint `name` of session `session_id` for a guard's `commit`: one that cannot be released is
+    /// rolled back to, since the guard is gone and cannot be asked again.
+    pub(crate) fn guard_release(
+        session_id: u64,
+        name: GkCompactStr,
+        reply: GkReplySender<Result<(), GkSqliteErrorEnum>>,
+    ) -> Self {
+        Self(GkInternal::GuardRelease {
+            name,
+            session_id,
             reply,
         })
     }
@@ -2652,19 +2673,7 @@ fn run_writer_loop(
                             GkSavepointAction::RollbackTo(name) => ("ROLLBACK TO ", name),
                             GkSavepointAction::Release(name) => ("RELEASE ", name),
                         };
-                        let done = writer.conn.execute_batch(&savepoint_sql(verb, name));
-                        // BRANCH: a release that failed with the transaction still open: the guard is gone by
-                        // now (`commit` consumed it) and its caller told of a failure, so what was done since the
-                        // savepoint is undone, as a `Savepoint` that could not commit is rolled back when it drops
-                        if done.is_err()
-                            && matches!(action, GkSavepointAction::Release(_))
-                            && !writer.conn.is_autocommit()
-                        {
-                            let _ = writer
-                                .conn
-                                .execute_batch(&savepoint_sql("ROLLBACK TO ", name));
-                        }
-                        Ok(done?)
+                        Ok(writer.conn.execute_batch(&savepoint_sql(verb, name))?)
                     }),
                     GkSqliteMsg::EndSession {
                         session_id,
@@ -2690,6 +2699,24 @@ fn run_writer_loop(
                         GkInternal::SessionUnwind { names, session_id } => {
                             writer.unwind_session(session_id, &names);
                         }
+                        GkInternal::GuardRelease {
+                            session_id,
+                            name,
+                            reply,
+                        } => writer.in_session(session_id, reply, |writer| {
+                            let done = writer.conn.execute_batch(&savepoint_sql("RELEASE ", &name));
+                            // BRANCH: not released, with the transaction still open: the guard is gone by now
+                            // (`commit` consumed it) and its caller told of a failure, so what was done since the
+                            // savepoint is undone, as a `Savepoint` that could not commit is when it drops
+                            if done.is_err() && !writer.conn.is_autocommit() {
+                                let _ = writer
+                                    .conn
+                                    .execute_batch(&savepoint_sql("ROLLBACK TO ", &name));
+                                let _ =
+                                    writer.conn.execute_batch(&savepoint_sql("RELEASE ", &name));
+                            }
+                            Ok(done?)
+                        }),
                     },
                     GkSqliteMsg::Control { cmd, arg, reply } => match cmd {
                         // BRANCH: shutdown rolls an open transaction back and exits. What waits behind the transaction fails

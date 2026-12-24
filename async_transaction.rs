@@ -110,6 +110,15 @@ impl GkAsyncSession {
         )
     }
 
+    /// Releases a guard's savepoint; the writer undoes it if it cannot be released.
+    fn guard_release(&mut self, name: GkCompactStr) -> GkSqliteFuture<()> {
+        self.send_unwind();
+        let session_id = self.id;
+        GkSqliteFuture::from_writer(self.db.writer.submit(|reply| {
+            GkSqliteMsg::Internal(GkInternalMsg::guard_release(session_id, name, reply))
+        }))
+    }
+
     fn end(&mut self, commit: bool) -> GkSqliteFuture<GkSqliteWriteOutcome> {
         self.send_unwind();
         let session_id = self.id;
@@ -375,7 +384,7 @@ impl<'a> GkAsyncSavepoint<'a> {
     pub fn commit(mut self) -> GkSqliteFuture<()> {
         self.done = true;
         let name = self.name.clone();
-        self.session.savepoint(GkSavepointAction::Release(name))
+        self.session.guard_release(name)
     }
 
     /// Undoes what was done since the savepoint, which stays open, as rusqlite's `rollback`.

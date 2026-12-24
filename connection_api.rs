@@ -853,16 +853,31 @@ impl GkSqliteDb {
         n_arg: std::ffi::c_int,
     ) -> Result<(), GkSqliteErrorEnum> {
         let name = name.to_owned();
-        self.apply_keyed(function_key(&name, n_arg), move |conn, _| {
-            // A function that was there and is removed still hides one of the same name that takes any number of
-            // arguments; one that was never there does not. A reader may come to the removal without the registration
-            // it replaced in the list: registered first, the removal leaves every connection alike.
-            conn.create_scalar_function(
-                name.as_str(),
-                n_arg,
-                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-                |_| Ok(rusqlite::types::Null),
-            )?;
+        // Whether the writer had the function when it was removed: 0 not yet known, 1 it had, 2 it had not.
+        let had = std::sync::atomic::AtomicU8::new(0);
+        self.apply_keyed(function_key(&name, n_arg), move |conn, role| {
+            use std::sync::atomic::Ordering;
+            // BRANCH: the writer, which applies it first: it says what there was to remove
+            if role == GkConnectionRole::Writer {
+                let there = conn
+                    .prepare_cached(
+                        "SELECT 1 FROM pragma_function_list WHERE name = ?1 COLLATE NOCASE AND narg = ?2 \
+                         AND builtin = 0",
+                    )?
+                    .exists((name.as_str(), n_arg))?;
+                had.store(if there { 1 } else { 2 }, Ordering::Release);
+            } else if had.load(Ordering::Acquire) == 1 {
+                // A function that was there and is removed still hides one of the same name that takes any number
+                // of arguments; one that was never there does not. A reader may come to the removal without the
+                // registration it replaced in the list: registered first, the removal leaves it as it left the
+                // writer.
+                conn.create_scalar_function(
+                    name.as_str(),
+                    n_arg,
+                    rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                    |_| Ok(rusqlite::types::Null),
+                )?;
+            }
             conn.remove_function(name.as_str(), n_arg)
         })
     }
