@@ -16,6 +16,10 @@ The crate removes the fight instead of retrying it. Every write goes through one
 the writer, which commits what has queued up together. Reads stay parallel, each thread on a read-only connection of
 its own. Callers see one handle, `GkSqliteDb`, that behaves as a rusqlite connection would.
 
+A reader is opened read-only. The one exception is a database with a rollback journal in a file (not WAL): there a
+read-only connection fails a read at once when it meets the journal of a transaction being rolled back, so the reader
+is opened able to write and kept from it by `query_only`. It still writes no row: every write goes through the writer.
+
 ## What it is for, in order
 
 1. **Correctness of the data.** No committed write is lost, no write the caller was told failed is kept (beyond what

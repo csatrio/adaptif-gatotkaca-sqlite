@@ -290,7 +290,8 @@ pub struct GkSqliteConfig {
     /// does not find. Off, it answers at once, inside whatever transaction is open on it: a table another caller has
     /// created and not committed is reported, and is gone again if that transaction rolls back. On, the question waits
     /// its turn behind that transaction instead, and fails with `Timeout` after `busy_timeout`; so it does behind a
-    /// session or a transaction guard the calling thread itself holds (ask through the guard's own queries then).
+    /// session the calling thread itself holds (ask through the session's own queries then). Inside a transaction the
+    /// thread opened with `BEGIN` or a guard, it is asked in that transaction.
     pub committed_schema_only: bool,
     pub autocommit_mode: bool,
     /// Whether the writes of different callers may share one transaction, committed together (default: yes).

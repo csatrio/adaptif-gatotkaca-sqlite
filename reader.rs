@@ -620,14 +620,40 @@ fn open_reader_connection(
     path: &str,
     options: &GkConnectionOptions,
 ) -> Result<Connection, GkSqliteErrorEnum> {
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         &*read_only_uri(path),
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_URI,
     )?;
+    // BRANCH: a rollback journal in a file. A read-only connection that sees the journal of a transaction being
+    // rolled back, and then that of the next one, takes it for a crashed writer's and fails the read at once
+    // (`SQLITE_READONLY_ROLLBACK`); one that may write looks again, through its busy handler. It is opened so, and
+    // kept from writing by `query_only`: it still writes no row, and every write goes through the writer.
+    if journal_is_a_file(&conn, options)
+        && let Ok(patient) = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        && patient.pragma_update(None, "query_only", true).is_ok()
+    {
+        conn = patient;
+    }
     options.initialise(&conn)?;
     Ok(conn)
+}
+
+/// Whether the database keeps a rollback journal in a file (`DELETE`, `TRUNCATE`, `PERSIST`). An answer that cannot be
+/// had counts as yes: it is refused by the very race this is asked for.
+fn journal_is_a_file(conn: &Connection, options: &GkConnectionOptions) -> bool {
+    // Before the question: it reads the file, and waits for a writer as any statement does.
+    if conn.busy_timeout(options.busy_timeout).is_err() {
+        return false;
+    }
+    let mode = conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0));
+    !mode.is_ok_and(|mode| matches!(mode.as_str(), "wal" | "memory" | "off"))
 }
 
 /// `path` for a connection that only reads. A URI's `mode=rw` or `mode=rwc` asks for more than a read-only connection

@@ -232,3 +232,7 @@ path = "tests/test_rollback_and_functions.rs"
 [[test]]
 name = "sqlite_failed_statements"
 path = "tests/test_failed_statements.rs"
+
+[[test]]
+name = "sqlite_release_and_journal"
+path = "tests/test_release_and_journal.rs"

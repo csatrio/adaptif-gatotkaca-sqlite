@@ -1346,7 +1346,14 @@ impl GkWriter {
         }
         let result = run_body(body, &mut self.conn, on_panic);
         let released = match &result {
-            Ok(()) => sp_release(&self.conn),
+            Ok(()) => sp_release(&self.conn).inspect_err(|_| {
+                // BRANCH: not released (refused, interrupted), with the transaction still open: the caller is told
+                // the closure failed, so what it wrote goes, as a `Savepoint` that could not commit is rolled back
+                if !self.conn.is_autocommit() {
+                    let _ = exec_cached(&self.conn, SQL_ROLLBACK_TO)
+                        .and_then(|()| sp_release(&self.conn));
+                }
+            }),
             Err(_) => {
                 // As a dropped `Savepoint`: if the savepoint is gone, what is open stays as the closure left it.
                 let _ =
@@ -2645,7 +2652,19 @@ fn run_writer_loop(
                             GkSavepointAction::RollbackTo(name) => ("ROLLBACK TO ", name),
                             GkSavepointAction::Release(name) => ("RELEASE ", name),
                         };
-                        Ok(writer.conn.execute_batch(&savepoint_sql(verb, name))?)
+                        let done = writer.conn.execute_batch(&savepoint_sql(verb, name));
+                        // BRANCH: a release that failed with the transaction still open: the guard is gone by
+                        // now (`commit` consumed it) and its caller told of a failure, so what was done since the
+                        // savepoint is undone, as a `Savepoint` that could not commit is rolled back when it drops
+                        if done.is_err()
+                            && matches!(action, GkSavepointAction::Release(_))
+                            && !writer.conn.is_autocommit()
+                        {
+                            let _ = writer
+                                .conn
+                                .execute_batch(&savepoint_sql("ROLLBACK TO ", name));
+                        }
+                        Ok(done?)
                     }),
                     GkSqliteMsg::EndSession {
                         session_id,

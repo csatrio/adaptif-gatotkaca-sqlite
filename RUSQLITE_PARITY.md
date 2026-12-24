@@ -69,6 +69,7 @@ Inside your own `BEGIN` the closure is rusqlite's `savepoint()`, and ends and fa
 - **Your own `COMMIT` or `ROLLBACK` with nothing open** is answered at once, whoever else holds a transaction.
 - **`writer_connection`** is the connection: no transaction or savepoint is put around the closure, and one it leaves
   open is your thread's.
+- **Guard savepoints** are named `_gk_sp_{depth}` (rusqlite: `_rusqlite_sp` at every depth), so a `RELEASE` or `ROLLBACK TO` sent as SQL that names one differs.
 - **Writes that share a commit** are each answered as on a connection of its own: when the shared transaction is lost,
   those that did not cause it run again, each alone. A write that leaves a deferred foreign key broken gets its own
   `COMMIT` at once, and that error: what another caller writes after it cannot mend the key for it.

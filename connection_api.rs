@@ -295,6 +295,17 @@ fn pragma_sql(
     name: &str,
     value: Option<(crate::GkSqliteValue, bool)>,
 ) -> Result<String, GkSqliteErrorEnum> {
+    // BRANCH: not a name, as rusqlite refuses it: quoted, SQLite would take it for a pragma it does not know, and
+    // do nothing without a word (`table_info(t)` given as the name, a name with a blank in it)
+    let is_name = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !is_name {
+        return Err(GkSqliteErrorEnum::from(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISUSE),
+            Some(format!("Invalid pragma \"{name}\"")),
+        )));
+    }
     let mut sql = String::with_capacity(32 + name.len());
     sql.push_str("PRAGMA ");
     if let Some(schema) = schema {
