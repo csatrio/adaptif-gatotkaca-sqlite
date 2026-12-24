@@ -307,8 +307,16 @@ impl<'a> GkSavepoint<'a> {
             return Err(self.gone());
         }
         self.db.control(&named("RELEASE ", &self.name))?;
-        if self.outer {
-            self.db.control("COMMIT")?;
+        // BRANCH: a `COMMIT` that fails (a deferred foreign key) leaves the transaction open with the savepoint
+        // released already, where nothing of this guard's could undo it. On a connection the `RELEASE` itself is the
+        // commit, fails, and leaves the savepoint to be rolled back: so the whole of this transaction goes, here.
+        if self.outer
+            && let Err(e) = self.db.control("COMMIT")
+        {
+            if self.db.in_transaction() {
+                let _ = self.db.control("ROLLBACK");
+            }
+            return Err(e);
         }
         Ok(())
     }
@@ -353,7 +361,16 @@ impl<'a> GkSavepoint<'a> {
             };
         }
         match self.drop_behavior {
-            DropBehavior::Commit => self.release().or_else(|_| self.undo()),
+            // A release that failed and took the transaction with it (above) has undone it already.
+            DropBehavior::Commit => self.release().or_else(|e| {
+                if self.db.in_transaction() {
+                    self.undo()
+                } else if self.outer {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }),
             DropBehavior::Ignore => Ok(()),
             DropBehavior::Panic if !std::thread::panicking() => {
                 panic!("a savepoint was dropped unexpectedly")

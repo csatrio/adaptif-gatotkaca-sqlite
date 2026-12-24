@@ -208,3 +208,15 @@ path = "tests/test_relative_path.rs"
 [[test]]
 name = "sqlite_exit_and_open"
 path = "tests/test_exit_and_open.rs"
+
+[[test]]
+name = "sqlite_callbacks_and_shutdown"
+path = "tests/test_callbacks_and_shutdown.rs"
+
+[[test]]
+name = "sqlite_guard_edges"
+path = "tests/test_guard_edges.rs"
+
+[[test]]
+name = "sqlite_api_edges"
+path = "tests/test_api_edges.rs"

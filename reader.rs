@@ -15,7 +15,7 @@ use std::{
     cell::{Cell, RefCell, UnsafeCell},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 
 // ============================================================================
@@ -47,10 +47,6 @@ pub(crate) struct GkSlotOwned {
     reader: Option<GkReaderConn>,
     /// This thread's own memory map and page cache for its reader, over the database's.
     pub(crate) memory: Option<GkMemoryBudget>,
-    /// What the writer reported after this thread's last synchronous write: the rowid.
-    pub(crate) last_insert_rowid: i64,
-    /// And the rows it changed.
-    pub(crate) changes: u64,
 }
 
 /// The slot is its thread's, idle.
@@ -76,6 +72,11 @@ pub(crate) struct GkThreadSlot {
     next: AtomicPtr<GkThreadSlot>,
     /// The owning thread's [`GkCallerId`](crate::GkCallerId).
     caller: u64,
+    /// What the writer reported after this thread's last synchronous write: the rowid. Atomics, so that the thread
+    /// reaches them while a read of its own holds the slot (a row callback that writes, or asks); no other thread does.
+    last_insert_rowid: AtomicI64,
+    /// And the rows it changed.
+    changes: AtomicU64,
     refs: GkCount,
     state: AtomicU8,
 }
@@ -378,6 +379,34 @@ pub(crate) fn with_slot<R>(
     Some(f(slot.owned(), created))
 }
 
+/// Remembers what this thread's last write of database `id` reported, in its slot, made first if there is none. `None`:
+/// the thread is exiting. It does not wait for the slot: a row callback of this thread may hold it.
+pub(crate) fn note_last_write(
+    id: u64,
+    registry: &GkArc<GkSlotRegistry>,
+    last_insert_rowid: i64,
+    changes: u64,
+) -> Option<bool> {
+    let (slot, created) = SLOTS
+        .try_with(|cell| Some(slot_in(&mut *cell.try_borrow_mut().ok()?, id, registry)))
+        .ok()
+        .flatten()?;
+    // Relaxed: only this thread stores and loads them.
+    slot.last_insert_rowid
+        .store(last_insert_rowid, Ordering::Relaxed);
+    slot.changes.store(changes, Ordering::Relaxed);
+    Some(created)
+}
+
+/// What [`note_last_write`] remembered: (rowid, changed rows). `None`: the thread has no slot of the database.
+pub(crate) fn last_write(id: u64) -> Option<(i64, u64)> {
+    let slot = existing_slot(id)?;
+    Some((
+        slot.last_insert_rowid.load(Ordering::Relaxed),
+        slot.changes.load(Ordering::Relaxed),
+    ))
+}
+
 /// Sets this thread's own memory budget for its reader of database `id`, and applies it to the reader if one is open.
 /// `None` goes back to the database's: the reader closes, and the next read opens one with the database's settings.
 pub(crate) fn set_thread_memory(
@@ -418,13 +447,6 @@ fn existing_slot(id: u64) -> Option<GkArc<GkThreadSlot>> {
         .flatten()
 }
 
-/// What this thread's slot of database `id` holds, without making one. `None`: it has none.
-pub(crate) fn peek_slot<R>(id: u64, f: impl FnOnce(&GkSlotOwned) -> R) -> Option<R> {
-    let slot = existing_slot(id)?;
-    let mut slot = slot.enter()?;
-    Some(f(slot.owned()))
-}
-
 /// Drops the slots of databases that closed since this thread last looked, from its map.
 fn sweep_closed(map: &mut SqliteFastU64Map<GkSlotHandle>) {
     let closed = CLOSED_DATABASES.load(Ordering::Acquire);
@@ -462,12 +484,12 @@ fn new_slot(registry: &GkArc<GkSlotRegistry>) -> GkSlotHandle {
         owned: UnsafeCell::new(GkSlotOwned {
             reader: None,
             memory: None,
-            last_insert_rowid: 0,
-            changes: 0,
         }),
         registry: registry.clone(),
         next: AtomicPtr::new(ptr::null_mut()),
         caller: crate::GkCallerId::current().raw(),
+        last_insert_rowid: AtomicI64::new(0),
+        changes: AtomicU64::new(0),
         refs: GkCount::new(),
         state: AtomicU8::new(SLOT_OPEN),
     }
@@ -595,13 +617,49 @@ fn open_reader_connection(
     options: &GkConnectionOptions,
 ) -> Result<Connection, GkSqliteErrorEnum> {
     let conn = Connection::open_with_flags(
-        path,
+        &*read_only_uri(path),
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_URI,
     )?;
     options.initialise(&conn)?;
     Ok(conn)
+}
+
+/// `path` for a connection that only reads. A URI's `mode=rw` or `mode=rwc` asks for more than a read-only connection
+/// may have, and SQLite refuses to open it (`access mode not allowed`): the reader asks for `mode=ro`.
+fn read_only_uri(path: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let Some((before, rest)) = path
+        .strip_prefix("file:")
+        .and_then(|_| path.split_once('?'))
+    else {
+        return Cow::Borrowed(path);
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((query, fragment)) => (query, Some(fragment)),
+        None => (rest, None),
+    };
+    let writes = |param: &str| {
+        let (key, value) = param.split_once('=').unwrap_or((param, ""));
+        crate::percent_decode(key).as_deref() == Some("mode")
+            && matches!(crate::percent_decode(value).as_deref(), Some("rw" | "rwc"))
+    };
+    // BRANCH: nothing to change (the usual case: no copy)
+    if !query.split('&').any(writes) {
+        return Cow::Borrowed(path);
+    }
+    let mut uri = String::with_capacity(path.len());
+    uri.push_str(before);
+    for (i, param) in query.split('&').enumerate() {
+        uri.push(if i == 0 { '?' } else { '&' });
+        uri.push_str(if writes(param) { "mode=ro" } else { param });
+    }
+    if let Some(fragment) = fragment {
+        uri.push('#');
+        uri.push_str(fragment);
+    }
+    Cow::Owned(uri)
 }
 
 // ============================================================================
@@ -721,8 +779,7 @@ mod tests {
     fn a_slot_closed_while_its_thread_uses_it_closes_when_the_thread_is_done() {
         let registry = GkSlotRegistry::new();
         let handle = new_slot(&registry);
-        let mut using = handle.0.enter().unwrap();
-        using.owned().changes = 7;
+        let using = handle.0.enter().unwrap();
         handle.0.close();
         assert!(!handle.0.is_open());
         assert_eq!(registry.closed(), 0, "not closed while in use");

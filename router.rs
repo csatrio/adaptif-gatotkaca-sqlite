@@ -61,6 +61,7 @@ sql_words!(PRIVATE_SCHEMA_WORDS = ["attach", "temp", "temporary"]);
 sql_words!(TEMPORARY_WORDS = ["temp", "temporary"]);
 sql_words!(JOURNAL_MODE_WORDS = ["journal_mode"]);
 sql_words!(BUSY_TIMEOUT_WORDS = ["busy_timeout"]);
+sql_words!(DEFER_FOREIGN_KEYS_WORDS = ["defer_foreign_keys"]);
 sql_words!(SCHEMA_NAME_WORDS = ["sqlite_schema", "sqlite_master"]);
 // The tables and table-valued pragmas that show a schema.
 sql_words!(
@@ -311,6 +312,11 @@ fn parse_pragma(sql: &str) -> Option<GkPragma<'_>> {
 /// Whether the text may set `PRAGMA busy_timeout`, alone or further into a batch.
 pub(crate) fn may_set_busy_timeout(sql: &str) -> bool {
     BUSY_TIMEOUT_WORDS.in_text(sql) && sql.contains(['=', '('])
+}
+
+/// Whether the text may set `PRAGMA defer_foreign_keys`, alone or further into a batch.
+pub(crate) fn may_defer_foreign_keys(sql: &str) -> bool {
+    DEFER_FOREIGN_KEYS_WORDS.in_text(sql)
 }
 
 /// Returns true if the statement is a PRAGMA that belongs to the writer connection: one that sets or does something,

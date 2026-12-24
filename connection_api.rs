@@ -48,11 +48,16 @@ fn function_key(
 ) -> GkCompactStr {
     /// `SQLITE_UTF8`, `SQLITE_UTF16LE`, `SQLITE_UTF16BE`, `SQLITE_UTF16` and `SQLITE_ANY`.
     const ENCODING: std::ffi::c_int = 0x07;
-    compact_str::format_compact!(
-        "function:{}/{n_arg}/{}",
-        name.to_ascii_lowercase(),
-        flags.bits() & ENCODING
-    )
+    // As SQLite reads them: `SQLITE_UTF16` is the machine's own byte order, and no encoding at all is UTF-8.
+    let encoding = match flags.bits() & ENCODING {
+        rusqlite::ffi::SQLITE_UTF16LE => "utf16le",
+        rusqlite::ffi::SQLITE_UTF16BE => "utf16be",
+        rusqlite::ffi::SQLITE_UTF16 if cfg!(target_endian = "little") => "utf16le",
+        rusqlite::ffi::SQLITE_UTF16 => "utf16be",
+        rusqlite::ffi::SQLITE_ANY => "any",
+        _ => "utf8",
+    };
+    compact_str::format_compact!("function:{}/{n_arg}/{encoding}", name.to_ascii_lowercase())
 }
 
 /// The key of a collation's registrations.
@@ -69,16 +74,19 @@ impl GkSqliteDb {
     /// Remembers what this thread's write reported, for `last_insert_rowid` and `changes`.
     #[inline]
     pub(crate) fn note_write(&self, outcome: &GkSqliteWriteOutcome) {
-        // `None`: the thread is exiting, or a read callback wrote, and nobody will ask.
-        let _ = reader::with_slot(self.id, &self.slots, |slot, _| {
-            slot.last_insert_rowid = outcome.last_insert_rowid;
-            slot.changes = outcome.rows as u64;
-        });
+        // `None`: the thread is exiting, and nobody will ask.
+        let created = reader::note_last_write(
+            self.id,
+            &self.slots,
+            outcome.last_insert_rowid,
+            outcome.rows as u64,
+        );
+        self.slot_made(created == Some(true));
     }
 
     /// What this thread's last write reported: (rowid, changed rows). Zeros before its first.
     fn last_write(&self) -> (i64, u64) {
-        reader::peek_slot(self.id, |slot| (slot.last_insert_rowid, slot.changes)).unwrap_or((0, 0))
+        reader::last_write(self.id).unwrap_or((0, 0))
     }
 
     /// A private in-memory database with the default configuration, as rusqlite's `Connection::open_in_memory`. All
@@ -439,6 +447,27 @@ fn refuse_temp(schema: &str) -> Result<(), GkSqliteErrorEnum> {
         ));
     }
     Ok(())
+}
+
+/// Refuses a schema this thread's reader lacks: a database attached on the writer, which is the writer's alone.
+#[cfg(any(feature = "backup", feature = "blob"))]
+fn refuse_the_writers_own(conn: &Connection, schema: &str) -> Result<(), GkSqliteErrorEnum> {
+    if reader_has(conn, schema) {
+        return Ok(());
+    }
+    Err(GkSqliteErrorEnum::InvalidInput(
+        "this schema is not one a reader has (a database attached on the writer is the writer's alone); use \
+         writer_connection, or attach it for every connection with apply_to_connections",
+    ))
+}
+
+/// Whether `conn` has a database named `schema`. One it lacks may be a database the writer attached.
+#[cfg(any(feature = "backup", feature = "blob", feature = "serialize"))]
+fn reader_has(conn: &Connection, schema: &str) -> bool {
+    // The indexes run from `main` at 0 with no gap: the first without a name is past the last.
+    (0..)
+        .map_while(|index| conn.db_name(index).ok())
+        .any(|name| name.eq_ignore_ascii_case(schema))
 }
 
 /// Runs `copy` on a reader holding one read transaction on `schema`, so that all it reads is the database as it stood
@@ -1005,7 +1034,9 @@ impl GkSqliteDb {
     }
 
     /// Called every `num_ops` virtual machine steps on every connection, as rusqlite's `progress_handler`; returning
-    /// `true` interrupts the statement. Each connection gets a clone of `handler`; `None` removes it.
+    /// `true` interrupts the statement. Each connection gets a clone of `handler`; `None` removes it. It is not asked
+    /// during the `BEGIN`, `SAVEPOINT`, `RELEASE`, `COMMIT` and `ROLLBACK` the writer wraps writes in, which are not
+    /// the application's to cancel; it is during those the application sends.
     pub fn progress_handler<F>(
         &self,
         num_ops: std::ffi::c_int,
@@ -1015,7 +1046,11 @@ impl GkSqliteDb {
         F: FnMut() -> bool + Clone + Send + Sync + 'static,
     {
         self.apply_keyed(GkCompactStr::new("progress"), move |conn, _| {
-            conn.progress_handler(num_ops, handler.clone())
+            // Not asked during the statements the writer issues for itself: see `runs_own_statement`.
+            let handler = handler
+                .clone()
+                .map(|mut handler| move || !crate::writer::runs_own_statement() && handler());
+            conn.progress_handler(num_ops, handler)
         })
     }
 
@@ -1076,7 +1111,18 @@ impl GkSqliteDb {
         F: Fn(rusqlite::backup::Progress),
     {
         refuse_temp(schema)?;
+        let dst_path = dst_path.as_ref();
         self.with_reader_mut(|conn| {
+            refuse_the_writers_own(conn, schema)?;
+            // BRANCH: onto the database itself: the copy would overwrite the file under the writer, and what is
+            // written from then on would be lost
+            if let (Some(own), Ok(dst)) = (conn.path(), std::fs::canonicalize(dst_path))
+                && std::fs::canonicalize(own).is_ok_and(|own| own == dst)
+            {
+                return Err(GkSqliteErrorEnum::InvalidInput(
+                    "the backup's destination is the database itself",
+                ));
+            }
             let mode = schema_sql("PRAGMA ", schema, ".journal_mode");
             let wal = conn.query_row(&mode, [], |row| row.get::<_, String>(0))? == "wal";
             // BRANCH: a read transaction would keep the writer from committing until the copy is made
@@ -1109,6 +1155,7 @@ impl GkSqliteDb {
     /// Opens a blob for reading on this thread's reader, as rusqlite's `blob_open(.., read_only = true)`, and runs
     /// `f` on it. It reads what is committed: not a row this thread's open transaction wrote (use
     /// [`blob_write`](Self::blob_write), or a query, for that).
+    /// A database attached on the writer is refused (`InvalidInput`): no reader has it.
     pub fn blob_read<R>(
         &self,
         schema: &str,
@@ -1118,6 +1165,7 @@ impl GkSqliteDb {
         f: impl FnOnce(&mut rusqlite::blob::Blob<'_>) -> Result<R, GkSqliteErrorEnum>,
     ) -> Result<R, GkSqliteErrorEnum> {
         self.with_reader(|conn| {
+            refuse_the_writers_own(conn, schema)?;
             // `sqlite3_blob_open` looks the table up in the reader's copy of the schema, which may predate it.
             refresh_schema(conn, Some(schema))?;
             let mut blob = conn.blob_open(schema, table, column, row_id, true)?;
@@ -1162,6 +1210,20 @@ impl GkSqliteDb {
         // is, with no lock: the writer could change it, or move it, mid-copy. A read transaction holds the lock that
         // keeps the writer from committing until the copy is made.
         refuse_temp(schema)?;
+        // BRANCH: a database the writer attached, which no reader has: the writer copies it, between transactions,
+        // when nothing else writes
+        if self.writer.has_private_schema()
+            && !self.with_reader(|conn| Ok(reader_has(conn, schema)))?
+        {
+            let schema = schema.to_owned();
+            return self.writer_connection(move |conn| {
+                let count = schema_sql("PRAGMA ", &schema, ".page_count");
+                if conn.query_row(&count, [], |row| row.get::<_, i64>(0))? == 0 {
+                    return Ok(Vec::new());
+                }
+                Ok(conn.serialize(schema.as_str())?.to_vec())
+            });
+        }
         // `serialize` takes the connection mutably.
         self.with_reader_mut(|conn| {
             in_read_snapshot(conn, schema, |conn| {

@@ -330,6 +330,10 @@ impl Default for GkSqliteConfig {
     }
 }
 
+/// The smallest stack the writer thread may be given: SQLite's parser and the writer's own frames overflow less (32 KiB
+/// does, in a debug build), and a stack overflow aborts the process.
+const MIN_WRITER_STACK: usize = 128 * 1024;
+
 impl GkSqliteConfig {
     /// Starts a builder from the defaults.
     pub fn builder() -> GkSqliteConfigBuilder {
@@ -370,6 +374,16 @@ impl GkSqliteConfig {
         if self.writer_queue_size == 0 {
             return Err(GkSqliteErrorEnum::InvalidInput(
                 "writer_queue_size must be at least 1",
+            ));
+        }
+        // BRANCH: a stack SQLite cannot run on: the writer thread would overflow it, which aborts the process
+        if self
+            .writer_thread
+            .stack_size_bytes()
+            .is_some_and(|bytes| bytes < MIN_WRITER_STACK)
+        {
+            return Err(GkSqliteErrorEnum::InvalidInput(
+                "the writer thread's stack must be at least 128 KiB",
             ));
         }
         check_busy_timeout(self.busy_timeout)?;

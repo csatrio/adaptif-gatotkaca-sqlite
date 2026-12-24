@@ -203,7 +203,7 @@ impl GkSqliteDb {
     ) -> GkSqliteFuture<GkSqliteWriteOutcome> {
         let sql: GkSqlText = sql.into();
         let params = statement_args!(params);
-        let readonly = match self.classify_statement(&sql) {
+        let readonly = match Self::or_to_the_writer(self.classify_statement(&sql)) {
             Ok(r) => r,
             // BRANCH: classification failed (bad SQL)
             Err(e) => return GkSqliteFuture::ready(Err(e)),

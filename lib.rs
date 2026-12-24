@@ -133,6 +133,8 @@ fn percent_decode(name: &str) -> Option<String> {
     let hex = |at: usize| bytes.get(at).and_then(|b| char::from(*b).to_digit(16));
     while let Some(&byte) = bytes.get(i) {
         match (byte, hex(i + 1), hex(i + 2)) {
+            // BRANCH: `%00` ends the text, as it does for SQLite
+            (b'%', Some(0), Some(0)) => break,
             (b'%', Some(high), Some(low)) => {
                 // Two hex digits make one byte: below 256.
                 out.push(u8::try_from(high * 16 + low).ok()?);
@@ -179,12 +181,26 @@ fn resolved_once(path: &str) -> Box<str> {
             .unwrap_or_else(|| path.into());
     };
     let (name, query) = split_uri(uri);
-    let named_by_vfs = query.split('&').any(|param| {
-        percent_decode(param.split_once('=').map_or(param, |(key, _)| key)).as_deref()
-            == Some("vfs")
+    // The VFS named, if one is: the first `vfs`, as SQLite takes it. Those of SQLite's own that name files as the
+    // default one does are resolved too.
+    let vfs = query.split('&').find_map(|param| {
+        let (key, value) = param.split_once('=').unwrap_or((param, ""));
+        (percent_decode(key).as_deref() == Some("vfs")).then(|| percent_decode(value))
     });
-    // BRANCH: absolute already (an authority is followed by one), in memory, or not ours to read
-    if name.starts_with('/') || named_by_vfs || database_file_len(path).is_none() {
+    let names_files = match &vfs {
+        None => true,
+        Some(Some(vfs)) => {
+            matches!(
+                vfs.as_str(),
+                "unix" | "unix-excl" | "unix-none" | "unix-dotfile"
+            )
+        }
+        Some(None) => false,
+    };
+    let in_memory = is_memory_name(name) || has_uri_param(query, "mode", "memory", true);
+    // BRANCH: absolute already (an authority is followed by one; a leading `/` may be written `%2F`), in memory, or
+    // not ours to read
+    if !names_files || in_memory || percent_decode(name).is_none_or(|name| name.starts_with('/')) {
         return path.into();
     }
     let Some(directory) = std::env::current_dir()
@@ -496,6 +512,20 @@ impl GkSqliteDb {
         }
         // The text and the cache are settled above: ask SQLite straight away.
         self.on_reader_or_writer(|conn| router::ask_sqlite(conn, sql))
+    }
+
+    /// The answer of a classification, for a call that returns no rows (`execute`, `execute_batch`). When this
+    /// thread's reader could not be asked, for a reason that is not the statement's (a row callback of this thread
+    /// holds it, it could not be set up), the writer takes the statement: a write needs no reader, and one that only
+    /// reads is answered there as a reader would answer it.
+    pub(crate) fn or_to_the_writer(
+        classified: Result<bool, GkSqliteErrorEnum>,
+    ) -> Result<bool, GkSqliteErrorEnum> {
+        match classified {
+            Ok(readonly) => Ok(readonly),
+            Err(e @ GkSqliteErrorEnum::SqliteError(_)) => Err(e),
+            Err(_) => Ok(false),
+        }
     }
 
     /// Leaving WAL needs every other connection closed, and this thread's reader is the one that can be.

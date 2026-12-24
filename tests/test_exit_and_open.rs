@@ -87,7 +87,9 @@ mod late_begin {
             if let Some(db) = self.0.borrow_mut().take() {
                 let begun = db.execute_batch("BEGIN").map(|o| o.rows);
                 let wrote = db.execute("INSERT INTO t VALUES (2)", ()).map(|o| o.rows);
-                assert!(begun.is_ok() && wrote.is_ok(), "{begun:?} {wrote:?}");
+                // The transaction cannot be followed once its thread is gone: refused, so that the write is known to be
+                // on its own.
+                assert!(begun.is_err() && wrote.is_ok(), "{begun:?} {wrote:?}");
             }
             DONE.store(1, Ordering::SeqCst);
         }
@@ -99,7 +101,8 @@ mod late_begin {
 }
 
 /// A thread that sends `BEGIN` from a thread-local destructor and exits without ending it does not hold the writer:
-/// the transaction is rolled back at once, since nothing could tell later that its thread has gone.
+/// the transaction is rolled back at once and the `BEGIN` answered with an error, since nothing could tell later that
+/// its thread has gone.
 #[test]
 fn a_begin_from_a_thread_local_destructor_does_not_outlive_its_thread() {
     let dir = tempfile::tempdir().unwrap();
