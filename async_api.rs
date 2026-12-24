@@ -210,7 +210,11 @@ impl GkSqliteDb {
         };
         // BRANCH: read-only statement runs on a reader
         if readonly {
-            return GkSqliteFuture::ready(self.execute_on_reader(&sql, &params));
+            let read = self.execute_on_reader(&sql, &params);
+            // BRANCH: as the sync `execute`: the reader is held by a row callback of this thread
+            if !reader::refused_in_callback(&read) {
+                return GkSqliteFuture::ready(read);
+            }
         }
         let cmd = GkSqliteWriteCommand::Execute { sql, params };
         let caller = self.caller();

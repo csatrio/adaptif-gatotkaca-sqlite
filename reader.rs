@@ -379,6 +379,14 @@ pub(crate) fn with_slot<R>(
     Some(f(slot.owned(), created))
 }
 
+/// What a read is told when a read of the same thread and database is under way: its row callback called back.
+pub(crate) const READ_IN_CALLBACK: &str = "a read callback must not read from the database again";
+
+/// Whether `result` is that refusal.
+pub(crate) fn refused_in_callback<T>(result: &Result<T, GkSqliteErrorEnum>) -> bool {
+    matches!(result, Err(GkSqliteErrorEnum::InvalidInput(why)) if *why == READ_IN_CALLBACK)
+}
+
 /// Remembers what this thread's last write of database `id` reported, in its slot, made first if there is none. `None`:
 /// the thread is exiting. It does not wait for the slot: a row callback of this thread may hold it.
 pub(crate) fn note_last_write(
@@ -527,15 +535,11 @@ impl GkSqliteReader {
                 Some(slot_in(&mut map, target.id, target.registry))
             })
             .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::THREAD_EXITING))?
-            .ok_or(GkSqliteErrorEnum::InvalidInput(
-                "a read callback must not read from the database again",
-            ))?;
+            .ok_or(GkSqliteErrorEnum::InvalidInput(READ_IN_CALLBACK))?;
         *created = made;
         // BRANCH: an outer read of this database on this thread holds the connection
         let Some(mut slot) = slot.enter() else {
-            return Err(GkSqliteErrorEnum::InvalidInput(
-                "a read callback must not read from the database again",
-            ));
+            return Err(GkSqliteErrorEnum::InvalidInput(READ_IN_CALLBACK));
         };
         let owned = slot.owned();
         let memory = owned.memory;

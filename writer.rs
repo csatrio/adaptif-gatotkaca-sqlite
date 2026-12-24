@@ -1678,7 +1678,22 @@ impl GkWriter {
         }
         // BRANCH: it left a deferred foreign key broken, which its own `COMMIT` would refuse. The shared one must not
         // judge it by what another caller writes after it: it gets a commit of its own, now.
-        if result.is_ok() && !self.conn.is_autocommit() && breaks_a_deferred_key(&self.conn) {
+        if !self.conn.is_autocommit() && breaks_a_deferred_key(&self.conn) {
+            // BRANCH: it failed, and SQLite kept part of what it did (`OR FAIL`, `RAISE(FAIL)`, a statement cancelled
+            // at its end): rows that break the key. Alone, the commit of what was kept fails, and nothing of the
+            // statement remains: so here, with the others of the batch run again without it.
+            if result.is_err() {
+                reply.send(Err(GkSqliteErrorEnum::from(
+                    rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+                        Some("FOREIGN KEY constraint failed".to_owned()),
+                    ),
+                )));
+                self.rollback();
+                self.batch_len = 0;
+                let lost = std::mem::take(&mut self.acks);
+                return self.run_again(lost);
+            }
             self.settle(result, cmd, reply);
             // BRANCH: others share the batch: all run again, each alone, as after a commit that was lost
             if self.acks.len() > 1 {

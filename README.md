@@ -720,6 +720,7 @@ All tests live in `tests/`; every Rust file is an explicit `[[test]]` target (`a
 | `sqlite_api_edges` | `tests/test_api_edges.rs` | a cancelling progress handler loses no acknowledged write; function encodings; attached databases; a backup onto the database itself; the writer stack floor |
 | `sqlite_writer_faults` | `tests/test_writer_faults.rs` | a connection hook that leaves a transaction open; a `ROLLBACK` of the writer's own refused or cancelled; `execute` on a thread whose reader cannot open |
 | `sqlite_rollback_and_functions` | `tests/test_rollback_and_functions.rs` | a `ROLLBACK` of the writer's own that is refused or interrupted leaves no transaction behind; functions registered again or removed answer alike on every connection |
+| `sqlite_failed_statements` | `tests/test_failed_statements.rs` | a failed statement whose kept rows break a deferred key is not committed, nor blamed on another caller; a removed function beside a variadic one; a read-only `execute` from a row callback |
 | `sqlite_parity` | `tests/test_parity.rs` | what a `rusqlite` program expects: connection statements, attached and temporary tables, parameters, rows |
 | `sqlite_rusqlite_api` | `tests/test_rusqlite_api.rs` | the mirrored `Connection` API: parameters, query and pragma helpers, state, settings on every connection, hooks, backup, blobs, serialization, guards |
 | `sqlite_transaction_parity` | `tests/test_transaction_parity.rs` | the same transaction code through plain `rusqlite` and through this crate, compared |

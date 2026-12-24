@@ -38,7 +38,12 @@ impl GkSqliteDb {
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
         let params = params.into_params()?;
         if self.classify_for_execute(sql)? {
-            return self.execute_on_reader(sql, &params);
+            let read = self.execute_on_reader(sql, &params);
+            // BRANCH: remembered as a read, and a row callback of this thread holds the reader: the writer answers, as
+            // it does for a text not yet remembered
+            if !reader::refused_in_callback(&read) {
+                return read;
+            }
         }
         self.send_write(GkSqliteWriteCommand::Execute {
             sql: GkSqlText::from_copy(sql),
@@ -91,10 +96,14 @@ impl GkSqliteDb {
         }
         let is_readonly = !for_writer && self.classify_batch(sql)?;
         if is_readonly {
-            return self.with_reader(|conn| {
+            let read = self.with_reader(|conn| {
                 conn.execute_batch(sql)?;
                 Ok(self.read_only_outcome())
             });
+            // BRANCH: as `execute`: the reader is held by a row callback of this thread
+            if !reader::refused_in_callback(&read) {
+                return read;
+            }
         }
         self.send_write(GkSqliteWriteCommand::ExecuteBatch {
             sql: GkSqlText::from_copy(sql),
