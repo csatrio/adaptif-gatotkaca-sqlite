@@ -330,8 +330,9 @@ impl Default for GkSqliteConfig {
     }
 }
 
-/// The smallest stack the writer thread may be given: SQLite's parser and the writer's own frames overflow less (32 KiB
-/// does, in a debug build), and a stack overflow aborts the process.
+/// The smallest stack the writer thread may be given: SQLite's parser and the writer's own frames overflow less on
+/// any statement (32 KiB does, in a debug build), and a stack overflow aborts the process. It is a floor, not a
+/// promise: a deeply nested expression needs more, as it does on any thread that runs SQLite.
 const MIN_WRITER_STACK: usize = 128 * 1024;
 
 impl GkSqliteConfig {

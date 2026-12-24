@@ -1135,6 +1135,15 @@ fn open_writer_connection(
             | OpenFlags::SQLITE_OPEN_URI,
     )?;
     options.initialise(&conn)?;
+    // BRANCH: the hook left a transaction open: every write would run inside it, answered and never committed
+    if !conn.is_autocommit() {
+        if let Err(e) = conn.execute_batch(SQL_ROLLBACK) {
+            log::error!("SQLite ROLLBACK of what the connection hook left open failed: {e:?}");
+        }
+        return Err(GkSqliteErrorEnum::InvalidInput(
+            "the on_connection_open hook must not leave a transaction open",
+        ));
+    }
     Ok(conn)
 }
 
@@ -1249,6 +1258,22 @@ impl GkWriter {
 
     /// Runs a job that is not part of a transaction the caller holds.
     fn run_free(&mut self, caller: GkCallerId, job: GkJob) {
+        // BRANCH: the connection is in a transaction nobody holds: a `ROLLBACK` of the writer's own failed (refused
+        // by an authorizer, cancelled by a progress handler set on the connection itself). What ran now would be
+        // answered and never committed: the rollback is tried again, and until it works nothing runs.
+        if self.lease.is_none() && self.batch_len == 0 && !self.conn.is_autocommit() {
+            self.rollback();
+            if !self.conn.is_autocommit() {
+                return job.fail(GkSqliteErrorEnum::from(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some(
+                        "the writer could not roll back a failed transaction (an authorizer or a progress \
+                         handler refused its ROLLBACK), and runs nothing until it can"
+                            .to_owned(),
+                    ),
+                )));
+            }
+        }
         let Some(job) = self.admit(caller, job) else {
             return;
         };
@@ -1502,6 +1527,8 @@ impl GkWriter {
             && self.pending_jobs.is_empty()
             && self.pending_sessions.is_empty()
             && self.autocommit_mode()
+            // Not with a transaction the writer failed to roll back: `run_free` deals with that.
+            && self.conn.is_autocommit()
     }
 
     /// Runs one plain statement for `caller` on the thread that holds the seat, as SQLite runs it.
@@ -1528,6 +1555,8 @@ impl GkWriter {
             && self.batch_len == 0
             && self.autocommit_mode()
             && matches!(cmd, GkSqliteWriteCommand::Execute { .. })
+            // Not with a transaction the writer failed to roll back: `run_free` deals with that.
+            && self.conn.is_autocommit()
     }
 
     /// Runs a write [`may_run_alone`](Self::may_run_alone) allowed, as SQLite runs it.
@@ -1815,6 +1844,14 @@ impl GkWriter {
             && let Err(e) = exec_cached(&self.conn, SQL_ROLLBACK)
         {
             log::error!("SQLite ROLLBACK failed: {:?}", e);
+            // BRANCH: still open. An `interrupt()` meant for the statement before it cancels the `ROLLBACK` once: the
+            // second goes through. One that fails again (an authorizer refuses it) is tried before the next job
+            // (`run_free`), and nothing runs until it works.
+            if !self.conn.is_autocommit()
+                && let Err(e) = exec_cached(&self.conn, SQL_ROLLBACK)
+            {
+                log::error!("SQLite ROLLBACK failed again: {:?}", e);
+            }
         }
         self.seq = self.committed.load(Ordering::Acquire);
     }

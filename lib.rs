@@ -486,6 +486,23 @@ impl GkSqliteDb {
     /// borrowing the reader connection or calling into SQLite.
     #[inline]
     fn classify_statement(&self, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
+        self.classify_noting(sql, &mut true)
+    }
+
+    /// [`classify_statement`](Self::classify_statement) for a call that returns no rows (`execute`). When this
+    /// thread's reader could not be had to ask (a row callback of this thread holds it, it could not be opened or set
+    /// up), the writer takes the statement: a write needs no reader, and one that only reads is answered there as a
+    /// reader would answer it. An error of the statement's own (it does not prepare) stays its error.
+    pub(crate) fn classify_for_execute(&self, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
+        let mut had = true;
+        match self.classify_noting(sql, &mut had) {
+            Err(_) if !had => Ok(false),
+            classified => classified,
+        }
+    }
+
+    /// [`classify_statement`](Self::classify_statement); `had` is set to `false` when the reader could not be had.
+    fn classify_noting(&self, sql: &str, had: &mut bool) -> Result<bool, GkSqliteErrorEnum> {
         // BRANCH: a reader cannot see the caller's open transaction
         if self.in_transaction() {
             return Ok(false);
@@ -500,7 +517,7 @@ impl GkSqliteDb {
             // BRANCH: remembered as a read, of another database of this thread perhaps, or from before the writer had a
             // schema of its own: the text may name a table only the writer has now, which the reader cannot prepare
             if readonly && private_schema {
-                return self.reader_prepares(sql);
+                return self.reader_prepares(sql, had);
             }
             // Transaction-control SQL is never cached as classified, so this is safe to short-circuit.
             return Ok(readonly);
@@ -511,21 +528,7 @@ impl GkSqliteDb {
             return Ok(false);
         }
         // The text and the cache are settled above: ask SQLite straight away.
-        self.on_reader_or_writer(|conn| router::ask_sqlite(conn, sql))
-    }
-
-    /// The answer of a classification, for a call that returns no rows (`execute`, `execute_batch`). When this
-    /// thread's reader could not be asked, for a reason that is not the statement's (a row callback of this thread
-    /// holds it, it could not be set up), the writer takes the statement: a write needs no reader, and one that only
-    /// reads is answered there as a reader would answer it.
-    pub(crate) fn or_to_the_writer(
-        classified: Result<bool, GkSqliteErrorEnum>,
-    ) -> Result<bool, GkSqliteErrorEnum> {
-        match classified {
-            Ok(readonly) => Ok(readonly),
-            Err(e @ GkSqliteErrorEnum::SqliteError(_)) => Err(e),
-            Err(_) => Ok(false),
-        }
+        self.on_reader_or_writer(had, |conn| router::ask_sqlite(conn, sql))
     }
 
     /// Leaving WAL needs every other connection closed, and this thread's reader is the one that can be.
@@ -539,9 +542,16 @@ impl GkSqliteDb {
     /// attached databases or temporary objects, the SQL goes to the writer, which can tell.
     fn on_reader_or_writer(
         &self,
+        had: &mut bool,
         classify: impl FnOnce(&rusqlite::Connection) -> Result<bool, GkSqliteErrorEnum>,
     ) -> Result<bool, GkSqliteErrorEnum> {
-        match self.on_reader(false, |conn| classify(conn)) {
+        let mut asked = false;
+        let answer = self.on_reader(false, |conn| {
+            asked = true;
+            classify(conn)
+        });
+        *had = asked;
+        match answer {
             Err(GkSqliteErrorEnum::SqliteError(_)) if self.writer.has_private_schema() => Ok(false),
             // BRANCH: the thread is exiting and its reader is gone (a thread-local destructor): the writer runs the
             // statement, whatever it is, instead of a write being refused for want of a reader to ask
@@ -553,8 +563,14 @@ impl GkSqliteDb {
     /// Whether this thread's reader can prepare a statement known to be read-only. When it cannot, the statement goes
     /// to the writer, which has the attached databases and temporary objects the reader lacks, or reports the error.
     /// The statement stays in the reader's cache for the read that follows.
-    fn reader_prepares(&self, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
-        match self.on_reader(false, |conn| Ok(conn.prepare_cached(sql).map(drop)?)) {
+    fn reader_prepares(&self, sql: &str, had: &mut bool) -> Result<bool, GkSqliteErrorEnum> {
+        let mut asked = false;
+        let prepared = self.on_reader(false, |conn| {
+            asked = true;
+            Ok(conn.prepare_cached(sql).map(drop)?)
+        });
+        *had = asked;
+        match prepared {
             Ok(()) => Ok(true),
             Err(GkSqliteErrorEnum::SqliteError(_)) => Ok(false),
             Err(e) => Err(e),
@@ -566,13 +582,19 @@ impl GkSqliteDb {
     /// now.
     pub(crate) fn classify_batch(&self, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
         let private_schema = self.writer.has_private_schema();
-        self.on_reader_or_writer(|conn| {
+        let mut had = true;
+        let classified = self.on_reader_or_writer(&mut had, |conn| {
             if private_schema {
                 router::ask_sqlite_about_batch(conn, sql)
             } else {
                 router::is_readonly_batch(conn, sql)
             }
-        })
+        });
+        // BRANCH: the reader could not be had: the writer runs the batch, which returns no rows wherever it runs
+        match classified {
+            Err(_) if !had => Ok(false),
+            classified => classified,
+        }
     }
 
     /// `execute` of a read-only statement: it runs on this thread's reader and changes no rows.

@@ -37,7 +37,7 @@ impl GkSqliteDb {
         params: impl GkParams,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
         let params = params.into_params()?;
-        if Self::or_to_the_writer(self.classify_statement(sql))? {
+        if self.classify_for_execute(sql)? {
             return self.execute_on_reader(sql, &params);
         }
         self.send_write(GkSqliteWriteCommand::Execute {
@@ -89,7 +89,7 @@ impl GkSqliteDb {
         if for_writer {
             self.make_way_for(sql);
         }
-        let is_readonly = !for_writer && Self::or_to_the_writer(self.classify_batch(sql))?;
+        let is_readonly = !for_writer && self.classify_batch(sql)?;
         if is_readonly {
             return self.with_reader(|conn| {
                 conn.execute_batch(sql)?;

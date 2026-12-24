@@ -220,3 +220,11 @@ path = "tests/test_guard_edges.rs"
 [[test]]
 name = "sqlite_api_edges"
 path = "tests/test_api_edges.rs"
+
+[[test]]
+name = "sqlite_writer_faults"
+path = "tests/test_writer_faults.rs"
+
+[[test]]
+name = "sqlite_rollback_and_functions"
+path = "tests/test_rollback_and_functions.rs"

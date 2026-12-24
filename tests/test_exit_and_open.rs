@@ -1,5 +1,4 @@
-//! What a thread may do while it exits (a thread-local destructor), how `open` reads a URI, and functions registered
-//! for more than one text encoding.
+//! What a thread may do while it exits (a thread-local destructor), and how `open` reads a URI.
 
 use adaptif_gatotkaca_sqlite::{GkArc, GkJournalMode, GkSqliteConfig, GkSqliteDb};
 use std::{
@@ -159,42 +158,5 @@ fn a_private_database_is_refused_however_its_uri_is_spelt() {
     assert!(
         opened.is_empty(),
         "opened, and the readers have a database of their own: {opened:?}"
-    );
-}
-
-/// SQLite keeps one implementation of a function for each text encoding, and so does the list the readers apply:
-/// registered as UTF-8 and then as UTF-16, the UTF-8 one answers on every connection, as with rusqlite.
-#[cfg(feature = "functions")]
-#[test]
-fn a_function_registered_for_two_encodings_answers_alike_on_every_connection() {
-    use adaptif_gatotkaca_sqlite::rusqlite::{self, functions::FunctionFlags};
-    let plain = rusqlite::Connection::open_in_memory().unwrap();
-    plain
-        .create_scalar_function("enc_f", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(8i64))
-        .unwrap();
-    plain
-        .create_scalar_function("enc_f", 0, FunctionFlags::SQLITE_UTF16LE, |_| Ok(16i64))
-        .unwrap();
-    let expected: i64 = plain.query_row("SELECT enc_f()", [], |r| r.get(0)).unwrap();
-    assert_eq!(expected, 8);
-
-    let dir = tempfile::tempdir().unwrap();
-    let db = open_in(&dir, "enc.db", GkSqliteConfig::default());
-    // This thread's reader is open before the registrations, and reads only after both; the other thread's opens
-    // after them.
-    assert_eq!(int(&db, "SELECT 1"), 1);
-    db.create_scalar_function("enc_f", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(8i64))
-        .unwrap();
-    db.create_scalar_function("enc_f", 0, FunctionFlags::SQLITE_UTF16LE, |_| Ok(16i64))
-        .unwrap();
-    let on_writer = db
-        .writer_connection(|conn| Ok(conn.query_row("SELECT enc_f()", [], |r| r.get::<_, i64>(0))?))
-        .unwrap();
-    let on_old_reader = int(&db, "SELECT enc_f()");
-    let on_new_reader = thread::scope(|s| s.spawn(|| int(&db, "SELECT enc_f()")).join().unwrap());
-    assert_eq!(
-        (on_writer, on_old_reader, on_new_reader),
-        (expected, expected, expected),
-        "(the writer, a reader open before, a reader opened after)"
     );
 }
