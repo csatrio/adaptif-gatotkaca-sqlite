@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 - correctness fixes: lost transactions, lost writes, rusqlite parity
 
 ### Fixed
 - A read whose text this thread had already run as a read, on another database or before its table moved, failed with `no such table` when the table is one only the writer has (a temporary table, an attached database): the remembered answer sent it to the reader, with no look at whether the reader has the table. It now goes to the writer, as the same text does the first time. A table dropped and made again as a temporary or attached one is found from the second read on (README, "Attached databases and temporary tables").
