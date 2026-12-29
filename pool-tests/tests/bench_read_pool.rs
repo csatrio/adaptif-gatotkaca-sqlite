@@ -5,20 +5,18 @@
 //! - one at a time: each client awaits every read before the next (the hand-off's round trip);
 //! - pipelined: each client keeps `IN_FLIGHT` reads queued before it awaits them (the pool's throughput).
 //!
-//! On commits before `GkWhenFull` was removed, `GkReadPool::new` takes a third argument, `GkWhenFull::Wait`.
-//!
-//! `cargo test --release --test sqlite_bench_read_pool -- --ignored --nocapture`
+//! `cargo test --release --manifest-path pool-tests/Cargo.toml --test sqlite_bench_read_pool -- --ignored --nocapture`
 
 // ==== Import Definition ====
 
 use adaptif_gatotkaca_sqlite::rusqlite::{Connection, OpenFlags, params};
 use adaptif_gatotkaca_sqlite::{GkReadPool, GkSqliteConfig, GkSqliteDb, GkSqlitePragmas};
+use adaptif_gatotkaca_threadpool::GkThreadPool;
 use adaptif_gatotkaca_utils::gk_block_on;
 use std::{
-    num::NonZeroUsize,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const ROWS: i64 = 100_000;
@@ -140,7 +138,16 @@ fn pooled_reads_throughput() {
     let (_dir, path) = seeded();
     let db = GkSqliteDb::open(&path, config()).unwrap();
     let db: &GkSqliteDb = &db;
-    let pool = GkReadPool::new(NonZeroUsize::new(POOL_THREADS).unwrap(), 64).unwrap();
+    // A fixed set of threads that look for the next read a moment before they sleep (README, "Reads through a pool").
+    let pool = GkThreadPool::builder()
+        .core_threads(POOL_THREADS)
+        .max_threads(POOL_THREADS)
+        .keep_alive(None)
+        .spin(Duration::from_micros(20))
+        .queue_capacity(64)
+        .build()
+        .unwrap();
+    let pool = GkReadPool::with_pool(pool);
     let pool = &pool;
     // Warm every connection: the pool's threads, and the callers' own.
     for k in 0..2_000 {

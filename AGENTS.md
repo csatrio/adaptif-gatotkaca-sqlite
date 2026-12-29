@@ -58,7 +58,7 @@ What that asks of a change:
   safely. The writer loop has a net under that (`recover` in `writer.rs`). Don't rely on the net for code you can
   name, don't call user code on the writer thread outside one, and don't add a panic (`unwrap`, `expect`, indexing)
   to the writer's own code.
-- Measure before and after any change to the read or write path (`sqlite_bench_vs_rusqlite`, `sqlite_bench_read_pool`),
+- Measure before and after any change to the read or write path (`sqlite_bench_vs_rusqlite`, and `sqlite_bench_read_pool` in `pool-tests/`),
   on a quiet machine, and report both. "Should be faster" is not a result.
 - `tests/test_design_goals.rs` holds the goals' tests. They are never weakened to make a change pass.
 - The code does not meet every goal everywhere today. The gaps are listed in `RUSQLITE_PARITY.md`, "Where the code
@@ -112,7 +112,7 @@ async, errors) is in [README.md](README.md). See "Documents" at the end for what
   the Treiber channel and `reply_channel`.
 - No `std::sync::Arc`, in the crate or its tests. Shared ownership is intrusive: the shared struct has its own
   `refs: GkCount` field, implements the count with `intrusive_refcount!` (`refcount.rs`) and is held as
-  `GkArc<ThatStruct>` (`adaptif-gatotkaca-threadpool`). Don't add a generic counted box, or a handle struct whose
+  `GkArc<ThatStruct>` (`adaptif-gatotkaca-arc`). Don't add a generic counted box, or a handle struct whose
   only field is the counted pointer. Tests rarely need either: use a `static` or `thread::scope`. The exception is a
   signature the standard library fixes, such as `Wake`, which takes an `Arc`.
 - Tests and benchmarks use no `Mutex` either. Give each thread its own state instead of sharing it behind a lock.
@@ -121,19 +121,15 @@ async, errors) is in [README.md](README.md). See "Documents" at the end for what
   executor or an MPMC queue: the writer's `GkTreiberChannel` (many producers, one consumer) is the writer's only
   queue, and reads go to a pool only through `GkDbAsyncRead`, whose `spawn_read` is generic over the closure and its
   result, never a trait object.
-- `GkReadPool` (`read_pool.rs`) is the one pool the crate has: over the `BlockingExecutor` interface of `adaptif-gatotkaca-threadpool`
-  (generic, static dispatch, no `dyn`): a `GkThreadPool` it builds (the default), or any executor the application passes in
-  (`with_pool`, also on `GkReadPoolBuilder`). `GkThreadPool` stays for the default and for tests.
-  - It keeps no ownership flag: the thread pool's owner handle alone can shut it down (threadpool 0.3.0), so `Drop`
-    just calls `shutdown_timeout`, which does nothing on a clone.
-  - It has no bound of its own: a read waits in the thread pool's queue. A read handed to it waits for the executor,
-    always: it is never handed back or run elsewhere (the owner's decision).
-  - A `GkThreadPool` is `Send + Sync`: `GkReadPool` holds one and every thread spawns on it. The library keeps each
-    spawning thread's queue lane in that thread's own thread-local (freed when the thread exits, or when it spawns on
-    another new pool; the last handle's dropper frees its own at once). Don't add a handle cache, a lock or a map of
-    handles around it.
-  - Waiting belongs to the channel and the thread pool, tuned through their builder options: don't add sleep, snooze
-    or backoff loops of the crate's own around them.
+- `GkReadPool` (`read_pool.rs`) is over the `BlockingExecutor` interface of
+  `adaptif-gatotkaca-threadpool-interface` (generic, static dispatch, no `dyn`). The application passes the executor
+  in (`with_pool`): the crate builds no threads for it.
+  - `adaptif-gatotkaca-threadpool` is no dependency of the crate, not even a dev-dependency (the owner's decision).
+    Tests and benchmarks that need it are in `pool-tests/`, a crate of its own that is never published.
+  - It has no bound and no shutdown of its own. A read handed to it waits for the executor, always: it is never handed
+    back or run elsewhere (the owner's decision).
+  - Waiting belongs to the channel and the executor: don't add sleep, snooze or backoff loops of the crate's own
+    around them.
 - A plain synchronous write may run on the calling thread, through the writer's seat (`GkWriterSeat` in
   `writer.rs`). Only the thread holding the seat touches the writer's state. The writer lends it only while it sleeps
   with no transaction, session, batch or queued work, in autocommit mode, and reclaims it before each message. A
@@ -198,10 +194,10 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `reply.rs`: the reply oneshot (the `adaptif-gatotkaca-utils` oneshot, with pooled nodes).
 - `spin.rs`: how the writer and a blocked caller wait awake before sleeping, with the settings per platform. Measure
   throughput and CPU use before changing them (the last section of `tests/bench_vs_rusqlite.rs` prints both).
-  `GkSpinOptions` (`config.rs`) turns either side off (not the read pool's `pool_window`); keep
+  `GkSpinOptions` (`config.rs`) turns either side off (not how a read pool's threads wait); keep
   `every_kind_of_write_works_with_spinning_off` (`tests/test_sqlite_features.rs`) passing.
 - `counter.rs`: values, parameters, the write outcome and the commit counter.
-- `thread_options.rs`: `GkThreadOptions` (name prefix, stack size), for the writer thread and the read pool.
+- `thread_options.rs`: `GkThreadOptions` (name prefix, stack size), for the writer thread.
 - `erased.rs`: `erased_closure!`, which stores a closure without a trait object.
 - `sync_api.rs`: the synchronous methods of `GkSqliteDb`.
 - `connection_api.rs`: the methods of rusqlite's `Connection` that `GkSqliteDb` mirrors (queries, pragmas, state,
@@ -215,13 +211,15 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `async_transaction.rs`: `GkAsyncTransaction` and `GkAsyncSavepoint`, the async guards, and `GkBeginFuture`. A
   future dropped before its answer must leave no session holding the writer (`GkBeginTicket` in `writer.rs`), and a
   guard's undo sent from `Drop` must not be overtaken by its next message.
-- `read_pool.rs`: `GkDbAsyncRead` and `GkReadPool` (over `adaptif-gatotkaca-threadpool`'s `BlockingExecutor`; `GkThreadPool` by default).
+- `read_pool.rs`: `GkDbAsyncRead` and `GkReadPool` (over `adaptif-gatotkaca-threadpool-interface`'s `BlockingExecutor`).
 - `u64map.rs`: `FastU64Map` / `SqliteFastU64Map`, the identity-hashed `u64` map of the thread-local registries.
 - `sqltext.rs`: `GkSqlText`.
 - `sqlscan.rs`: byte-level and SIMD string helpers (blanks and comments, words, whole-word search, UTF-8, quoted
   identifiers). String work on the read and write paths goes through it; measure before changing its thresholds.
 - `refcount.rs`: `intrusive_refcount!`, which makes a struct count its own owners.
 - `error.rs`: `GkSqliteErrorEnum`.
+- `pool-tests/`: the tests and benchmarks of `GkReadPool` that need a thread pool; a workspace of its own, run by
+  `just verify`.
 - `tests/`: integration tests and benchmarks. `Cargo.toml` sets `autotests = false`, so every test file needs its own
   `[[test]]` entry.
 

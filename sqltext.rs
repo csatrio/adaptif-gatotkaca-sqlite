@@ -4,7 +4,7 @@
 
 use crate::counter::GkCompactStr;
 use crate::refcount::intrusive_refcount;
-use adaptif_gatotkaca_threadpool::{GkArc, GkCount};
+use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use std::{fmt, ops::Deref};
 
 // ============================================================================

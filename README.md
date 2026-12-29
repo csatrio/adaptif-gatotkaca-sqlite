@@ -12,7 +12,7 @@ Callers see one connection-like handle (`GkSqliteDb`) with two APIs, a synchrono
 - **Reads** execute lock-free on thread-local read-only connections with zero channel hops and zero thread contention.
 - **Writes** use one writer connection. They route through a queue (the gatotkaca Treiber channel) to a single dedicated writer thread, which commits what queued up together; a plain `execute` runs on the calling thread instead while the writer has nothing to do (see below).
 - **Async reads and writes** (`execute_async`, `query_*_async`, `read`) return runtime-agnostic futures. A write future waits for the writer thread; a read runs on the calling thread and its future is already complete.
-- **One thread of its own**: the writer. The crate starts no other thread unless you make a `GkReadPool`, and needs no async runtime.
+- **One thread of its own**: the writer. The crate starts no other thread, and needs no async runtime.
 - **Transactions** (`db.transaction(...)`) execute directly on the writer thread, in a transaction of their own (`BEGIN IMMEDIATE` and a real `COMMIT`; a savepoint inside your own `BEGIN`), and read their own uncommitted writes.
 
 Why it is built this way is in [DESIGN.md](DESIGN.md); how it compares with rusqlite, in [RUSQLITE_PARITY.md](RUSQLITE_PARITY.md).
@@ -56,7 +56,7 @@ Add `adaptif-gatotkaca-sqlite` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-adaptif-gatotkaca-sqlite = "0.7"
+adaptif-gatotkaca-sqlite = "0.8"
 ```
 
 SQLite is bundled (`rusqlite` with the `bundled` feature), so no system library is needed. The minimum Rust version is 1.93.
@@ -252,7 +252,7 @@ A `rusqlite` program has one connection. Here there is a writer connection and a
 `GkSqliteDb` mirrors the methods of rusqlite's `Connection`, with the same names and arguments where the design allows. The ones behind a rusqlite feature are behind the same feature of this crate, which turns rusqlite's on:
 
 ```toml
-adaptif-gatotkaca-sqlite = { version = "0.7", features = ["functions", "hooks", "backup"] } # or "modern-full" for all
+adaptif-gatotkaca-sqlite = { version = "0.8", features = ["functions", "hooks", "backup"] } # or "modern-full" for all
 ```
 
 Where each runs, since there are several connections:
@@ -285,7 +285,7 @@ What differs:
 
 ### Checklist when adding it to a project
 
-1. Open one database at startup. `GkSqliteDb::open` returns a `GkArc<GkSqliteDb>` (the intrusive `Arc` of `adaptif-gatotkaca-threadpool`, re-exported), which is cheap to clone. Keep the database in it: one taken out by value (`GkArc::try_unwrap`, `GkArc::into_inner`) refuses pooled reads and `transaction_async` with `InvalidInput`: clone it into each thread or task that needs it.
+1. Open one database at startup. `GkSqliteDb::open` returns a `GkArc<GkSqliteDb>` (the intrusive `Arc` of `adaptif-gatotkaca-arc`, re-exported), which is cheap to clone. Keep the database in it: one taken out by value (`GkArc::try_unwrap`, `GkArc::into_inner`) refuses pooled reads and `transaction_async` with `InvalidInput`: clone it into each thread or task that needs it.
 2. Put the schema in `execute_batch` at startup.
 3. Use `execute` for single writes, and `transaction` for multi-statement writes.
 4. Use `query_row` and `query_map` for reads. Use `*_async` inside async code.
@@ -395,7 +395,7 @@ pragmas.validate().expect("valid pragmas");
 The cargo feature `hooks` (off by default) adds the methods that register hooks, as rusqlite's feature of the same name does. It changes nothing about transactions.
 
 ```toml
-adaptif-gatotkaca-sqlite = { version = "0.7", features = ["hooks"] }
+adaptif-gatotkaca-sqlite = { version = "0.8", features = ["hooks"] }
 ```
 
 `preupdate_hook`, `session` and `modern-full` turn it on too. `db.commit_hook`, `db.rollback_hook`, `db.update_hook` and `db.wal_hook` register on the writer connection, and `db.authorizer` on every connection; `None` removes a hook. They are rusqlite's hooks, with what follows from one writer serving every caller:
@@ -435,16 +435,28 @@ On an async runtime, a read on the calling thread stalls that worker thread for 
 
 A pool is anything that implements `GkDbAsyncRead`: one method, `spawn_read(&self, read)`, which takes a `FnOnce() -> R` when it is called, runs it once on a thread of its choosing (or drops it), and returns a future of `Option<R>`: `None` ends the read with `GkSqliteErrorEnum::ReadNotRun`. With tokio that is `let task = tokio::task::spawn_blocking(read); async move { task.await.ok() }`.
 
-`GkReadPool` is the ready-made one. `GkReadPool::new(threads, queue_capacity)` (or `with_options`) builds its own thread pool; `GkReadPool::builder().threads(n).build()` is the same with named settings. `GkReadPool::with_pool(pool)` (or `builder().with_pool(pool).build()`) reads on any executor that implements `adaptif-gatotkaca-threadpool`'s `BlockingExecutor` interface: a `GkThreadPool` you already have, or an adapter over another engine. `get_threadpool()` hands it out as that type, so other blocking work can share the threads. A `GkThreadPool` is shut down by its owner, the handle `new` or `build` returned, never by a clone. So dropping a `GkReadPool` shuts down and waits for a thread pool it built (for every clone of it); one handed to `with_pool` as the owner has its shutdown begun, without the wait (the interface has no shutdown call). Pass a clone to keep the pool.
+`GkReadPool` is the ready-made one. The crate builds no threads for it: `GkReadPool::with_pool(pool)` reads on any executor that implements `adaptif-gatotkaca-threadpool-interface`'s `BlockingExecutor` trait (re-exported), such as `adaptif-gatotkaca-threadpool`'s `GkThreadPool` or an adapter over another engine. Your application depends on the engine it picks. `get_threadpool()` hands the executor back, so other blocking work can share the threads. Handing a read over never waits for the read to run, and it is never handed back or run elsewhere. Shutting the executor down, and waiting for its threads, is up to it and to you: dropping a `GkReadPool` only drops the executor it holds.
 
-Its own pool is a fixed set of threads of `adaptif-gatotkaca-threadpool`'s `GkThreadPool` (lock-free per-producer rings; any free thread takes the next read). Handing a read over never waits: the read waits in the pool's queue for a free thread, and you await its future. It never hands a read back or runs it elsewhere. The second argument of `new` is the room each spawning thread's queue starts with (the thread pool's `queue_capacity`); a burst beyond it doubles that queue, which keeps its largest size until the pool drops.
+```toml
+[dependencies]
+adaptif-gatotkaca-threadpool = "0.5"
+```
 
 ```rust
 use adaptif_gatotkaca_sqlite::GkReadPool;
-use std::num::NonZeroUsize;
+use adaptif_gatotkaca_threadpool::GkThreadPool;
+use std::time::Duration;
 
-// Four reading threads; each spawning thread's queue starts with room for 64 reads.
-let reads = GkReadPool::new(NonZeroUsize::new(4).unwrap(), 64)?;
+// Four reading threads that stay, and look for the next read for a moment before they sleep.
+let threads = GkThreadPool::builder()
+    .core_threads(4)
+    .max_threads(4)
+    .keep_alive(None)
+    .spin(Duration::from_micros(20))
+    .queue_capacity(64)
+    .thread_name("gk-read")
+    .build()?;
+let reads = GkReadPool::with_pool(threads);
 let n: i64 = db.query_row_on(&reads, "SELECT COUNT(*) FROM users", (), |r| r.get(0)).await?;
 ```
 
@@ -453,7 +465,6 @@ let n: i64 = db.query_row_on(&reads, "SELECT COUNT(*) FROM users", (), |r| r.get
 - The `*_on` methods return an `impl Future + Send + 'static`, not a `GkSqliteFuture`: it is not `Unpin` (pin it to poll it by hand), and polling it after it finished panics. Dropping it does not take the read back.
 - A statement that writes (`INSERT ... RETURNING`) goes to the writer from the pool's thread, and does not change the calling thread's `last_insert_rowid` or `changes`.
 - A panic in the read becomes `Panic(GkPanicError::POOLED_READ)`; the thread goes on.
-- Dropping a `GkReadPool` that built its threads runs every read it took, then waits for its threads to exit. `GkReadPool::with_options` takes `GkThreadOptions` (name prefix and stack size; threads are named `{prefix}-{n}`). An idle pool thread looks for its next read for a moment (20 µs, 5 µs on Apple, not at all on one CPU) before it sleeps; `GkSpinOptions` does not change that.
 - Inside a task wrapped by `adaptif_gatotkaca_utils::gk_forbid_blocking`, `GkReplyReceiver::wait` panics instead of blocking when its value is not there yet; handing a read to a `GkReadPool` never blocks.
 
 ### Transactions in async code
@@ -585,7 +596,7 @@ Spinning off costs concurrent writers here (8 clients: 47.9k against 62.1k txn/s
 
 #### Reads through a pool
 
-`cargo test --release --test sqlite_bench_read_pool -- --ignored --nocapture`: point reads through a `GkReadPool` of 4 threads (`query_row_on`), beside reads on the calling thread and plain rusqlite. "Pipelined" clients keep 32 reads in flight.
+`cargo test --release --manifest-path pool-tests/Cargo.toml --test sqlite_bench_read_pool -- --ignored --nocapture`: point reads through a `GkReadPool` of 4 threads (`query_row_on`), beside reads on the calling thread and plain rusqlite. "Pipelined" clients keep 32 reads in flight.
 
 | Clients | Pooled, one at a time | This thread | rusqlite | Pooled, pipelined |
 |---|---:|---:|---:|---:|
@@ -710,7 +721,7 @@ All tests live in `tests/`; every Rust file is an explicit `[[test]]` target (`a
 |---|---|---|
 | `sqlite_routing` | `tests/test_sqlite_routing.rs` | the routing/consistency invariants (12 tests) |
 | `sqlite_bench_write_path` | `tests/bench_write_path.rs` | write-path measurement; an in-tests bench, `#[ignore]`d: `cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` |
-| `sqlite_api_surface` | `tests/api_surface.rs` | compile test: every public path of this crate (including `FastU64Map`, and `GkArc` from `adaptif-gatotkaca-threadpool`) still resolves |
+| `sqlite_api_surface` | `tests/api_surface.rs` | compile test: every public path of this crate (including `FastU64Map`, and `GkArc` from `adaptif-gatotkaca-arc`) still resolves |
 | `sqlite_features` | `tests/test_sqlite_features.rs` | writer channel, pragmas, connection hook, writer thread options, async API, session and batch regressions |
 | `sqlite_shared_commit` | `tests/test_shared_commit.rs` | a write that shares a commit is answered as on a connection of its own (a deferred foreign key); no transaction is held for a thread that has exited |
 | `sqlite_relative_path` | `tests/test_relative_path.rs` | a relative path names one file wherever the process goes (alone in its binary: it changes the process's directory) |
@@ -731,7 +742,8 @@ All tests live in `tests/`; every Rust file is an explicit `[[test]]` target (`a
 | `sqlite_param_scratch` | `tests/test_param_scratch.rs` | the per-thread connection of `GkToSql` / `from_to_sql` goes away with its thread |
 | `sqlite_pragma` / `sqlite_reply` / `sqlite_queue` | `tests/test_{pragma,reply,queue}.rs` | the pragma, reply-oneshot and writer-queue modules |
 | `sqlite_bench_vs_rusqlite` | `tests/bench_vs_rusqlite.rs` | this crate vs plain rusqlite: reads, writes from 1, 4 and 8 clients, mixed load with one or three writers (`--ignored --nocapture`) |
-| `sqlite_bench_read_pool` | `tests/bench_read_pool.rs` | reads through a `GkReadPool` (`query_row_on`), one at a time and pipelined, beside reads on the calling thread and plain rusqlite (`--ignored --nocapture`) |
+| `sqlite_pooled_reads` | `pool-tests/tests/pooled_reads.rs` | reads through a `GkReadPool` over a `GkThreadPool` |
+| `sqlite_bench_read_pool` | `pool-tests/tests/bench_read_pool.rs` | reads through a `GkReadPool` (`query_row_on`), one at a time and pipelined, beside reads on the calling thread and plain rusqlite (`--ignored --nocapture`) |
 
 Run them with `cargo test` from this directory, or with `just verify`: the gate that also runs the format check, clippy and the shell lint (see the `Justfile`).
 

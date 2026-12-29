@@ -13,6 +13,29 @@ use adaptif_gatotkaca_sqlite::{
 // The paths below are the ones the main repository's Python glue (src/ffi/python/{sqlite,security}) imports from this crate.
 // A rename or removal makes this file stop compiling; it asserts nothing at run time beyond a few cheap sanity checks.
 
+/// The smallest [`BlockingExecutor`](adaptif_gatotkaca_sqlite::BlockingExecutor): it runs on the spot.
+struct GkStubExecutor;
+impl adaptif_gatotkaca_sqlite::BlockingExecutor for GkStubExecutor {
+    type Error = std::convert::Infallible;
+    type Handle<R: Send + 'static> = std::future::Ready<Result<R, Self::Error>>;
+
+    fn spawn<F, R>(&self, func: F) -> Self::Handle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        std::future::ready(Ok(func()))
+    }
+
+    fn is_my_pool(&self) -> bool {
+        false
+    }
+
+    fn is_shutdown(&self) -> bool {
+        false
+    }
+}
+
 #[test]
 fn public_paths_used_by_the_python_glue_resolve() {
     // BRANCH: type names are only referenced, never constructed, where construction needs a database
@@ -37,7 +60,7 @@ fn public_paths_used_by_the_python_glue_resolve() {
         name_of::<GkU64Hasher>(),
         name_of::<GkBuildU64Hasher>(),
     ];
-    // `GkArc` (from `adaptif-gatotkaca-threadpool`) is what `open` returns, and `Intrusive` what it needs.
+    // `GkArc` (from `adaptif-gatotkaca-arc`) is what `open` returns, and `Intrusive` what it needs.
     fn intrusive<T: adaptif_gatotkaca_sqlite::Intrusive>() {}
     intrusive::<GkSqliteDb>();
     assert!(names.iter().all(|n| !n.is_empty()));
@@ -111,7 +134,7 @@ fn async_guards_and_pooled_reads_resolve_and_are_send() {
     send_static::<GkAsyncTransaction>();
     send_static::<GkBeginFuture>();
     send::<GkAsyncSavepoint<'static>>();
-    send_sync::<GkReadPool>();
+    send_sync::<GkReadPool<GkStubExecutor>>();
     send_static::<GkSqliteFuture<Vec<i64>>>();
     fn row(
         r: &adaptif_gatotkaca_sqlite::rusqlite::Row<'_>,
@@ -148,17 +171,10 @@ fn async_guards_and_pooled_reads_resolve_and_are_send() {
     }
     let begin: fn(&GkSqliteDb) -> GkBeginFuture = GkSqliteDb::transaction_async;
     let _ = begin;
-    let new: fn(std::num::NonZeroUsize, usize) -> std::io::Result<GkReadPool> = GkReadPool::new;
-    let _ = new;
     // The pool is the interface: any `BlockingExecutor` goes in, and the same type comes back out.
-    let shared: fn(adaptif_gatotkaca_sqlite::GkThreadPool) -> GkReadPool = GkReadPool::with_pool;
-    let get: fn(&GkReadPool) -> &adaptif_gatotkaca_sqlite::GkThreadPool =
-        GkReadPool::get_threadpool;
+    let shared: fn(GkStubExecutor) -> GkReadPool<GkStubExecutor> = GkReadPool::with_pool;
+    let get: fn(&GkReadPool<GkStubExecutor>) -> &GkStubExecutor = GkReadPool::get_threadpool;
     let _ = (shared, get);
-    let built: fn(adaptif_gatotkaca_sqlite::GkThreadPool) -> GkReadPool =
-        |pool| GkReadPool::builder().with_pool(pool).build();
-    let own: fn() -> std::io::Result<GkReadPool> = || GkReadPool::builder().build();
-    let _ = (built, own);
     let db = GkSqliteDb::open(":memory:", GkSqliteConfig::default()).unwrap();
     let read = db.read_on(&GkInline, |conn| {
         Ok(conn.query_row("SELECT 7", [], |r| r.get::<_, i64>(0))?)

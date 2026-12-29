@@ -120,7 +120,7 @@ entry is freed once no reader can still stand on it.
 `GkSqliteFuture` needs no runtime. A read runs when the method is called, on the calling thread, and its future is
 already complete; a write is sent when the method is called, and its future waits for the reply. Neither blocks the
 thread. On a runtime whose worker threads should not run SQLite, the `*_on` methods hand a read to a `GkDbAsyncRead`
-(`GkReadPool` is the ready-made one, on `adaptif-gatotkaca-threadpool`). The async guards are sessions, `Send +
+(`GkReadPool` is the ready-made one, on any `BlockingExecutor` the application brings). The async guards are sessions, `Send +
 'static`, and cancelling any of their futures leaves no session holding the writer.
 
 ## Containing failure

@@ -5,7 +5,7 @@
 pub use compact_str::CompactString;
 pub type GkCompactStr = CompactString;
 use crate::refcount::intrusive_refcount;
-use adaptif_gatotkaca_threadpool::{GkArc, GkCount};
+use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, Null, ToSql, Value, ValueRef};
 use rusqlite::{Connection, ParamsFromIter, Statement, params_from_iter};
 use smallvec::SmallVec;

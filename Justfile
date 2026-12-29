@@ -8,7 +8,7 @@ default:
 fmt: fmt-rust fmt-shell
 
 # Format check and lint. Writes nothing.
-check: check-rust check-shell
+check: check-rust check-pool-tests check-shell
 
 # Tests.
 test: test-rust
@@ -31,6 +31,14 @@ build-rust:
 
 fmt-rust:
     cargo fmt --all
+    cargo fmt --manifest-path pool-tests/Cargo.toml
+
+# `pool-tests/` is a workspace of its own (the tests that need a thread pool), so cargo at the root does not see it.
+pool_tests := "--manifest-path pool-tests/Cargo.toml --target-dir target/pool-tests"
+
+check-pool-tests:
+    cargo fmt --manifest-path pool-tests/Cargo.toml -- --check -l
+    cargo clippy -q {{ pool_tests }} --all-targets --message-format=short -- -D warnings
 
 # Clippy with no features, with every feature, and with each feature that gates code here on its own, which catches
 # a feature that needs another it does not turn on.
@@ -145,6 +153,8 @@ test-rust:
     # Without the features too: closures are held to stricter rules without `hooks`.
     cargo test -q --no-run
     watch test-rust-default {{ full_deadline }} 0 cargo test -q
+    cargo test -q {{ pool_tests }} --no-run
+    watch test-pool {{ full_deadline }} 0 cargo test -q {{ pool_tests }}
 
 # The tests a filter selects, watched: one big test while it is being written or debugged.
 test-watch *filter:

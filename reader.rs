@@ -8,7 +8,7 @@ use crate::counter::GkSqliteParams;
 use crate::error::{GkPanicError, GkSqliteErrorEnum};
 use crate::refcount::intrusive_refcount;
 use crate::setup::GkSetupList;
-use adaptif_gatotkaca_threadpool::{GkArc, GkCount};
+use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::{Connection, OpenFlags, Params, Row, Rows};
 use smallvec::SmallVec;
 use std::{

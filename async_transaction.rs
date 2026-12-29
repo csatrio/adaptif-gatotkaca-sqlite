@@ -29,7 +29,7 @@ use crate::{
         GkSqliteWriteCommand,
     },
 };
-use adaptif_gatotkaca_threadpool::GkArc;
+use adaptif_gatotkaca_arc::GkArc;
 use adaptif_gatotkaca_utils::gk_allow_blocking;
 use rusqlite::{Row, TransactionBehavior};
 use smallvec::SmallVec;

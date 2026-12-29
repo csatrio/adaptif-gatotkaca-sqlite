@@ -1717,118 +1717,9 @@ fn a_batch_whose_commit_fails_reports_sqlites_message() {
 
 mod pooled_reads {
     use super::*;
-    use adaptif_gatotkaca_sqlite::{BlockingExecutor, GkDbAsyncRead, GkReadPool, GkThreadPool};
-    use std::num::NonZeroUsize;
+    use adaptif_gatotkaca_sqlite::{BlockingExecutor, GkDbAsyncRead, GkReadPool};
 
-    fn pool(threads: usize, queue: usize) -> GkReadPool {
-        GkReadPool::new(NonZeroUsize::new(threads).unwrap(), queue).unwrap()
-    }
-
-    fn thread_name() -> String {
-        thread::current().name().unwrap_or("").to_owned()
-    }
-
-    /// Holds the pool's one thread in a read until the returned sender is used or dropped.
-    fn occupy(db: &GkSqliteDb, pool: &GkReadPool) -> mpsc::Sender<()> {
-        let (release, wait) = mpsc::channel::<()>();
-        let (started, has_started) = mpsc::channel::<()>();
-        drop(db.read_on(pool, move |_| {
-            started.send(()).unwrap();
-            let _ = wait.recv();
-            Ok(())
-        }));
-        has_started.recv().unwrap();
-        release
-    }
-
-    #[test]
-    fn a_read_runs_on_a_thread_of_the_pool() {
-        let (_dir, db) = open_seeded();
-        let pool = pool(2, 4);
-        let (id, name): (i64, String) =
-            block_on(db.query_row_on(&pool, "SELECT id FROM t", (), |row| {
-                Ok((row.get(0)?, thread_name()))
-            }))
-            .unwrap();
-        assert_eq!(id, 1);
-        assert!(name.starts_with("gk-read-"), "{name}");
-        let names = block_on(db.read_on(&pool, |_| Ok(thread_name()))).unwrap();
-        assert!(names.starts_with("gk-read-"));
-        let ids = block_on(db.query_map_on(&pool, "SELECT id FROM t", (), |r| r.get::<_, i64>(0)))
-            .unwrap();
-        assert_eq!(ids, [1]);
-        // A write with RETURNING still goes to the writer, from the pool's thread.
-        let records =
-            block_on(db.query_records_on(&pool, "INSERT INTO t VALUES (2) RETURNING id", ()))
-                .unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM t", (), |r| r.get::<_, i64>(0))
-                .unwrap(),
-            2
-        );
-    }
-
-    #[test]
-    fn a_read_waits_in_the_queue_while_every_thread_is_busy() {
-        let (_dir, db) = open_seeded();
-        let pool = pool(1, 2);
-        static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let release = occupy(&db, &pool);
-        let db_ref: &GkSqliteDb = &db;
-        let (handed, was_handed) = mpsc::channel::<()>();
-        thread::scope(|scope| {
-            // The pool's one thread is freed once the read is handed over, or after 10 s if the hand-over waits.
-            scope.spawn(move || {
-                let _ = was_handed.recv_timeout(Duration::from_secs(10));
-                RELEASED.store(true, Ordering::SeqCst);
-                release.send(()).unwrap();
-            });
-            // Handing the read over does not wait; its future does.
-            let read = db_ref.read_on(&pool, |_| {
-                Ok((thread_name(), RELEASED.load(Ordering::SeqCst)))
-            });
-            assert!(!RELEASED.load(Ordering::SeqCst), "the hand-over waited");
-            handed.send(()).unwrap();
-            let (name, ran_after_release) = block_on(read).unwrap();
-            assert!(name.starts_with("gk-read-"));
-            assert!(ran_after_release, "it ran before the thread was free");
-        });
-    }
-
-    #[test]
-    fn a_waiting_read_takes_whichever_thread_frees_first() {
-        let (_dir, db) = open_seeded();
-        let pool = pool(2, 2);
-        let release_a = occupy(&db, &pool);
-        let release_b = occupy(&db, &pool);
-        let db_ref: &GkSqliteDb = &db;
-        thread::scope(|scope| {
-            scope.spawn(move || {
-                thread::sleep(Duration::from_millis(50));
-                release_b.send(()).unwrap();
-            });
-            // The other thread stays busy until after this read: it must not wait for that one.
-            let name = block_on(db_ref.read_on(&pool, |_| Ok(thread_name()))).unwrap();
-            assert!(name.starts_with("gk-read-"));
-        });
-        release_a.send(()).unwrap();
-    }
-
-    #[test]
-    fn a_pooled_read_is_refused_inside_the_threads_transaction() {
-        let (_dir, db) = open_seeded();
-        let pool = pool(1, 1);
-        db.execute_batch("BEGIN; INSERT INTO t VALUES (2);")
-            .unwrap();
-        let read =
-            block_on(db.query_row_on(&pool, "SELECT count(*) FROM t", (), |r| r.get::<_, i64>(0)));
-        assert!(
-            matches!(read, Err(GkSqliteErrorEnum::InvalidInput(_))),
-            "{read:?}"
-        );
-        db.execute_batch("ROLLBACK").unwrap();
-    }
+    // The tests that need a thread pool are in `pool-tests/`.
 
     #[test]
     fn a_read_the_pool_drops_ends_its_future_with_an_error() {
@@ -1848,82 +1739,6 @@ mod pooled_reads {
             matches!(read, Err(GkSqliteErrorEnum::ReadNotRun)),
             "{read:?}"
         );
-    }
-
-    #[test]
-    fn a_panicking_read_is_an_error_and_the_thread_goes_on() {
-        let (_dir, db) = open_seeded();
-        let pool = pool(1, 4);
-        let read: Result<(), _> = block_on(db.read_on(&pool, |_| panic!("expected by the test")));
-        assert!(panicked(read, GkPanicError::POOLED_READ));
-        let id: i64 =
-            block_on(db.query_row_on(&pool, "SELECT id FROM t", (), |r| r.get(0))).unwrap();
-        assert_eq!(id, 1);
-    }
-
-    #[test]
-    fn dropping_the_pool_runs_what_was_queued() {
-        let (_dir, db) = open_seeded();
-        let pool = self::pool(1, 8);
-        // The one thread is held, so that the reads are still queued when the pool is dropped.
-        let release = occupy(&db, &pool);
-        let reads: Vec<_> = (0..12)
-            .map(|_| db.query_row_on(&pool, "SELECT id FROM t", (), |r| r.get::<_, i64>(0)))
-            .collect();
-        let releaser = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(50));
-            release.send(()).unwrap();
-        });
-        drop(pool);
-        releaser.join().unwrap();
-        for read in reads {
-            assert_eq!(block_on(read).unwrap(), 1);
-        }
-    }
-
-    #[test]
-    fn a_thread_pool_given_to_the_read_pool_outlives_it() {
-        let (_dir, db) = open_seeded();
-        let shared = GkThreadPool::new(1);
-        let reads = GkReadPool::with_pool(shared.clone());
-        // Other work of the application's, on the same threads.
-        let thread = block_on(reads.get_threadpool().spawn(|| thread::current().id())).unwrap();
-        let read = db.read_on(&reads, |_| Ok(thread::current().id()));
-        drop(reads);
-        assert_eq!(block_on(read).unwrap(), thread);
-        assert_eq!(block_on(shared.spawn(|| 7)).unwrap(), 7, "still running");
-        assert!(
-            !shared.is_shutdown(),
-            "dropping a read pool given a clone shuts nothing down"
-        );
-
-        // Shut down by the application: a read handed over afterwards is not run.
-        let reads = GkReadPool::with_pool(shared.clone());
-        shared.shutdown_timeout(Duration::MAX);
-        assert!(
-            reads.get_threadpool().is_shutdown(),
-            "the read pool sees the shutdown"
-        );
-        let read = block_on(db.read_on(&reads, |_| Ok(())));
-        assert!(
-            matches!(read, Err(GkSqliteErrorEnum::ReadNotRun)),
-            "{read:?}"
-        );
-    }
-
-    #[test]
-    fn a_read_pool_given_the_owner_shuts_the_threads_down() {
-        let owner = GkThreadPool::new(1);
-        let clone = owner.clone();
-        assert!(owner.is_my_pool() && !clone.is_my_pool());
-        drop(GkReadPool::with_pool(owner));
-        // The interface has no call to wait with: the shutdown has begun, and the threads exit on their own.
-        assert!(clone.is_shutdown());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while clone.stats().threads != 0 {
-            assert!(Instant::now() < deadline, "the threads never exited");
-            thread::sleep(Duration::from_millis(1));
-        }
     }
 
     /// An executor that is not the crate's pool: it runs each closure on a thread of its own and counts them.
@@ -1961,138 +1776,6 @@ mod pooled_reads {
         let ran_on = block_on(db.read_on(&reads, |_| Ok(thread::current().id()))).unwrap();
         assert_ne!(ran_on, here, "the executor's thread ran the read");
         assert!(!reads.get_threadpool().is_shutdown());
-
-        let built = GkReadPool::builder().with_pool(GkOneThreadEach).build();
-        assert!(block_on(db.read_on(&built, |_| Ok(()))).is_ok());
-    }
-
-    #[test]
-    fn the_builder_starts_its_own_threads_without_with_pool() {
-        let (_dir, db) = open_seeded();
-        let reads = GkReadPool::builder()
-            .threads(NonZeroUsize::new(2).unwrap())
-            .queue_capacity(8)
-            .build()
-            .unwrap();
-        assert_eq!(reads.threads(), 2);
-        let shared = reads.get_threadpool().clone();
-        assert!(
-            block_on(db.read_on(&reads, |_| Ok(thread::current().name().map(str::to_owned))))
-                .unwrap()
-                .unwrap()
-                .starts_with("gk-read")
-        );
-        drop(reads);
-        assert!(shared.is_shutdown());
-        assert_eq!(shared.stats().threads, 0);
-    }
-
-    #[test]
-    fn dropping_a_read_pool_that_made_its_threads_shuts_them_down() {
-        let reads = pool(2, 4);
-        assert_eq!(reads.threads(), 2);
-        let shared = reads.get_threadpool().clone();
-        assert!(!shared.is_shutdown());
-        drop(reads);
-        assert!(shared.is_shutdown());
-        assert_eq!(shared.stats().threads, 0);
-    }
-
-    #[test]
-    fn a_read_keeps_its_database_open_until_it_has_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = GkSqliteDb::open(
-            dir.path().join("kept.db").to_str().unwrap(),
-            GkSqliteConfig::default(),
-        )
-        .unwrap();
-        db.execute_batch("CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (5)")
-            .unwrap();
-        let pool = pool(1, 4);
-        let release = occupy(&db, &pool);
-        let read = db.query_row_on(&pool, "SELECT id FROM t", (), |r| r.get::<_, i64>(0));
-        // The caller's handle goes; the queued read still has one.
-        drop(db);
-        release.send(()).unwrap();
-        assert_eq!(block_on(read).unwrap(), 5);
-    }
-
-    #[test]
-    fn reads_from_many_threads_all_run() {
-        const THREADS: usize = 8;
-        const READS: usize = 200;
-        let (_dir, db) = open_seeded();
-        let pool = pool(2, 3);
-        let ran = AtomicUsize::new(0);
-        let (db_ref, pool_ref, ran_ref): (&GkSqliteDb, &GkReadPool, &AtomicUsize) =
-            (&db, &pool, &ran);
-        thread::scope(|scope| {
-            for _ in 0..THREADS {
-                scope.spawn(move || {
-                    // Several in flight from each thread, so spawning threads meet in the pool's seats.
-                    for _ in 0..READS / 4 {
-                        let reads: Vec<_> = (0..4)
-                            .map(|_| {
-                                db_ref.query_row_on(pool_ref, "SELECT id FROM t", (), |r| {
-                                    r.get::<_, i64>(0)
-                                })
-                            })
-                            .collect();
-                        for read in reads {
-                            assert_eq!(block_on(read).unwrap(), 1);
-                            ran_ref.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                });
-            }
-        });
-        assert_eq!(ran.load(Ordering::Relaxed), THREADS * READS);
-    }
-
-    #[test]
-    fn a_database_taken_out_of_its_gkarc_refuses_reads_that_would_outlive_the_call() {
-        let (_dir, db) = open_seeded();
-        let pool = pool(1, 4);
-        // The only handle: the database comes out by value, and no longer lives where its handles pointed.
-        let owned = GkArc::try_unwrap(db).ok().expect("the only handle");
-        let read = block_on(owned.read_on(&pool, |_| Ok(1)));
-        assert!(
-            matches!(read, Err(GkSqliteErrorEnum::InvalidInput(_))),
-            "{read:?}"
-        );
-        let begun = block_on(owned.transaction_async());
-        assert!(
-            matches!(begun, Err(GkSqliteErrorEnum::InvalidInput(_))),
-            "{:?}",
-            begun.err()
-        );
-        // Everything that runs on the calling thread still works, and the database closes as usual.
-        assert_eq!(
-            owned
-                .query_row("SELECT id FROM t", (), |r| r.get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-        drop(owned);
-    }
-
-    #[test]
-    fn a_busy_pool_does_not_block_a_task_that_forbids_blocking() {
-        let (_dir, db) = open_seeded();
-        let pool = pool(1, 2);
-        let release = occupy(&db, &pool);
-        let db_ref: &GkSqliteDb = &db;
-        thread::scope(|scope| {
-            scope.spawn(move || {
-                thread::sleep(Duration::from_millis(50));
-                release.send(()).unwrap();
-            });
-            // The task hands the read over and awaits it: no blocking call, so no panic.
-            let read = block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
-                db_ref.read_on(&pool, |_| Ok(thread_name())).await
-            }));
-            assert!(read.unwrap().starts_with("gk-read-"));
-        });
     }
 }
 
@@ -2101,9 +1784,6 @@ mod pooled_reads {
 #[test]
 fn the_async_api_never_blocks_a_task_that_forbids_it() {
     let (_dir, db) = open_seeded();
-    let pool =
-        adaptif_gatotkaca_sqlite::GkReadPool::new(std::num::NonZeroUsize::new(2).unwrap(), 4)
-            .unwrap();
     let db_ref: &GkSqliteDb = &db;
     let total = block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
         db_ref
@@ -2113,17 +1793,12 @@ fn the_async_api_never_blocks_a_task_that_forbids_it() {
         let mut txn = db_ref.transaction_async().await.unwrap();
         txn.execute("INSERT INTO t VALUES (3)", ()).await.unwrap();
         txn.commit().await.unwrap();
-        let pooled = db_ref
-            .query_row_on(&pool, "SELECT count(*) FROM t", (), |r| r.get::<_, i64>(0))
-            .await
-            .unwrap();
-        let here = db_ref
+        db_ref
             .query_row_async("SELECT sum(id) FROM t", (), |r| r.get::<_, i64>(0))
             .await
-            .unwrap();
-        (pooled, here)
+            .unwrap()
     }));
-    assert_eq!(total, (3, 6));
+    assert_eq!(total, 6);
 }
 
 #[test]

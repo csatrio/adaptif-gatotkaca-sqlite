@@ -21,7 +21,7 @@ use crate::contain::contain;
 use crate::counter::GkCompactStr;
 use crate::erased::erased_closure;
 use crate::refcount::intrusive_refcount;
-use adaptif_gatotkaca_threadpool::{GkArc, GkCount};
+use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::Connection;
 use smallvec::SmallVec;
 use std::{

@@ -23,7 +23,7 @@ use crate::{
     sqlscan::{push_identifier, push_quoted_identifier, push_sql_literal},
     writer::{GkCallerId, GkSqliteMsg, GkTransactionBody},
 };
-use adaptif_gatotkaca_threadpool::GkArc;
+use adaptif_gatotkaca_arc::GkArc;
 use rusqlite::{Connection, InterruptHandle, Row, config::DbConfig};
 use std::time::Duration;
 

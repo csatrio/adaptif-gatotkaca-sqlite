@@ -10,7 +10,7 @@ use crate::{
     queue::DEFAULT_WRITER_QUEUE_CAPACITY,
     thread_options::GkThreadOptions,
 };
-use adaptif_gatotkaca_threadpool::GkArc;
+use adaptif_gatotkaca_arc::GkArc;
 use rusqlite::Connection;
 use std::{fmt, time::Duration};
 

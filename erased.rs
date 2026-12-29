@@ -44,7 +44,7 @@ macro_rules! erased_closure {
 
     ($(#[$meta:meta])* $vis:vis struct $name:ident: Fn($($arg:ident: $ty:ty),*) -> $ret:ty) => {
         erased_closure!(@holder $(#[$meta])* $vis $name ($($arg: $ty),*) -> $ret,
-            {refs: ::adaptif_gatotkaca_threadpool::GkCount});
+            {refs: ::adaptif_gatotkaca_arc::GkCount});
         $crate::refcount::intrusive_refcount!($name);
 
         // SAFETY: the only thing held is an `F`, which `new` requires to be `Send + Sync`.
@@ -53,7 +53,7 @@ macro_rules! erased_closure {
         unsafe impl Sync for $name {}
 
         impl $name {
-            $vis fn new<F>(f: F) -> ::adaptif_gatotkaca_threadpool::GkArc<Self>
+            $vis fn new<F>(f: F) -> ::adaptif_gatotkaca_arc::GkArc<Self>
             where
                 F: Fn($($ty),*) -> $ret + Send + Sync + 'static,
             {
@@ -69,7 +69,7 @@ macro_rules! erased_closure {
                 }
                 erased_closure!(@drop_fn);
                 Self {
-                    refs: ::adaptif_gatotkaca_threadpool::GkCount::new(),
+                    refs: ::adaptif_gatotkaca_arc::GkCount::new(),
                     data: ::std::ptr::NonNull::from(Box::leak(Box::new(f))).cast(),
                     call_fn: call_erased::<F>,
                     drop_fn: drop_erased::<F>,

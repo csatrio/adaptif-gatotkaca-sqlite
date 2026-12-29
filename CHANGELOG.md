@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.0 - the thread pool is no longer a dependency
+
+### Changed (breaking)
+- The crate no longer depends on `adaptif-gatotkaca-threadpool`, only on `adaptif-gatotkaca-threadpool-interface` (the `BlockingExecutor` trait) and `adaptif-gatotkaca-arc` (`GkArc`, `GkCount`, `Intrusive`, re-exported as before).
+- `GkThreadPool` is no longer re-exported. Depend on `adaptif-gatotkaca-threadpool` (0.5 or later) to use it.
+- `GkReadPool` runs on an executor the application passes to `with_pool`. It has no default type parameter any more.
+- Removed: `GkReadPool::new`, `with_options`, `threads` and `builder`, and `GkReadPoolBuilder`, `GkOwnThreads`, `GkGivenPool`. README, "Reads through a pool", shows the thread pool settings `new` used.
+- Dropping a `GkReadPool` no longer waits for any threads.
+- The published package no longer holds the tests.
+
 ## 0.7.0 - correctness fixes: lost transactions, lost writes, rusqlite parity
 
 ### Fixed

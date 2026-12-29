@@ -27,7 +27,7 @@ use crate::{
     sqltext::GkSqlText,
     thread_options::GkThreadOptions,
 };
-use adaptif_gatotkaca_threadpool::{GkArc, GkCount};
+use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use adaptif_gatotkaca_utils::gk_allow_blocking;
 use crossbeam_utils::Backoff;
 use rusqlite::{

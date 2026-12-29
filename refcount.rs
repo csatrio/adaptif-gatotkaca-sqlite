@@ -4,7 +4,7 @@
 // Macro Definition
 // ============================================================================
 
-/// Implements `Intrusive` (from `adaptif-gatotkaca-threadpool`) for a struct with a `refs: GkCount` field, and gives
+/// Implements `Intrusive` (from `adaptif-gatotkaca-arc`) for a struct with a `refs: GkCount` field, and gives
 /// it a private `into_counted`, which moves it to the heap and returns the first `GkArc`. A generic struct names its
 /// parameters first: `intrusive_refcount!(impl[T: Send] Queue<T>)`.
 ///
@@ -13,17 +13,17 @@ macro_rules! intrusive_refcount {
     (impl[$($generics:tt)*] $name:ty) => {
         // SAFETY: `gk_count` returns the inline `refs` field on every call, and no code replaces it through `&self`
         // (`GkCount` has no operation that could).
-        unsafe impl<$($generics)*> ::adaptif_gatotkaca_threadpool::Intrusive for $name {
+        unsafe impl<$($generics)*> ::adaptif_gatotkaca_arc::Intrusive for $name {
             #[inline]
-            fn gk_count(&self) -> &::adaptif_gatotkaca_threadpool::GkCount {
+            fn gk_count(&self) -> &::adaptif_gatotkaca_arc::GkCount {
                 &self.refs
             }
         }
 
         impl<$($generics)*> $name {
             #[inline]
-            fn into_counted(self) -> ::adaptif_gatotkaca_threadpool::GkArc<Self> {
-                ::adaptif_gatotkaca_threadpool::GkArc::new(self)
+            fn into_counted(self) -> ::adaptif_gatotkaca_arc::GkArc<Self> {
+                ::adaptif_gatotkaca_arc::GkArc::new(self)
             }
         }
     };
@@ -42,7 +42,7 @@ pub(crate) use intrusive_refcount;
 // These need no SQLite, so Miri can run them: `cargo +nightly miri test --lib`.
 #[cfg(test)]
 mod tests {
-    use adaptif_gatotkaca_threadpool::{GkArc, GkCount};
+    use adaptif_gatotkaca_arc::{GkArc, GkCount};
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
         thread,
