@@ -3,11 +3,17 @@
 // ============================================================================
 
 use crate::contracts::*;
-use crate::counter::GkCompactStr;
 use crate::helpers::constants;
-use crate::refcount::intrusive_refcount;
+use crate::helpers::refcount::intrusive_refcount;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use std::{fmt, ops::Deref};
+
+// ============================================================================
+// Text Definition
+// ============================================================================
+
+/// Owned text: names, values and SQL.
+pub type GkCompactStr = String;
 
 // ============================================================================
 // Shared SQL String Definition

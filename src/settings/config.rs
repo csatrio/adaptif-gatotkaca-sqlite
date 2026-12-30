@@ -6,9 +6,9 @@ use crate::contracts::*;
 use crate::error;
 use crate::helpers::constants;
 use crate::{
-    contain::contain,
-    erased::erased_closure,
     error::{GkPanicError, GkSqliteErrorEnum},
+    helpers::contain::contain,
+    helpers::erased::erased_closure,
     pragma::{GkLockingMode, GkSqlitePragmas},
     queue::DEFAULT_WRITER_QUEUE_CAPACITY,
     thread_options::GkThreadOptions,
@@ -210,6 +210,10 @@ fn check_idle_transaction_timeout(timeout: Duration) -> Result<(), GkSqliteError
 // Connection Options Definition
 // ============================================================================
 
+/// Statement-cache capacity for the writer and reader connections. rusqlite's default (16) thrashes
+/// as soon as an application has more distinct hot statements than that.
+pub const STATEMENT_CACHE_CAPACITY: usize = 256;
+
 /// Everything needed to open and initialise one connection kind. Built from [`GkSqliteConfig`].
 #[derive(Debug, Clone)]
 pub struct GkConnectionOptions {
@@ -225,7 +229,7 @@ impl GkConnectionInit for GkConnectionOptions {
         // First, so that a pragma which needs a lock waits as long as every later statement does.
         conn.busy_timeout(self.busy_timeout)?;
         self.pragmas.apply(conn)?;
-        conn.set_prepared_statement_cache_capacity(crate::writer::STATEMENT_CACHE_CAPACITY);
+        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         // BRANCH: user hook registered. It is the application's code, and runs on the writer thread for the writer:
         // contained, its panic payload included.
         if let Some(hook) = &self.hook {

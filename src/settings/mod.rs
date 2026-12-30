@@ -2,5 +2,6 @@
 
 pub mod config;
 pub mod pragma;
+pub(crate) mod pragma_values;
 pub mod setup;
 pub mod thread_options;

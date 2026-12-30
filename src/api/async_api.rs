@@ -11,8 +11,8 @@ use crate::helpers::constants;
 use crate::{
     GkPanicError, GkParams, GkSqlText, GkSqliteDb, GkSqliteRowRecord, GkSqliteRows,
     GkSqliteWriteOutcome,
-    contain::contain,
     error::GkSqliteErrorEnum,
+    helpers::contain::contain,
     reader,
     reply::GkReplyReceiver,
     writer::{GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, records_from_conn},

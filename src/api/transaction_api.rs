@@ -12,13 +12,16 @@
 use crate::contracts::*;
 use crate::error;
 use crate::helpers::constants;
+use crate::helpers::{
+    blocking::refuse_if_blocking_forbidden,
+    sql::{begin_sql, savepoint_sql},
+};
 use crate::{
     GkCompactStr, GkParams, GkSqliteDb, GkSqliteRowRecord, GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
     helpers::text::GkDecimal,
-    reply::{self, GkNoUnwind, GkStackReply},
-    sqlscan::push_quoted_identifier,
-    writer::{GkSqliteMsg, GkTransactionBody, begin_sql},
+    reply::{GkNoUnwind, GkStackReply},
+    writer::{GkSqliteMsg, GkTransactionBody},
 };
 use adaptif_gatotkaca_utils::gk_allow_blocking;
 use rusqlite::{DropBehavior, Row, TransactionBehavior};
@@ -271,12 +274,12 @@ impl<'a> GkSavepoint<'a> {
             // `SAVEPOINT` is refused (`TransactionAborted`) until the thread has been told. Ended otherwise, it opens
             // a transaction that its release ends again: the savepoint is then one on its own, as on a connection.
             if nested {
-                db.control(&named(constants::SAVEPOINT_PREFIX, &name))?;
-                db.control(&named(constants::RELEASE_PREFIX, &name))?;
+                db.control(&savepoint_sql(constants::SAVEPOINT_PREFIX, &name))?;
+                db.control(&savepoint_sql(constants::RELEASE_PREFIX, &name))?;
             }
             db.control(constants::SQL_BEGIN_IMMEDIATE)?;
         }
-        if let Err(e) = db.control(&named(constants::SAVEPOINT_PREFIX, &name)) {
+        if let Err(e) = db.control(&savepoint_sql(constants::SAVEPOINT_PREFIX, &name)) {
             if outer {
                 let _ = db.control(constants::ROLLBACK);
             }
@@ -299,7 +302,7 @@ impl<'a> GkSavepoint<'a> {
             return Err(self.gone());
         }
         self.db
-            .control(&named(constants::RELEASE_PREFIX, &self.name))?;
+            .control(&savepoint_sql(constants::RELEASE_PREFIX, &self.name))?;
         // BRANCH: a `COMMIT` that fails (a deferred foreign key) leaves the transaction open with the savepoint
         // released already, where nothing of this guard's could undo it. On a connection the `RELEASE` itself is the
         // commit, fails, and leaves the savepoint to be rolled back: so the whole of this transaction goes, here.
@@ -321,7 +324,7 @@ impl<'a> GkSavepoint<'a> {
         // error: with the savepoint gone (its transaction ended in SQL), what is open now is not this guard's, and
         // stays, as a dropped `Savepoint` leaves it.
         if self.outer {
-            let mut sql = named(constants::ROLLBACK_TO_PREFIX, &self.name);
+            let mut sql = savepoint_sql(constants::ROLLBACK_TO_PREFIX, &self.name);
             sql.push_str(constants::THEN_ROLLBACK);
             return self.db.execute_batch(&sql).map(drop);
         }
@@ -395,7 +398,7 @@ impl<'a> GkSavepointGuard for GkSavepoint<'a> {
 
     fn rollback(&mut self) -> Result<(), GkSqliteErrorEnum> {
         self.db
-            .control(&named(constants::ROLLBACK_TO_PREFIX, &self.name))
+            .control(&savepoint_sql(constants::ROLLBACK_TO_PREFIX, &self.name))
     }
 }
 
@@ -415,14 +418,6 @@ fn no_savepoint(name: &str) -> GkSqliteErrorEnum {
     ))
 }
 
-/// `verb` and the savepoint's name, quoted.
-fn named(verb: &str, name: &str) -> String {
-    let mut sql = String::with_capacity(verb.len() + name.len() + 2);
-    sql.push_str(verb);
-    push_quoted_identifier(&mut sql, name);
-    sql
-}
-
 // ============================================================================
 // Constructors Definition
 // ============================================================================
@@ -437,7 +432,7 @@ impl GkTransactions for GkSqliteDb {
         R: Send + 'static,
     {
         // The result comes back on this stack: the acknowledgement of the transaction already orders the threads.
-        reply::refuse_if_blocking_forbidden(
+        refuse_if_blocking_forbidden(
             constants::CALL_TRANSACTION,
             constants::INSTEAD_TRANSACTION_ASYNC,
         );
@@ -473,7 +468,7 @@ impl GkTransactions for GkSqliteDb {
         behavior: TransactionBehavior,
     ) -> Result<GkTransaction<'_>, GkSqliteErrorEnum> {
         // Before anything is sent: a transaction begun for a caller that panics in the wait would be nobody's to end.
-        reply::refuse_if_blocking_forbidden(
+        refuse_if_blocking_forbidden(
             constants::CALL_TRANSACTION,
             constants::INSTEAD_TRANSACTION_ASYNC,
         );
@@ -492,7 +487,7 @@ impl GkTransactions for GkSqliteDb {
     }
 
     fn savepoint_with_name(&self, name: &str) -> Result<GkSavepoint<'_>, GkSqliteErrorEnum> {
-        reply::refuse_if_blocking_forbidden(
+        refuse_if_blocking_forbidden(
             constants::CALL_SAVEPOINT,
             constants::INSTEAD_TRANSACTION_ASYNC,
         );

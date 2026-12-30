@@ -12,7 +12,7 @@ format-file file:
     @scripts/format_hook.sh "{{ file }}"
 
 # Format check and lint. Writes nothing.
-check: check-contracts check-rust check-shell
+check: check-contracts check-modules check-rust check-shell
 
 # Tests.
 test: test-rust
@@ -42,6 +42,11 @@ each_feature := "--features=" + replace("backup blob collation functions hooks l
 # anywhere else (src/AGENTS.md, "Code rules").
 check-contracts:
     ! grep -rnE '^\s*pub ((const|async|unsafe|extern "[^"]*") )*(fn|trait) ' src --include='*.rs' --exclude-dir=contracts
+
+# No import cycle in `src/`, and every helper in `src/helpers/`. The check's own tests first.
+check-modules:
+    scripts/test_check_modules.py 2>&1 | tail -n 1
+    scripts/check_modules.py
 
 # Clippy with no features, with every feature, and with each feature that gates code here on its own, which catches
 # a feature that needs another it does not turn on.

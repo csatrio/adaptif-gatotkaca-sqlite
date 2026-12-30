@@ -7,14 +7,13 @@
 
 use crate::contracts::*;
 use crate::helpers::constants;
+use crate::helpers::{blocking::refuse_if_blocking_forbidden, sql::replay_sql};
 use crate::{
-    GkCompactStr, GkParams, GkSavepointAction, GkSqlText, GkSqliteDb, GkSqliteRowRecord,
-    GkSqliteRows, GkSqliteWriteOutcome,
+    GkParams, GkSavepointAction, GkSqlText, GkSqliteDb, GkSqliteRowRecord, GkSqliteRows,
+    GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
-    helpers::text::push_int,
-    queue, reader, reply,
+    queue, reader,
     router::{self, is_explicit_transaction_sql},
-    sqlscan::push_quoted_identifier,
     writer::{GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, records_from_conn},
 };
 use rusqlite::{Connection, Row};
@@ -390,23 +389,6 @@ fn with_replay_connection<R>(
     result
 }
 
-/// A `SELECT` that gives bound values back under these column names. The writer returns values, and the caller's
-/// closure wants a `Row`: selecting them makes one.
-fn replay_sql(columns: &[GkCompactStr]) -> String {
-    let mut sql = String::from(constants::SELECT_PREFIX);
-    for (i, name) in columns.iter().enumerate() {
-        if i > 0 {
-            sql.push_str(constants::COMMA_SPACE);
-        }
-        // Written in place: no string per column.
-        sql.push('?');
-        push_int(&mut sql, i + 1);
-        sql.push_str(constants::AS_INFIX);
-        push_quoted_identifier(&mut sql, name);
-    }
-    sql
-}
-
 // ============================================================================
 // Transactions And Sessions Definition
 // ============================================================================
@@ -457,7 +439,7 @@ impl GkSessions for GkSqliteDb {
         behavior: rusqlite::TransactionBehavior,
     ) -> Result<u64, GkSqliteErrorEnum> {
         // Before anything is sent: a session begun for a caller that panics in the wait would be nobody's to end.
-        reply::refuse_if_blocking_forbidden(
+        refuse_if_blocking_forbidden(
             constants::CALL_BEGIN_SESSION,
             constants::INSTEAD_TRANSACTION_ASYNC,
         );

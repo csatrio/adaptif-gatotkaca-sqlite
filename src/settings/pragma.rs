@@ -3,12 +3,16 @@
 // ============================================================================
 
 use crate::contracts::*;
-use crate::counter::GkCompactStr;
 use crate::error;
 use crate::error::GkSqliteErrorEnum;
+use crate::helpers::connection::is_known_pragma;
 use crate::helpers::constants;
+use crate::helpers::sqlscan::{valid_pragma_name, valid_pragma_text};
 use crate::helpers::text::GkDecimal;
-use crate::sqlscan::is_plain_identifier;
+pub use crate::pragma_values::{
+    GkJournalMode, GkLockingMode, GkPragmaValue, GkSynchronous, GkTempStore,
+};
+use crate::sqltext::GkCompactStr;
 use rusqlite::Connection;
 use std::fmt;
 
@@ -56,133 +60,16 @@ impl fmt::Display for GkPragmaError {
 
 impl std::error::Error for GkPragmaError {}
 
-// ============================================================================
-// Typed Values
-// ============================================================================
-
-/// `PRAGMA journal_mode`. Default: `Wal`.
-///
-/// WAL needs a database file: an in-memory database cannot have it, and keeps its journal in memory
-/// ([`Memory`](Self::Memory)), which `GkSqliteDb::open(":memory:")` asks for by itself. A mode SQLite refuses fails the
-/// open with [`GkSqliteErrorEnum::JournalModeRefused`], whose message says why.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum GkJournalMode {
-    /// Write-ahead log (readers and the writer do not block each other). Needs a database file on a filesystem with
-    /// shared memory: not an in-memory database, not a network filesystem.
-    #[default]
-    Wal,
-    /// Rollback journal, deleted after each transaction.
-    Delete,
-    /// Rollback journal, truncated to zero length after each transaction.
-    Truncate,
-    /// Rollback journal, header zeroed after each transaction.
-    Persist,
-    /// Rollback journal kept in memory.
-    Memory,
-    /// No rollback journal (no atomic rollback).
-    Off,
-}
-
-impl GkPragmaKeyword for GkJournalMode {
-    fn as_str(&self) -> &'static str {
-        // BRANCH: one keyword per mode
-        match self {
-            Self::Wal => constants::WAL,
-            Self::Delete => constants::DELETE,
-            Self::Truncate => constants::TRUNCATE,
-            Self::Persist => constants::PERSIST,
-            Self::Memory => constants::MEMORY,
-            Self::Off => constants::OFF,
-        }
+/// A pragma value that does not validate is the caller's invalid input.
+impl From<GkPragmaError> for GkSqliteErrorEnum {
+    fn from(err: GkPragmaError) -> Self {
+        Self::InvalidInput(err.message())
     }
-}
-
-/// `PRAGMA synchronous`. Default: `Full` (SQLite's own default); the writer preset uses `Normal`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum GkSynchronous {
-    /// No fsync (fastest, can corrupt on power loss).
-    Off,
-    /// Fewer fsyncs; safe against corruption in WAL mode.
-    Normal,
-    /// fsync at every commit.
-    #[default]
-    Full,
-    /// `Full` plus an fsync of the directory.
-    Extra,
-}
-
-impl GkPragmaKeyword for GkSynchronous {
-    fn as_str(&self) -> &'static str {
-        // BRANCH: one keyword per level
-        match self {
-            Self::Off => constants::OFF,
-            Self::Normal => constants::NORMAL,
-            Self::Full => constants::FULL,
-            Self::Extra => constants::EXTRA,
-        }
-    }
-}
-
-/// `PRAGMA temp_store`. Default: `Default` (compile-time choice of SQLite).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum GkTempStore {
-    /// Use the compile-time default.
-    #[default]
-    Default,
-    /// Temporary tables and indices in files.
-    File,
-    /// Temporary tables and indices in memory.
-    Memory,
-}
-
-impl GkPragmaKeyword for GkTempStore {
-    fn as_str(&self) -> &'static str {
-        // BRANCH: one keyword per store
-        match self {
-            Self::Default => constants::DEFAULT,
-            Self::File => constants::FILE,
-            Self::Memory => constants::MEMORY,
-        }
-    }
-}
-
-/// `PRAGMA locking_mode`. Default: `Normal`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum GkLockingMode {
-    /// Release locks at the end of each transaction.
-    #[default]
-    Normal,
-    /// Keep locks once taken (other connections are locked out).
-    Exclusive,
-}
-
-impl GkPragmaKeyword for GkLockingMode {
-    fn as_str(&self) -> &'static str {
-        // BRANCH: one keyword per mode
-        match self {
-            Self::Normal => constants::NORMAL,
-            Self::Exclusive => constants::EXCLUSIVE,
-        }
-    }
-}
-
-/// Value of an `extra` pragma. Values cannot be bound in `PRAGMA`, so `Text` is restricted by `validate`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GkPragmaValue {
-    /// An integer, emitted as is.
-    Int(i64),
-    /// A boolean, emitted as `1` / `0`.
-    Bool(bool),
-    /// Text of at most 64 characters from `[A-Za-z0-9_.-]`.
-    Text(GkCompactStr),
 }
 
 // ============================================================================
 // Pragma Set
 // ============================================================================
-
-/// Maximum length of an extra pragma name or text value.
-const MAX_TOKEN_LEN: usize = 64;
 
 /// Pragma names owned by typed fields; an extra with one of these names is `FORBIDDEN`.
 const TYPED_NAMES: [&str; 11] = [
@@ -420,7 +307,7 @@ impl GkPragmaSet for GkSqlitePragmas {
         }
         // BRANCH: check every extra
         for (name, value) in &self.extra {
-            if !valid_name(name) {
+            if !valid_pragma_name(name) {
                 // BRANCH: malformed extra name
                 return Err(GkPragmaError::INVALID_NAME);
             }
@@ -429,7 +316,7 @@ impl GkPragmaSet for GkSqlitePragmas {
                 return Err(GkPragmaError::FORBIDDEN);
             }
             if let GkPragmaValue::Text(text) = value
-                && !valid_text(text)
+                && !valid_pragma_text(text)
             {
                 // BRANCH: unsafe extra text value
                 return Err(GkPragmaError::INVALID_VALUE);
@@ -491,28 +378,4 @@ impl GkPragmaSet for GkSqlitePragmas {
         });
         Ok(out)
     }
-}
-
-/// `[A-Za-z_][A-Za-z0-9_]*`, 1..=64 bytes.
-fn valid_name(name: &str) -> bool {
-    name.len() <= MAX_TOKEN_LEN && is_plain_identifier(name)
-}
-
-/// `[A-Za-z0-9_.-]+`, 1..=64 bytes.
-fn valid_text(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    // BRANCH: length bound and allowed alphabet
-    if bytes.is_empty() || bytes.len() > MAX_TOKEN_LEN {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-'))
-}
-
-/// Whether SQLite knows the pragma `name`. A build without `pragma_list` (`SQLITE_OMIT_INTROSPECTION_PRAGMAS`) cannot
-/// say, and every name passes.
-fn is_known_pragma(conn: &Connection, name: &str) -> bool {
-    let found = conn.query_row(constants::SQL_PRAGMA_EXISTS, [name], |_| Ok(()));
-    !matches!(found, Err(rusqlite::Error::QueryReturnedNoRows))
 }

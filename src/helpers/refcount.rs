@@ -29,7 +29,7 @@ macro_rules! intrusive_refcount {
     };
 
     ($name:ty) => {
-        $crate::refcount::intrusive_refcount!(impl[] $name);
+        $crate::helpers::refcount::intrusive_refcount!(impl[] $name);
     };
 }
 

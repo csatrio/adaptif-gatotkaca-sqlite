@@ -14,8 +14,29 @@
 // ============================================================================
 
 use crate::helpers::constants;
-use crate::sqlscan::utf8;
-use std::fmt::{self, Write};
+use std::{
+    fmt::{self, Write},
+    str::Utf8Error,
+};
+
+// ============================================================================
+// UTF-8 Definition
+// ============================================================================
+
+/// Text shorter than this is checked by the standard library, which is faster there than a SIMD check.
+const SHORT_UTF8: usize = 32;
+
+/// `bytes` as UTF-8: the standard library's check for short text, a SIMD one for longer. On failure, the standard
+/// library's error, which says where.
+#[inline]
+pub(crate) fn utf8(bytes: &[u8]) -> Result<&str, Utf8Error> {
+    if bytes.len() >= SHORT_UTF8
+        && let Ok(text) = simdutf8::basic::from_utf8(bytes)
+    {
+        return Ok(text);
+    }
+    std::str::from_utf8(bytes)
+}
 
 // ============================================================================
 // Decimal Definition
@@ -253,5 +274,16 @@ mod tests {
         push_ascii_lowercase(&mut out, "MyÉ");
         push_int(&mut out, -7);
         assert_eq!(out, "KEY:myÉ-7");
+    }
+
+    #[test]
+    fn utf8_is_checked_at_every_length() {
+        for text in ["", "short", &"long text ".repeat(10), &"é".repeat(40)] {
+            assert_eq!(utf8(text.as_bytes()), Ok(text));
+        }
+        let mut broken = "x".repeat(40).into_bytes();
+        broken[35] = 0xff;
+        assert_eq!(utf8(&broken).unwrap_err().valid_up_to(), 35);
+        assert!(utf8(&[0xff]).is_err());
     }
 }

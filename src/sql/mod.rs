@@ -2,5 +2,5 @@
 
 pub mod counter;
 pub mod router;
-pub(crate) mod sqlscan;
+pub mod rows;
 pub mod sqltext;

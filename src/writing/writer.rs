@@ -2,21 +2,24 @@
 // Import Definition
 // ============================================================================
 
+use crate::caller::GkCallerId;
 use crate::contracts::*;
 use crate::error;
+use crate::helpers::connection::{breaks_a_deferred_key, changes_since, rolls_back};
 use crate::helpers::constants;
+use crate::helpers::refcount::intrusive_refcount;
+use crate::helpers::sql::{begin_sql, savepoint_sql};
 use crate::reader::{GkSlotRegistry, GkThreadSlot};
-use crate::refcount::intrusive_refcount;
 use crate::reply::{GkPooledReply, GkReplyReceiver, GkReplySender, reply_channel};
+use crate::rows::{GkColumnNames, GkSqliteRowRecord, GkSqliteRows};
 use crate::setup::GkSetupList;
 use crate::{
     config::{GkConnectionOptions, GkSpinOptions},
-    contain::contain,
-    counter::{
-        GkCompactStr, GkSqliteCommitCounter, GkSqliteParams, GkSqliteValue, GkSqliteWriteOutcome,
-    },
-    erased::erased_closure,
+    counter::{GkSqliteCommitCounter, GkSqliteParams, GkSqliteWriteOutcome},
     error::{GkPanicError, GkSqliteErrorEnum},
+    helpers::contain::contain,
+    helpers::erased::erased_closure,
+    helpers::sqlscan::skip_blank,
     queue::{GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx, writer_queue},
     router::{
         GkTxnVerb, batch_may_control_transactions, batch_may_create_private_schema,
@@ -26,8 +29,7 @@ use crate::{
         savepoint_named, transaction_verb,
     },
     spin::{WRITER_WINDOW, wait_awake},
-    sqlscan::{push_quoted_identifier, skip_blank},
-    sqltext::GkSqlText,
+    sqltext::{GkCompactStr, GkSqlText},
     thread_options::GkThreadOptions,
 };
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
@@ -39,8 +41,6 @@ use rusqlite::{
 use std::{
     cell::{Cell, UnsafeCell},
     collections::VecDeque,
-    fmt,
-    ops::Deref,
     ptr::NonNull,
     sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
     thread::{JoinHandle, Thread},
@@ -50,18 +50,6 @@ use std::{
 // ============================================================================
 // Control Constants Definition
 // ============================================================================
-
-/// The statement that starts a transaction of `behavior`.
-pub(crate) fn begin_sql(behavior: TransactionBehavior) -> &'static str {
-    match behavior {
-        // `Deferred` too: a transaction that reads and then writes can lose the write lock to another connection in
-        // between, and SQLite answers that `SQLITE_BUSY` without waiting.
-        TransactionBehavior::Deferred => constants::SQL_BEGIN_IMMEDIATE,
-        TransactionBehavior::Exclusive => constants::SQL_BEGIN_EXCLUSIVE,
-        // A future kind starts as the writer's own transactions do.
-        _ => constants::SQL_BEGIN_IMMEDIATE,
-    }
-}
 
 pub const CTL_COMMIT: u32 = 1;
 pub const CTL_SET_AUTOCOMMIT: u32 = 2;
@@ -195,62 +183,6 @@ impl GkBeginTicket {
 // Message & Command Definitions
 // ============================================================================
 
-/// The column names of one result set, shared by its rows as `GkArc<GkColumnNames>`.
-pub struct GkColumnNames {
-    names: Box<[GkCompactStr]>,
-    refs: GkCount,
-}
-
-intrusive_refcount!(GkColumnNames);
-
-impl GkColumns for GkColumnNames {
-    fn new(names: Box<[GkCompactStr]>) -> GkArc<Self> {
-        Self {
-            refs: GkCount::new(),
-            names,
-        }
-        .into_counted()
-    }
-}
-
-impl Deref for GkColumnNames {
-    type Target = [GkCompactStr];
-    #[inline]
-    fn deref(&self) -> &[GkCompactStr] {
-        &self.names
-    }
-}
-
-impl fmt::Debug for GkColumnNames {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.names, f)
-    }
-}
-
-/// What a statement run on the writer through `query_*` gave back: its rows, and, when it wrote (`INSERT ...
-/// RETURNING`), what `execute` would have reported.
-#[derive(Debug, Clone)]
-pub struct GkSqliteRows {
-    /// The write, as an `execute` of it reports it; `None` for a statement that only read.
-    pub write: Option<GkSqliteWriteOutcome>,
-    pub records: Vec<GkSqliteRowRecord>,
-}
-
-#[derive(Clone)]
-pub struct GkSqliteRowRecord {
-    pub values: Vec<GkSqliteValue>,
-    pub column_names: GkArc<GkColumnNames>,
-}
-
-impl fmt::Debug for GkSqliteRowRecord {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct(constants::GK_SQLITE_ROW_RECORD)
-            .field(constants::COLUMN_NAMES, &*self.column_names)
-            .field(constants::VALUES, &self.values)
-            .finish()
-    }
-}
-
 erased_closure!(
     /// A write transaction body run on the writer thread.
     pub struct GkTransactionBody: FnOnce(conn: &mut Connection) -> Result<(), GkSqliteErrorEnum>
@@ -283,36 +215,6 @@ type GkPendingSession = (
     &'static str,
     Option<GkArc<GkBeginTicket>>,
 );
-
-/// Identifies the thread a message comes from. A transaction opened with `BEGIN` or `SAVEPOINT` belongs to it, as it
-/// would to a connection of its own.
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GkCallerId(u64);
-
-impl GkCallerId {
-    /// No thread: work that comes from no caller. It never holds a transaction.
-    pub(crate) const NOBODY: Self = Self(0);
-
-    /// The number.
-    pub(crate) const fn raw(self) -> u64 {
-        self.0
-    }
-}
-
-impl GkCaller for GkCallerId {
-    fn current() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        thread_local! {
-            static ID: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
-        }
-        // A thread whose locals are gone gets a one-off id: it cannot hold a transaction across calls.
-        Self(
-            ID.try_with(|id| *id)
-                .unwrap_or_else(|_| NEXT.fetch_add(1, Ordering::Relaxed)),
-        )
-    }
-}
 
 /// Who holds the writer while a transaction is open.
 #[derive(Clone, Copy)]
@@ -974,7 +876,7 @@ impl GkSqliteWriterHandle {
     pub(crate) fn holds_transaction(&self) -> bool {
         // Most of the time nobody does, and the thread's id need not be looked up.
         let holder = self.flags.holder.load(Ordering::Acquire);
-        holder != 0 && holder == GkCallerId::current().0
+        holder != 0 && holder == GkCallerId::current().raw()
     }
 }
 
@@ -1053,10 +955,6 @@ impl Drop for GkSqliteWriterHandle {
         let _ = self.shutdown();
     }
 }
-
-/// Statement-cache capacity for the writer and reader connections. rusqlite's default (16) thrashes
-/// as soon as an application has more distinct hot statements than that.
-pub const STATEMENT_CACHE_CAPACITY: usize = 256;
 
 /// Runs a parameterless statement through the prepared-statement cache, so the control statements the
 /// writer issues for every write (`SAVEPOINT`, `RELEASE`, `COMMIT`, ...) are parsed once, not per call.
@@ -1977,7 +1875,7 @@ impl GkWriter {
         self.lease = holder.map(|holder| (holder, Instant::now()));
         let (caller, slot) = match holder {
             // SAFETY: the writer thread: the one that unlinks slots.
-            Some(GkHolder::Caller(id)) => (id.0, unsafe { self.slots.find(id.raw()) }),
+            Some(GkHolder::Caller(id)) => (id.raw(), unsafe { self.slots.find(id.raw()) }),
             _ => (0, None),
         };
         self.lease_slot = slot;
@@ -2471,19 +2369,6 @@ fn no_transaction(verb: GkTxnVerb) -> GkSqliteErrorEnum {
     ))
 }
 
-/// Whether a `COMMIT` that left no transaction behind failed before it committed: the errors SQLite rolls back on. Any
-/// other may be a `wal_hook`'s, which runs after the commit.
-fn rolls_back(error: &rusqlite::Error) -> bool {
-    matches!(error, rusqlite::Error::SqliteFailure(failure, _)
-    if failure.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_COMMITHOOK
-        || matches!(
-            failure.code,
-            rusqlite::ErrorCode::DiskFull
-                | rusqlite::ErrorCode::SystemIoFailure
-                | rusqlite::ErrorCode::OutOfMemory
-        ))
-}
-
 /// The error of a write that was lost with its transaction: SQLite's code, and no message of its own, so that failing
 /// a whole batch allocates nothing. It reads as SQLite's text for the code (`abort due to ROLLBACK`, `database is
 /// locked`). A failed `COMMIT` gives each write its message too.
@@ -2493,17 +2378,6 @@ fn write_failure(code: i32) -> GkSqliteErrorEnum {
         rusqlite::ffi::Error::new(code),
         None,
     ))
-}
-
-/// The rows the connection's last `INSERT`, `UPDATE` or `DELETE` changed, as rusqlite's `changes`, if it ran since the
-/// connection's total was `before`; 0 otherwise. The last one may be another caller's, from a batch or an earlier
-/// write: a closure or statement that changed nothing reports 0, not that.
-#[inline]
-fn changes_since(conn: &Connection, before: u64) -> usize {
-    if conn.total_changes() == before {
-        return 0;
-    }
-    usize::try_from(conn.changes()).unwrap_or(usize::MAX)
 }
 
 /// What the writer thread starts from, besides its queue and seat.
@@ -2894,15 +2768,6 @@ fn close_empty_seat(seat: &GkWriterSeat) {
     contain(|| unsafe { seat.close() });
 }
 
-/// `verb` (`SAVEPOINT `, `ROLLBACK TO `, `RELEASE `) with the savepoint's name quoted. One allocation, sized up front;
-/// the name's quotes are doubled as they are copied.
-fn savepoint_sql(verb: &str, name: &str) -> String {
-    let mut sql = String::with_capacity(verb.len() + name.len() + 2);
-    sql.push_str(verb);
-    push_quoted_identifier(&mut sql, name);
-    sql
-}
-
 /// Transaction control inside a command would end the transaction wrapped around it.
 #[inline]
 fn refuse_transaction_control(sql: &str) -> Result<(), GkSqliteErrorEnum> {
@@ -3014,24 +2879,6 @@ fn execute_write_command(
             Ok((total_rows, conn.last_insert_rowid()))
         }
     }
-}
-
-/// Whether the open transaction has a foreign key constraint outstanding: a deferred one that a `COMMIT` now would
-/// refuse.
-fn breaks_a_deferred_key(conn: &Connection) -> bool {
-    let (mut current, mut highest) = (0, 0);
-    // SAFETY: the handle is the open connection's, used on the thread that owns it, and the two integers outlive
-    // the call, which writes nothing else.
-    let code = unsafe {
-        rusqlite::ffi::sqlite3_db_status(
-            conn.handle(),
-            rusqlite::ffi::SQLITE_DBSTATUS_DEFERRED_FKS,
-            &mut current,
-            &mut highest,
-            0,
-        )
-    };
-    code == rusqlite::ffi::SQLITE_OK && current != 0
 }
 
 /// Whether a statement that has just finished, with this transaction verb, left something committed.

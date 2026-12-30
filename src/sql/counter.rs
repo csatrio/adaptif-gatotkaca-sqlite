@@ -2,11 +2,15 @@
 // Import Definition
 // ============================================================================
 
-pub type GkCompactStr = String;
 use crate::contracts::*;
 use crate::error;
-use crate::helpers::constants;
-use crate::refcount::intrusive_refcount;
+use crate::helpers::refcount::intrusive_refcount;
+use crate::helpers::{
+    constants,
+    sqlscan::push_quoted,
+    text::{push_hex, push_int, push_real, utf8},
+};
+use crate::sqltext::GkCompactStr;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, Null, ToSql, Value, ValueRef};
 use rusqlite::{Connection, ParamsFromIter, Statement, params_from_iter};
@@ -49,8 +53,7 @@ impl FromSql for GkSqliteValue {
             ValueRef::Integer(i) => Ok(Self::Integer(i)),
             ValueRef::Real(f) => Ok(Self::Real(f)),
             ValueRef::Text(s) => {
-                let s_str =
-                    crate::sqlscan::utf8(s).map_err(|e| FromSqlError::Other(Box::new(e)))?;
+                let s_str = utf8(s).map_err(|e| FromSqlError::Other(Box::new(e)))?;
                 Ok(Self::Text(s_str.to_owned()))
             }
             ValueRef::Blob(b) => Ok(Self::Blob(b.to_vec())),
@@ -196,6 +199,27 @@ fn read_back(scratch: &Connection, value: &impl ToSql) -> rusqlite::Result<GkSql
         )));
     }
     Ok(GkSqliteValue::column_result(row.get_ref(0)?)?)
+}
+
+impl GkSqliteValue {
+    /// Appends the value as an SQL literal: `NULL`, a number, a string in single quotes with each `'` doubled, or a blob
+    /// as `X'..'`. `Err` for a real that is not finite, which SQL cannot write.
+    pub(crate) fn push_literal(&self, out: &mut String) -> Result<(), &'static str> {
+        match self {
+            Self::Null => out.push_str(constants::NULL),
+            Self::Integer(i) => push_int(out, *i),
+            Self::Real(f) if f.is_finite() => push_real(out, *f),
+            Self::Real(_) => return Err(error::REAL_NOT_FINITE),
+            Self::Text(text) => push_quoted(out, text, '\''),
+            Self::Blob(bytes) => {
+                out.reserve(bytes.len() * 2 + 3);
+                out.push_str(constants::BLOB_LITERAL_START);
+                push_hex(out, bytes);
+                out.push('\'');
+            }
+        }
+        Ok(())
+    }
 }
 
 impl GkFromToSql for GkSqliteValue {
@@ -641,5 +665,35 @@ impl GkCommitCounter for GkSqliteCommitCounter {
     #[inline(always)]
     fn store(&self, val: u64, ordering: Ordering) {
         self.value.store(val, ordering);
+    }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literals_are_written_as_sql_reads_them() {
+        let mut out = String::new();
+        for value in [
+            GkSqliteValue::Null,
+            GkSqliteValue::Integer(-3),
+            GkSqliteValue::Real(1.5),
+            GkSqliteValue::from("it's"),
+            GkSqliteValue::from(vec![0xab_u8, 1]),
+        ] {
+            value.push_literal(&mut out).unwrap();
+            out.push(' ');
+        }
+        assert_eq!(out, "NULL -3 1.5 'it''s' X'AB01' ");
+        assert!(
+            GkSqliteValue::Real(f64::NAN)
+                .push_literal(&mut out)
+                .is_err()
+        );
     }
 }

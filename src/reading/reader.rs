@@ -9,7 +9,8 @@ use crate::counter::GkSqliteParams;
 use crate::error;
 use crate::error::{GkPanicError, GkSqliteErrorEnum};
 use crate::helpers::constants;
-use crate::refcount::intrusive_refcount;
+use crate::helpers::refcount::intrusive_refcount;
+use crate::helpers::{connection::keep_from_writing, path::read_only_uri};
 use crate::setup::GkSetupList;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::{Connection, OpenFlags, Params, Row, Rows};
@@ -704,17 +705,6 @@ fn open_reader_connection(
     Ok(conn)
 }
 
-/// `query_only` on a reader that was opened able to write (see `open_reader_connection`); nothing for one opened
-/// read-only. Asked again after anything of the application's ran on the connection (its pragmas, its hook, a
-/// registration), which may have turned it off.
-fn keep_from_writing(conn: &Connection) -> rusqlite::Result<()> {
-    // `Err`: no such database, which cannot be: taken for read-only, where there is nothing to do.
-    if conn.is_readonly(constants::MAIN).unwrap_or(true) {
-        return Ok(());
-    }
-    conn.execute_batch(constants::SQL_QUERY_ONLY_ON)
-}
-
 /// Whether the database keeps a rollback journal in a file (`DELETE`, `TRUNCATE`, `PERSIST`). An answer that cannot be
 /// had counts as yes: it is refused by the very race this is asked for.
 fn journal_is_a_file(conn: &Connection, options: &GkConnectionOptions) -> bool {
@@ -731,49 +721,6 @@ fn journal_is_a_file(conn: &Connection, options: &GkConnectionOptions) -> bool {
             constants::WAL_LOWER | constants::MEMORY_LOWER | constants::OFF_LOWER
         )
     })
-}
-
-/// `path` for a connection that only reads. A URI's `mode=rw` or `mode=rwc` asks for more than a read-only connection
-/// may have, and SQLite refuses to open it (`access mode not allowed`): the reader asks for `mode=ro`.
-fn read_only_uri(path: &str) -> std::borrow::Cow<'_, str> {
-    use std::borrow::Cow;
-    let Some((before, rest)) = path
-        .strip_prefix(constants::URI_FILE_PREFIX)
-        .and_then(|_| path.split_once('?'))
-    else {
-        return Cow::Borrowed(path);
-    };
-    let (query, fragment) = match rest.split_once('#') {
-        Some((query, fragment)) => (query, Some(fragment)),
-        None => (rest, None),
-    };
-    let writes = |param: &str| {
-        let (key, value) = param.split_once('=').unwrap_or((param, ""));
-        crate::percent_decode(key).as_deref() == Some(constants::MODE)
-            && matches!(
-                crate::percent_decode(value).as_deref(),
-                Some(constants::RW | constants::RWC)
-            )
-    };
-    // BRANCH: nothing to change (the usual case: no copy)
-    if !query.split('&').any(writes) {
-        return Cow::Borrowed(path);
-    }
-    let mut uri = String::with_capacity(path.len());
-    uri.push_str(before);
-    for (i, param) in query.split('&').enumerate() {
-        uri.push(if i == 0 { '?' } else { '&' });
-        uri.push_str(if writes(param) {
-            constants::URI_READ_ONLY
-        } else {
-            param
-        });
-    }
-    if let Some(fragment) = fragment {
-        uri.push('#');
-        uri.push_str(fragment);
-    }
-    Cow::Owned(uri)
 }
 
 // ============================================================================

@@ -18,6 +18,7 @@
 // ============================================================================
 
 use crate::async_api::statement_args;
+use crate::caller::GkCallerId;
 use crate::contracts::*;
 use crate::error;
 use crate::helpers::constants;
@@ -29,8 +30,7 @@ use crate::{
     reply::GkReplyReceiver,
     sync_api::inserted_rowid,
     writer::{
-        GkBeginTicket, GkCallerId, GkInternalMsg, GkSqliteMsg, GkSqliteReadCommand,
-        GkSqliteWriteCommand,
+        GkBeginTicket, GkInternalMsg, GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand,
     },
 };
 use adaptif_gatotkaca_arc::GkArc;

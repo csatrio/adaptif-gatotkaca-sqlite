@@ -79,6 +79,8 @@ impl<V> Default for FastU64Map<V> {
 }
 
 impl<V> GkU64Map<V> for FastU64Map<V> {
+    type Inner = HashMap<u64, V, GkBuildU64Hasher>;
+
     #[inline(always)]
     fn new() -> Self {
         Self(HashMap::with_hasher(GkBuildU64Hasher::default()))

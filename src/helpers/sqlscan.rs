@@ -1,25 +1,19 @@
 //! Byte-level helpers for the string work on the read and write paths: skipping blanks and comments, reading a word or
-//! a name, finding whole words, checking UTF-8 and quoting identifiers.
+//! a name, finding whole words, and quoting text and identifiers.
 //!
-//! Each works on bytes, never decodes `char`s, and hands the long searches to SIMD code: `memchr` for bytes and words,
-//! `simdutf8` for UTF-8. Short text, where starting a SIMD search costs more than it saves, is done byte by byte.
+//! Each works on bytes, never decodes `char`s, and hands the long searches to SIMD code: `memchr` for bytes and words. Short text, where starting a SIMD search costs more than it saves, is done byte by byte.
 //! (Measured: a whole-word search runs about 4 times as fast as a `char`-based one at 100 bytes, 8 times at 1 KB.)
 
 // ============================================================================
 // Import Definition
 // ============================================================================
 
-use crate::error;
 use crate::helpers::constants;
-use crate::{
-    GkSqliteValue,
-    helpers::text::{push_hex, push_int, push_real},
-};
 use memchr::{
     memchr,
     memmem::{self, Finder},
 };
-use std::{cell::RefCell, str::Utf8Error, thread::LocalKey};
+use std::{cell::RefCell, thread::LocalKey};
 
 // ============================================================================
 // Bytes Definition
@@ -137,12 +131,12 @@ pub(crate) struct GkSqlWords {
 /// Defines a [`GkSqlWords`]: `sql_words!(NAME = ["word", ...]);`, the words in lowercase.
 macro_rules! sql_words {
     ($vis:vis $name:ident = [$($word:expr),+ $(,)?]) => {
-        $vis static $name: $crate::sqlscan::GkSqlWords = {
+        $vis static $name: $crate::helpers::sqlscan::GkSqlWords = {
             const WORDS: &[&str] = &[$($word),+];
             ::std::thread_local! {
-                static FINDERS: Box<[::memchr::memmem::Finder<'static>]> = $crate::sqlscan::finders(WORDS);
+                static FINDERS: Box<[::memchr::memmem::Finder<'static>]> = $crate::helpers::sqlscan::finders(WORDS);
             }
-            $crate::sqlscan::GkSqlWords::new(WORDS, &FINDERS)
+            $crate::helpers::sqlscan::GkSqlWords::new(WORDS, &FINDERS)
         };
     };
 }
@@ -265,30 +259,11 @@ fn is_whole_word(text: &[u8], start: usize, end: usize) -> bool {
 }
 
 // ============================================================================
-// UTF-8 Definition
-// ============================================================================
-
-/// Text shorter than this is checked by the standard library, which is faster there than a SIMD check.
-const SHORT_UTF8: usize = 32;
-
-/// `bytes` as UTF-8: the standard library's check for short text, a SIMD one for longer. On failure, the standard
-/// library's error, which says where.
-#[inline]
-pub(crate) fn utf8(bytes: &[u8]) -> Result<&str, Utf8Error> {
-    if bytes.len() >= SHORT_UTF8
-        && let Ok(text) = simdutf8::basic::from_utf8(bytes)
-    {
-        return Ok(text);
-    }
-    std::str::from_utf8(bytes)
-}
-
-// ============================================================================
 // Quoting Definition
 // ============================================================================
 
 /// Appends `text` between two of `quote`, with each one inside it doubled. `quote` is ASCII.
-fn push_quoted(out: &mut String, text: &str, quote: char) {
+pub(crate) fn push_quoted(out: &mut String, text: &str, quote: char) {
     out.reserve(text.len() + 2);
     out.push(quote);
     let mut rest = text;
@@ -325,26 +300,45 @@ pub(crate) fn push_identifier(out: &mut String, name: &str) {
     }
 }
 
-/// Appends `value` as an SQL literal: `NULL`, a number, a string in single quotes with each `'` doubled, or a blob as
-/// `X'..'`. `Err` for a real that is not finite, which SQL cannot write.
-pub(crate) fn push_sql_literal(
-    out: &mut String,
-    value: &GkSqliteValue,
-) -> Result<(), &'static str> {
-    match value {
-        GkSqliteValue::Null => out.push_str(constants::NULL),
-        GkSqliteValue::Integer(i) => push_int(out, *i),
-        GkSqliteValue::Real(f) if f.is_finite() => push_real(out, *f),
-        GkSqliteValue::Real(_) => return Err(error::REAL_NOT_FINITE),
-        GkSqliteValue::Text(text) => push_quoted(out, text, '\''),
-        GkSqliteValue::Blob(bytes) => {
-            out.reserve(bytes.len() * 2 + 3);
-            out.push_str(constants::BLOB_LITERAL_START);
-            push_hex(out, bytes);
-            out.push('\'');
-        }
+// ============================================================================
+// Pragma Text Definition
+// ============================================================================
+
+/// Maximum length of an extra pragma name or text value.
+const MAX_TOKEN_LEN: usize = 64;
+
+/// `[A-Za-z_][A-Za-z0-9_]*`, 1..=64 bytes.
+pub(crate) fn valid_pragma_name(name: &str) -> bool {
+    name.len() <= MAX_TOKEN_LEN && is_plain_identifier(name)
+}
+
+/// `[A-Za-z0-9_.-]+`, 1..=64 bytes.
+pub(crate) fn valid_pragma_text(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    // BRANCH: length bound and allowed alphabet
+    if bytes.is_empty() || bytes.len() > MAX_TOKEN_LEN {
+        return false;
     }
-    Ok(())
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-'))
+}
+
+/// `EXPLAIN [QUERY PLAN] PRAGMA ...`: preparing it prepares the PRAGMA, which may apply it.
+pub(crate) fn explains_a_pragma(sql: &str) -> bool {
+    let (word, rest) = split_word(skip_blank(sql, true));
+    if !word.eq_ignore_ascii_case(constants::EXPLAIN) {
+        return false;
+    }
+    let (mut word, rest) = split_word(skip_blank(rest, false));
+    if word.eq_ignore_ascii_case(constants::QUERY) {
+        let (plan, after) = split_word(skip_blank(rest, false));
+        if !plan.eq_ignore_ascii_case(constants::PLAN) {
+            return false;
+        }
+        word = split_word(skip_blank(after, false)).0;
+    }
+    word.eq_ignore_ascii_case(constants::PRAGMA)
 }
 
 // ============================================================================
@@ -395,43 +389,19 @@ mod tests {
     }
 
     #[test]
-    fn utf8_is_checked_at_every_length() {
-        for text in ["", "short", &"long text ".repeat(10), &"é".repeat(40)] {
-            assert_eq!(utf8(text.as_bytes()), Ok(text));
-        }
-        let mut broken = "x".repeat(40).into_bytes();
-        broken[35] = 0xff;
-        assert_eq!(utf8(&broken).unwrap_err().valid_up_to(), 35);
-        assert!(utf8(&[0xff]).is_err());
-    }
-
-    #[test]
-    fn literals_and_identifiers_are_written_as_sql_reads_them() {
-        let mut out = String::new();
-        for value in [
-            GkSqliteValue::Null,
-            GkSqliteValue::Integer(-3),
-            GkSqliteValue::Real(1.5),
-            GkSqliteValue::from("it's"),
-            GkSqliteValue::from(vec![0xab_u8, 1]),
-        ] {
-            push_sql_literal(&mut out, &value).unwrap();
-            out.push(' ');
-        }
-        assert_eq!(out, "NULL -3 1.5 'it''s' X'AB01' ");
-        assert!(push_sql_literal(&mut out, &GkSqliteValue::Real(f64::NAN)).is_err());
-        let mut name = String::new();
-        push_identifier(&mut name, "journal_mode");
-        name.push('.');
-        push_identifier(&mut name, "2nd db");
-        assert_eq!(name, r#"journal_mode."2nd db""#);
-    }
-
-    #[test]
     fn an_identifier_has_its_quotes_doubled() {
         let mut out = String::new();
         push_quoted_identifier(&mut out, r#"say "hi""#);
         push_quoted_identifier(&mut out, "plain");
         assert_eq!(out, r#""say ""hi""""plain""#);
+    }
+
+    #[test]
+    fn identifiers_are_quoted_only_where_they_must_be() {
+        let mut name = String::new();
+        push_identifier(&mut name, "journal_mode");
+        name.push('.');
+        push_identifier(&mut name, "2nd db");
+        assert_eq!(name, r#"journal_mode."2nd db""#);
     }
 }

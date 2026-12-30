@@ -5,9 +5,11 @@
 use crate::contracts::*;
 use crate::helpers::constants;
 use crate::{
-    counter::GkCompactStr,
     error::GkSqliteErrorEnum,
-    sqlscan::{calls_function, skip_blank, split_name, split_word, sql_words},
+    helpers::sqlscan::{
+        calls_function, explains_a_pragma, skip_blank, split_name, split_word, sql_words,
+    },
+    sqltext::GkCompactStr,
 };
 use foldhash::fast::RandomState;
 use rusqlite::{Batch, Connection, fallible_iterator::FallibleIterator};
@@ -411,23 +413,6 @@ pub(crate) fn belongs_to_writer(sql: &str) -> bool {
         // Transaction control, CREATE, DROP, REINDEX, ATTACH, DETACH and VACUUM.
         _ => true,
     }
-}
-
-/// `EXPLAIN [QUERY PLAN] PRAGMA ...`: preparing it prepares the PRAGMA, which may apply it.
-fn explains_a_pragma(sql: &str) -> bool {
-    let (word, rest) = split_word(skip_blank(sql, true));
-    if !word.eq_ignore_ascii_case(constants::EXPLAIN) {
-        return false;
-    }
-    let (mut word, rest) = split_word(skip_blank(rest, false));
-    if word.eq_ignore_ascii_case(constants::QUERY) {
-        let (plan, after) = split_word(skip_blank(rest, false));
-        if !plan.eq_ignore_ascii_case(constants::PLAN) {
-            return false;
-        }
-        word = split_word(skip_blank(after, false)).0;
-    }
-    word.eq_ignore_ascii_case(constants::PRAGMA)
 }
 
 /// Whether the statement calls a function that reports on the connection running it. The word search rules most

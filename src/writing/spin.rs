@@ -12,6 +12,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::helpers::blocking::cpus;
 use adaptif_gatotkaca_utils::Backoff;
 use std::{
     cell::Cell,
@@ -126,20 +127,6 @@ fn with_pause<R>(
 // ============================================================================
 // Waiting Definition
 // ============================================================================
-
-/// The CPUs this process may use. Asked of the system once.
-fn cpus() -> u32 {
-    /// 0: not asked yet.
-    static CPUS: AtomicU32 = AtomicU32::new(0);
-    let known = CPUS.load(Ordering::Relaxed);
-    if known != 0 {
-        return known;
-    }
-    let asked =
-        thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX));
-    CPUS.store(asked, Ordering::Relaxed);
-    asked
-}
 
 /// Looks for a value until `window` has passed. `None`: nothing came, and the thread should now sleep.
 pub(crate) fn wait_awake<T>(window: Duration, mut look: impl FnMut() -> Option<T>) -> Option<T> {

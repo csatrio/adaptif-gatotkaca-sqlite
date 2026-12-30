@@ -17,11 +17,11 @@
 // ============================================================================
 
 use crate::GkConnectionRole;
-use crate::contain::contain;
-use crate::counter::GkCompactStr;
-use crate::erased::erased_closure;
 use crate::error;
-use crate::refcount::intrusive_refcount;
+use crate::helpers::contain::contain;
+use crate::helpers::erased::erased_closure;
+use crate::helpers::refcount::intrusive_refcount;
+use crate::sqltext::GkCompactStr;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::Connection;
 use std::{

@@ -59,9 +59,10 @@
 use crate::SqliteFastU64Map;
 use crate::contracts::*;
 use crate::error;
+use crate::helpers::channel::{send_end_marker, send_slot};
 use crate::helpers::constants;
+use crate::helpers::refcount::intrusive_refcount;
 use crate::helpers::text::{GkDecimal, write_all};
-use crate::refcount::intrusive_refcount;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use adaptif_gatotkaca_utils::{
     GkReceiver, GkSender, GkTreiberChannel, GkTreiberChannelConfig, GkTreiberChannelError,
@@ -287,12 +288,6 @@ impl<T: 'static> Drop for GkLateSender<'_, T> {
     }
 }
 
-fn send_end_marker<T: Send>(closer: &mut GkSender<Option<T>>) {
-    // Everything the handles sent happens before this send, so the receiver that gets the marker sees it all.
-    // `Err`: the receiver is gone, so there is nobody to tell.
-    let _ = closer.send(None);
-}
-
 // ============================================================================
 // Thread-Local Senders
 // ============================================================================
@@ -451,17 +446,6 @@ pub(crate) fn sweep_thread_senders() {
         }
     });
     drop(dead);
-}
-
-/// Sends the value in `slot`. When the receiver is gone, the value is back in `slot`.
-#[inline(always)]
-fn send_slot<T: Send + 'static>(sender: &mut GkSender<Option<T>>, slot: &mut Option<T>) {
-    // BRANCH: the receiver is gone, take the value back
-    if let Some(value) = slot.take()
-        && let Err(back) = sender.send(Some(value))
-    {
-        *slot = back;
-    }
 }
 
 /// First send of this thread to this queue: create the sender, send. `false` when no sender could be created.

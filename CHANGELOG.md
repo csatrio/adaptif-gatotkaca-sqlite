@@ -12,6 +12,7 @@
   - Methods that were `const fn` (`GkSqlitePragmas::with_*`, `GkMemoryBudget::new`, the errors' `code` and `message`, the pragma keywords' `as_str`) can no longer be called in a constant: a trait cannot have them. Build those values with their public fields.
   - `GkReadPool::with_pool` takes an executor that is `'static`, which reading through it needed already.
   - `queue::sweep_thread_senders` and `setup::GkConnectionSetup` are no longer public: only the crate had a use for them.
+- A few types have another module path; at the crate's root they are where they were. `GkCallerId` is in `caller` (was `writer`), `GkSqliteRows`, `GkSqliteRowRecord` and `GkColumnNames` in `rows` (was `writer`), `STATEMENT_CACHE_CAPACITY` in `config` (was `writer`), and `GkCompactStr` in `sqltext` (was `counter`).
 - `GkReplyError` has `code()`, as the other errors do.
 
 ### Changed

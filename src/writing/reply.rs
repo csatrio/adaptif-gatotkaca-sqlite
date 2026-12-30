@@ -8,18 +8,19 @@
 // Import Definition
 // ============================================================================
 
-use crate::contain::contain;
 use crate::contracts::*;
 use crate::error;
+use crate::helpers::blocking::{blocking_forbidden, with_waiter};
 use crate::helpers::constants;
+use crate::helpers::contain::contain;
 use crate::spin::wait_for_reply;
 use crate::{GkSqliteErrorEnum, GkSqliteRowRecord, GkSqliteRows, GkSqliteWriteOutcome};
 use adaptif_gatotkaca_utils::{
-    GkOneshotPool, GkOneshotReceiver, GkOneshotSender, GkTaskThreadWaiter, GkTreiberChannelError,
-    GkTreiberPoolConfig, gk_blocking_forbidden, gk_oneshot,
+    GkOneshotPool, GkOneshotReceiver, GkOneshotSender, GkTreiberChannelError, GkTreiberPoolConfig,
+    gk_blocking_forbidden, gk_oneshot,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     error::Error,
     fmt,
     future::Future,
@@ -181,41 +182,6 @@ impl<T> Future for GkReplyReceiver<T> {
             .poll(cx)
             .map_err(GkReplyError::from)
     }
-}
-
-/// Panics, as [`blocking_forbidden`] does, if the calling task forbids blocking. For a call that holds a [`GkNoUnwind`]
-/// over its wait: it must refuse here, before it lends anything, since a panic in the wait would abort the process.
-pub(crate) fn refuse_if_blocking_forbidden(call: &'static str, instead: &'static str) {
-    if gk_blocking_forbidden() {
-        blocking_forbidden(call, instead);
-    }
-}
-
-/// Panics as `adaptif-gatotkaca-utils`' own blocking calls do inside a task wrapped by `gk_forbid_blocking`.
-#[cold]
-#[inline(never)]
-pub(crate) fn blocking_forbidden(call: &'static str, instead: &'static str) -> ! {
-    panic!(
-        "{call} would block this thread inside a task wrapped by gk_forbid_blocking: every other task of the thread \
-         would wait with it. Use {instead}; or, where blocking is meant, run the call inside gk_allow_blocking."
-    );
-}
-
-/// Runs `f` with this thread's waiter. Creating a waiter allocates, so each thread keeps one; a thread whose
-/// locals are already destroyed gets a fresh one.
-fn with_waiter<R>(f: impl FnOnce(&mut GkTaskThreadWaiter) -> R) -> R {
-    thread_local! {
-        static WAITER: Cell<Option<GkTaskThreadWaiter>> = const { Cell::new(None) };
-    }
-    let mut waiter = WAITER
-        .try_with(Cell::take)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let result = f(&mut waiter);
-    // `Err`: the thread is exiting and has no locals left to keep the waiter in.
-    let _ = WAITER.try_with(|cell| cell.set(Some(waiter)));
-    result
 }
 
 // ============================================================================

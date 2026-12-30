@@ -45,7 +45,7 @@ macro_rules! erased_closure {
     ($(#[$meta:meta])* $vis:vis struct $name:ident: Fn($($arg:ident: $ty:ty),*) -> $ret:ty) => {
         erased_closure!(@holder $(#[$meta])* $vis $name ($($arg: $ty),*) -> $ret,
             {refs: ::adaptif_gatotkaca_arc::GkCount});
-        $crate::refcount::intrusive_refcount!($name);
+        $crate::helpers::refcount::intrusive_refcount!($name);
 
         // SAFETY: the only thing held is an `F`, which `new` requires to be `Send + Sync`.
         unsafe impl Send for $name {}

@@ -3,10 +3,10 @@
 // ============================================================================
 
 use crate::contracts::*;
-use crate::counter::GkCompactStr;
 use crate::helpers::constants;
 use crate::helpers::text::write_all;
-use crate::pragma::{GkJournalMode, GkPragmaError};
+use crate::pragma_values::GkJournalMode;
+use crate::sqltext::GkCompactStr;
 use std::fmt;
 
 // ============================================================================
@@ -344,13 +344,6 @@ impl std::error::Error for GkSqliteErrorEnum {
             Self::WriterSpawn(err) => Some(err),
             _ => None,
         }
-    }
-}
-
-/// A pragma value that does not validate is the caller's invalid input.
-impl From<GkPragmaError> for GkSqliteErrorEnum {
-    fn from(err: GkPragmaError) -> Self {
-        Self::InvalidInput(err.message())
     }
 }
 

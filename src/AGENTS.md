@@ -30,7 +30,7 @@ implementations are in the folders below. `mod.rs` re-exports every trait, and `
 `settings/`: what a database is opened with, and what is set on its connections afterwards.
 
 - `config.rs`: the builder, presets and `GkSqliteConfig`.
-- `pragma.rs`: typed, validated pragmas.
+- `pragma.rs`: typed, validated pragmas; `pragma_values.rs`: the values they can have, apart because errors name them.
 - `setup.rs`: the lock-free list of run-time registrations each reader applies before its next use. A keyed
   registration replaces the older one of its key; only the writer thread changes the list.
 - `thread_options.rs`: `GkThreadOptions` (name prefix, stack size), for the writer thread.
@@ -38,6 +38,7 @@ implementations are in the folders below. `mod.rs` re-exports every trait, and `
 `writing/`: the way of a write.
 
 - `writer.rs`: the writer thread.
+- `caller.rs`: `GkCallerId`, who a message comes from.
 - `queue.rs`: the writer queue (the Treiber channel).
 - `reply.rs`: the reply oneshot (the `adaptif-gatotkaca-utils` oneshot, with pooled nodes).
 - `spin.rs`: how the writer and a blocked caller wait awake before sleeping, with the settings per platform. Measure
@@ -54,22 +55,12 @@ implementations are in the folders below. `mod.rs` re-exports every trait, and `
 `sql/`: statements and values.
 
 - `router.rs`: read and write classification.
-- `sqlscan.rs`: byte-level and SIMD string helpers (blanks and comments, words, whole-word search, UTF-8, quoted
-  identifiers). String work on the read and write paths goes through it; measure before changing its thresholds.
-- `sqltext.rs`: `GkSqlText`.
+- `sqltext.rs`: `GkSqlText`, and `GkCompactStr`.
 - `counter.rs`: values, parameters, the write outcome and the commit counter.
+- `rows.rs`: the rows a statement gives, as values.
 
-`helpers/`: what belongs to no part alone.
-
-- `constants.rs`: every constant string that is not an error message.
-- `text.rs`: building text without `format!` and `write!`, which the crate's own code does not use (its tests,
-  and what `log` and `panic!` format, may). Join strings with `[a, b].concat()`, with a number as `GkDecimal`; append
-  with `push_int`, `push_real`, `push_hex`; write to a `Formatter` with `write_str` or `write_all`. The one `write!`
-  left is in `push_real`, for a real that is not whole.
-- `contain.rs`: `contain`, which keeps a panic from going further than where it happened.
-- `erased.rs`: `erased_closure!`, which stores a closure without a trait object.
-- `refcount.rs`: `intrusive_refcount!`, which makes a struct count its own owners.
-- `u64map.rs`: `FastU64Map` / `SqliteFastU64Map`, the identity-hashed `u64` map of the thread-local registries.
+`helpers/`: every helper, and nothing else: rules and the list of files in `helpers/AGENTS.md`. Read it before writing any
+function that is not a method.
 
 At the root:
 
@@ -104,6 +95,12 @@ At the root:
     its own (the guards).
   - An inherent method is `pub(crate)` at most. Inside the crate, `use crate::contracts::*`.
   - A new contract is added to `every_type_keeps_its_contracts` (`tests/api/surface.rs`) and to the README's table.
+- **No import cycle, and every helper in `helpers/`** (the owner's decision). Following imports from a file never leads back
+  to it, whatever re-exports lie between; a free function that uses no type and no state of the crate is a helper, and
+  helpers import nothing of the rest. `scripts/check_modules.py` checks it, in `just check`, and prints the shortest
+  cycle with its lines. To cut one, move what both files need to a file below both, as `rows.rs` and `caller.rs` are;
+  don't hide it behind a full path or a re-export, which the check follows. `contracts/` is the exception: it names the
+  crate's types, which implement it, so what it imports does not count.
 - **No `unwrap()` and no `expect()` outside test code.** This is a hard rule, and `unwrap_err()` and `expect_err()` are
   under it too. Only the owner allows an exception: ask, with the reason, before writing one, and never add an `#[allow]`
   for it. Write the logic instead: return the error, `match` or `let .. else` the missing case, or give a value that is

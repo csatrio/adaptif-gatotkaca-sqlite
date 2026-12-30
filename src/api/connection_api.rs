@@ -14,17 +14,27 @@
 
 use crate::contracts::*;
 use crate::error;
+#[cfg(any(feature = "backup", feature = "blob", feature = "serialize"))]
+use crate::helpers::connection::has_schema;
 use crate::helpers::constants;
+#[cfg(feature = "collation")]
+use crate::helpers::sql::collation_key;
+#[cfg(any(feature = "backup", feature = "serialize"))]
+use crate::helpers::sql::schema_sql;
+#[cfg(feature = "functions")]
+use crate::helpers::sql::{FUNCTION_ENCODINGS, function_key, function_keys};
+use crate::helpers::{blocking::refuse_if_blocking_forbidden, connection::refresh_schema};
 use crate::{
     GkCompactStr, GkConnectionRole, GkSqliteDb, GkSqliteWriteOutcome,
+    caller::GkCallerId,
     config::check_busy_timeout,
     error::GkSqliteErrorEnum,
+    helpers::sqlscan::push_identifier,
     helpers::text::GkDecimal,
     reader,
-    reply::{self, GkNoUnwind, GkStackReply},
+    reply::{GkNoUnwind, GkStackReply},
     setup::GkConnectionSetup,
-    sqlscan::{push_identifier, push_quoted_identifier, push_sql_literal},
-    writer::{GkCallerId, GkSqliteMsg, GkTransactionBody},
+    writer::{GkSqliteMsg, GkTransactionBody},
 };
 use adaptif_gatotkaca_arc::GkArc;
 use rusqlite::{Connection, InterruptHandle, Row, config::DbConfig};
@@ -39,76 +49,6 @@ fn apply_memory(pragmas: &crate::GkSqlitePragmas, conn: &Connection) -> rusqlite
         conn.pragma_update(None, constants::CACHE_SIZE, -kib)?;
     }
     Ok(())
-}
-
-/// The key of a function's registrations for one text encoding: SQLite matches the name in any case, and keeps an
-/// implementation for each encoding, so that one registered for another encoding replaces nothing.
-#[cfg(feature = "functions")]
-fn function_key(name: &str, n_arg: std::ffi::c_int, encoding: &str) -> GkCompactStr {
-    let n_arg = GkDecimal::from(n_arg);
-    let parts = [constants::SLASH, n_arg.as_str(), constants::SLASH, encoding];
-    let mut key = String::with_capacity(
-        constants::KEY_FUNCTION_PREFIX.len()
-            + name.len()
-            + parts.iter().map(|part| part.len()).sum::<usize>(),
-    );
-    key.push_str(constants::KEY_FUNCTION_PREFIX);
-    crate::helpers::text::push_ascii_lowercase(&mut key, name);
-    key.extend(parts);
-    key
-}
-
-/// The encodings a function is registered for, as [`function_key`] names them; `"any"` is SQLite's `SQLITE_ANY`, which
-/// registers it for all three, and `"removed"` the removal, which removes it for all.
-#[cfg(feature = "functions")]
-const FUNCTION_ENCODINGS: [&str; 5] = [
-    constants::ENCODING_UTF8,
-    constants::ENCODING_UTF16LE,
-    constants::ENCODING_UTF16BE,
-    constants::ENCODING_ANY,
-    constants::ENCODING_REMOVED,
-];
-
-/// The key of a function registered with `flags`, and the keys of the registrations it takes the place of. The
-/// encoding is read as SQLite reads it: `SQLITE_UTF16` is the machine's own byte order, and none at all is UTF-8.
-#[cfg(feature = "functions")]
-fn function_keys(
-    name: &str,
-    n_arg: std::ffi::c_int,
-    flags: rusqlite::functions::FunctionFlags,
-) -> (GkCompactStr, Vec<GkCompactStr>) {
-    /// `SQLITE_UTF8`, `SQLITE_UTF16LE`, `SQLITE_UTF16BE`, `SQLITE_UTF16` and `SQLITE_ANY`.
-    const ENCODING: std::ffi::c_int = 0x07;
-    let encoding = match flags.bits() & ENCODING {
-        rusqlite::ffi::SQLITE_UTF16LE => constants::ENCODING_UTF16LE,
-        rusqlite::ffi::SQLITE_UTF16BE => constants::ENCODING_UTF16BE,
-        rusqlite::ffi::SQLITE_UTF16 if cfg!(target_endian = "little") => {
-            constants::ENCODING_UTF16LE
-        }
-        rusqlite::ffi::SQLITE_UTF16 => constants::ENCODING_UTF16BE,
-        rusqlite::ffi::SQLITE_ANY => constants::ENCODING_ANY,
-        _ => constants::ENCODING_UTF8,
-    };
-    // One for every encoding covers the three that came before it; one for a single encoding covers only its own
-    // earlier self, and is listed after (and applied over) an earlier one for all.
-    let over = if encoding == constants::ENCODING_ANY {
-        FUNCTION_ENCODINGS[..3]
-            .iter()
-            .map(|other| function_key(name, n_arg, other))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    (function_key(name, n_arg, encoding), over)
-}
-
-/// The key of a collation's registrations.
-#[cfg(feature = "collation")]
-fn collation_key(name: &str) -> GkCompactStr {
-    let mut key = String::with_capacity(constants::KEY_COLLATION_PREFIX.len() + name.len());
-    key.push_str(constants::KEY_COLLATION_PREFIX);
-    crate::helpers::text::push_ascii_lowercase(&mut key, name);
-    key
 }
 
 // ============================================================================
@@ -160,10 +100,7 @@ impl GkSqliteDb {
         F: FnOnce(&mut Connection) -> Result<R, GkSqliteErrorEnum> + Send + 'static,
         R: Send + 'static,
     {
-        reply::refuse_if_blocking_forbidden(
-            constants::CALL_WRITER_WAIT,
-            constants::INSTEAD_ASYNC_API,
-        );
+        refuse_if_blocking_forbidden(constants::CALL_WRITER_WAIT, constants::INSTEAD_ASYNC_API);
         let mut result = None;
         // SAFETY: the writer runs the closure, the only place that puts, before it answers the message, and never
         // after: the closure travels with the reply's sender until it runs or is dropped. `call` waits for the reply
@@ -292,7 +229,9 @@ fn pragma_sql(
         } else {
             constants::OPEN_PAREN
         });
-        push_sql_literal(&mut sql, &value).map_err(GkSqliteErrorEnum::InvalidInput)?;
+        value
+            .push_literal(&mut sql)
+            .map_err(GkSqliteErrorEnum::InvalidInput)?;
         if !assign {
             sql.push(')');
         }
@@ -415,19 +354,10 @@ fn refuse_temp(schema: &str) -> Result<(), GkSqliteErrorEnum> {
 /// Refuses a schema this thread's reader lacks: a database attached on the writer, which is the writer's alone.
 #[cfg(any(feature = "backup", feature = "blob"))]
 fn refuse_the_writers_own(conn: &Connection, schema: &str) -> Result<(), GkSqliteErrorEnum> {
-    if reader_has(conn, schema) {
+    if has_schema(conn, schema) {
         return Ok(());
     }
     Err(GkSqliteErrorEnum::InvalidInput(error::SCHEMA_NOT_ON_READER))
-}
-
-/// Whether `conn` has a database named `schema`. One it lacks may be a database the writer attached.
-#[cfg(any(feature = "backup", feature = "blob", feature = "serialize"))]
-fn reader_has(conn: &Connection, schema: &str) -> bool {
-    // The indexes run from `main` at 0 with no gap: the first without a name is past the last.
-    (0..)
-        .map_while(|index| conn.db_name(index).ok())
-        .any(|name| name.eq_ignore_ascii_case(schema))
 }
 
 /// Runs `copy` on a reader holding one read transaction on `schema`, so that all it reads is the database as it stood
@@ -454,49 +384,6 @@ fn in_read_snapshot<R>(
     let copied = copied?;
     ended?;
     Ok(copied)
-}
-
-/// Brings a reader's copy of the schema of `schema` (of every database it has, for `None`) up to date. SQLite's
-/// metadata lookups answer from that copy without checking it, and a reader's may predate the writer's last `CREATE`;
-/// running a statement checks it, and reloads it when it is stale.
-fn refresh_schema(conn: &Connection, schema: Option<&str>) -> rusqlite::Result<()> {
-    if let Some(name) = schema {
-        return match refresh_one(conn, name) {
-            // BRANCH: a schema this connection may lack (one the writer attached): the writer is asked next. Every
-            // connection has `main` and `temp`, so a failure there is a failure.
-            Err(_)
-                if !name.eq_ignore_ascii_case(constants::MAIN)
-                    && !name.eq_ignore_ascii_case(constants::TEMP) =>
-            {
-                Ok(())
-            }
-            result => result,
-        };
-    }
-    // The indexes run from `main` at 0 with no gap: the first without a name is past the last.
-    for index in 0.. {
-        let Ok(name) = conn.db_name(index) else { break };
-        refresh_one(conn, &name)?;
-    }
-    Ok(())
-}
-
-fn refresh_one(conn: &Connection, schema: &str) -> rusqlite::Result<()> {
-    let sql = schema_sql(
-        constants::SELECT_ONE_FROM_PREFIX,
-        schema,
-        constants::SCHEMA_TABLE_NO_ROWS,
-    );
-    conn.prepare_cached(&sql)?.raw_query().next().map(drop)
-}
-
-/// `before`, the name of database `schema`, then `after`. Quoted: a schema may be named with a keyword.
-fn schema_sql(before: &str, schema: &str, after: &str) -> String {
-    let mut sql = String::with_capacity(before.len() + schema.len() + after.len() + 2);
-    sql.push_str(before);
-    push_quoted_identifier(&mut sql, schema);
-    sql.push_str(after);
-    sql
 }
 
 impl GkSqliteDb {
@@ -1115,7 +1002,7 @@ impl GkSerialization for GkSqliteDb {
         // BRANCH: a database the writer attached, which no reader has: the writer copies it, between transactions,
         // when nothing else writes
         if self.writer.has_private_schema()
-            && !self.with_reader(|conn| Ok(reader_has(conn, schema)))?
+            && !self.with_reader(|conn| Ok(has_schema(conn, schema)))?
         {
             let schema = schema.to_owned();
             return self.writer_connection(move |conn| {
