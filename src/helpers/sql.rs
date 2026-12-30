@@ -15,25 +15,20 @@ use rusqlite::TransactionBehavior;
 /// The statement that starts a transaction of `behavior`.
 pub(crate) fn begin_sql(behavior: TransactionBehavior) -> &'static str {
     match behavior {
-        // `Deferred` too: a transaction that reads and then writes can lose the write lock to another connection in
-        // between, and SQLite answers that `SQLITE_BUSY` without waiting.
-        TransactionBehavior::Deferred => constants::SQL_BEGIN_IMMEDIATE,
         TransactionBehavior::Exclusive => constants::SQL_BEGIN_EXCLUSIVE,
-        // A future kind starts as the writer's own transactions do.
+        // `Deferred` too: a transaction that reads and then writes can lose the write lock to another connection in
+        // between, and SQLite answers that `SQLITE_BUSY` without waiting. (And a kind rusqlite may add.)
         _ => constants::SQL_BEGIN_IMMEDIATE,
     }
 }
 
-/// `verb` (`SAVEPOINT `, `ROLLBACK TO `, `RELEASE `) with the savepoint's name quoted. One allocation, sized up front;
-/// the name's quotes are doubled as they are copied.
+/// `verb` (`SAVEPOINT `, `ROLLBACK TO `, `RELEASE `) with the savepoint's name quoted.
 pub(crate) fn savepoint_sql(verb: &str, name: &str) -> String {
-    let mut sql = String::with_capacity(verb.len() + name.len() + 2);
-    sql.push_str(verb);
-    push_quoted_identifier(&mut sql, name);
-    sql
+    schema_sql(verb, name, "")
 }
 
-/// `before`, the name of database `schema`, then `after`. Quoted: a schema may be named with a keyword.
+/// `before`, the name of database `schema`, then `after`. Quoted: a schema may be named with a keyword. One allocation,
+/// sized up front; the name's quotes are doubled as they are copied.
 pub(crate) fn schema_sql(before: &str, schema: &str, after: &str) -> String {
     let mut sql = String::with_capacity(before.len() + schema.len() + after.len() + 2);
     sql.push_str(before);

@@ -41,10 +41,7 @@ impl FromSql for GkSqliteValue {
             ValueRef::Null => Ok(Self::Null),
             ValueRef::Integer(i) => Ok(Self::Integer(i)),
             ValueRef::Real(f) => Ok(Self::Real(f)),
-            ValueRef::Text(s) => {
-                let s_str = utf8(s)?;
-                Ok(Self::Text(s_str.to_owned()))
-            }
+            ValueRef::Text(s) => Ok(Self::Text(utf8(s)?.to_owned())),
             ValueRef::Blob(b) => Ok(Self::Blob(b.to_vec())),
         }
     }
@@ -372,6 +369,7 @@ plain_params!(
     i16,
     i32,
     i64,
+    isize,
     u8,
     u16,
     u32,
@@ -408,15 +406,13 @@ macro_rules! fallible_params {
         impl GkParam for $ty {
             #[inline]
             fn into_value(self) -> rusqlite::Result<GkSqliteValue> {
-                i64::try_from(self)
-                    .map(GkSqliteValue::Integer)
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+                GkSqliteValue::try_from(self)
             }
         }
     )+};
 }
 
-fallible_params!(isize, u64, usize);
+fallible_params!(u64, usize);
 
 /// The non-zero integers, as the integers they hold.
 macro_rules! non_zero_params {

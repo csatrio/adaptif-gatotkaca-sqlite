@@ -12,13 +12,16 @@ use rusqlite::Connection;
 // Connection Definition
 // ============================================================================
 
+/// The names of the databases `conn` has.
+fn schemas(conn: &Connection) -> impl Iterator<Item = String> {
+    // The indexes run from `main` at 0 with no gap: the first without a name is past the last.
+    (0..).map_while(|index| conn.db_name(index).ok())
+}
+
 /// Whether `conn` has a database named `schema`. One it lacks may be a database the writer attached.
 #[cfg(any(feature = "backup", feature = "blob", feature = "serialize"))]
 pub(crate) fn has_schema(conn: &Connection, schema: &str) -> bool {
-    // The indexes run from `main` at 0 with no gap: the first without a name is past the last.
-    (0..)
-        .map_while(|index| conn.db_name(index).ok())
-        .any(|name| name.eq_ignore_ascii_case(schema))
+    schemas(conn).any(|name| name.eq_ignore_ascii_case(schema))
 }
 
 /// Brings a reader's copy of the schema of `schema` (of every database it has, for `None`) up to date. SQLite's
@@ -38,12 +41,7 @@ pub(crate) fn refresh_schema(conn: &Connection, schema: Option<&str>) -> rusqlit
             result => result,
         };
     }
-    // The indexes run from `main` at 0 with no gap: the first without a name is past the last.
-    for index in 0.. {
-        let Ok(name) = conn.db_name(index) else { break };
-        refresh_one(conn, &name)?;
-    }
-    Ok(())
+    schemas(conn).try_for_each(|name| refresh_one(conn, &name))
 }
 
 fn refresh_one(conn: &Connection, schema: &str) -> rusqlite::Result<()> {

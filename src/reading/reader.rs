@@ -16,6 +16,7 @@ use std::{
     cell::{Cell, RefCell, UnsafeCell},
     ptr,
     sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering},
+    thread::AccessError,
 };
 
 // ============================================================================
@@ -356,11 +357,7 @@ pub(crate) fn with_slot<R>(
     registry: &GkArc<GkSlotRegistry>,
     f: impl FnOnce(&mut GkSlotOwned, bool) -> R,
 ) -> Option<R> {
-    // The map is let go before `f`: it may use another database of this thread.
-    let (slot, created) = SLOTS
-        .try_with(|cell| Some(slot_in(&mut *cell.try_borrow_mut().ok()?, id, registry)))
-        .ok()
-        .flatten()?;
+    let (slot, created) = own_slot(id, registry).ok().flatten()?;
     let mut slot = slot.enter()?;
     Some(f(slot.owned(), created))
 }
@@ -379,10 +376,7 @@ pub(crate) fn note_last_write(
     last_insert_rowid: i64,
     changes: u64,
 ) -> Option<bool> {
-    let (slot, created) = SLOTS
-        .try_with(|cell| Some(slot_in(&mut *cell.try_borrow_mut().ok()?, id, registry)))
-        .ok()
-        .flatten()?;
+    let (slot, created) = own_slot(id, registry).ok().flatten()?;
     // Relaxed: only this thread stores and loads them.
     slot.last_insert_rowid
         .store(last_insert_rowid, Ordering::Relaxed);
@@ -473,6 +467,18 @@ fn sweep_closed(map: &mut SqliteFastU64Map<GkSlotHandle>) {
     map.retain(|_, handle| handle.0.is_open());
 }
 
+/// This thread's slot of database `id`, made and linked first if there is none, with whether it was made. The map is let
+/// go before it is handed out: what is done with it may use another database of this thread.
+///
+/// `Err`: called from a thread-local destructor, after the readers are gone. `None`: the map is borrowed already, by a
+/// destructor that reads while it changes.
+fn own_slot(
+    id: u64,
+    registry: &GkArc<GkSlotRegistry>,
+) -> Result<Option<(GkArc<GkThreadSlot>, bool)>, AccessError> {
+    SLOTS.try_with(|cell| Some(slot_in(&mut *cell.try_borrow_mut().ok()?, id, registry)))
+}
+
 /// The slot of `id` in this thread's map, made if missing (or closed), with whether it was made. The caller takes it for
 /// use after letting the map go.
 fn slot_in(
@@ -532,14 +538,7 @@ impl GkSqliteReader {
     where
         F: FnOnce(&mut Connection) -> Result<R, GkSqliteError>,
     {
-        // The map is let go before `f`: a read callback may use another database of this thread.
-        // `Err`: called from a thread-local destructor, after the readers are gone. `None`: the map is borrowed
-        // already, by a destructor that reads while it changes; an error rather than a panic.
-        let (slot, made) = SLOTS
-            .try_with(|cell| {
-                let mut map = cell.try_borrow_mut().ok()?;
-                Some(slot_in(&mut map, target.id, target.registry))
-            })
+        let (slot, made) = own_slot(target.id, target.registry)
             .map_err(|_| GkSqliteErrorCode::PANIC_THREAD_EXITING.error())?
             .ok_or_else(|| GkSqliteError::invalid(error::READ_IN_CALLBACK))?;
         *created = made;

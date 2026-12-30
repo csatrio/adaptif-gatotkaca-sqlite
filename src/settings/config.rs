@@ -66,7 +66,6 @@ impl GkBudget for GkMemoryBudget {
         };
         let mmap = len
             .div_ceil(MB)
-            .max(1)
             .checked_next_power_of_two()
             .and_then(|mb| mb.checked_mul(MB))
             .map_or(i64::MAX, |bytes| i64::try_from(bytes).unwrap_or(i64::MAX));

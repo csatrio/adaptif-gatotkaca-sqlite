@@ -136,6 +136,23 @@ impl GkSetupList {
         self.count.load(Ordering::Acquire)
     }
 
+    /// The first node from `link` on that `wanted` picks, and the link that holds it. The writer thread's, which alone
+    /// unlinks and frees. The raw pointer is what is kept: it has the provenance of the `Box` that `reclaim` frees.
+    fn find(
+        mut link: &AtomicPtr<GkSetupNode>,
+        wanted: impl Fn(&GkSetupNode) -> bool,
+    ) -> Option<(&AtomicPtr<GkSetupNode>, *mut GkSetupNode)> {
+        loop {
+            let raw = link.load(Ordering::Acquire);
+            // SAFETY: a linked node is alive: only this thread unlinks and frees.
+            let node = unsafe { raw.as_ref() }?;
+            if wanted(node) {
+                return Some((link, raw));
+            }
+            link = &node.older;
+        }
+    }
+
     /// Adds a registration for the readers: each applies it before its next use. With a key, the registration of the
     /// same key before it is unlinked, and freed once no reader walks the list. So are those of the keys `over`: what
     /// it sets undoes or covers what they set (a function registered for every text encoding covers those for one). The new one
@@ -155,71 +172,32 @@ impl GkSetupList {
             (Some(theirs), Some(ours)) => theirs == ours || over.iter().any(|key| key == theirs),
             _ => false,
         };
-        // BRANCH: with a key. Every one it replaces but the oldest is unlinked first, the newest first: a reader
-        // walking meanwhile sees fewer of the old ones, never the new one beside an old one made after its place,
-        // which it would apply in the wrong order and keep.
-        if key.is_some() {
-            loop {
-                // The newest replaced node that has another replaced one behind it, and the link that holds it.
-                let mut link = &self.newest;
-                let mut found: Option<(&AtomicPtr<GkSetupNode>, *mut GkSetupNode)> = None;
-                let mut candidate: Option<(&AtomicPtr<GkSetupNode>, *mut GkSetupNode)> = None;
-                loop {
-                    // The raw pointer is what is kept: it has the provenance of the `Box` that `reclaim` frees.
-                    let raw = link.load(Ordering::Acquire);
-                    // SAFETY: a linked node is alive: only this thread unlinks and frees.
-                    let Some(node) = (unsafe { raw.as_ref() }) else {
-                        break;
-                    };
-                    if replaces(node) {
-                        // BRANCH: the second found: the first is not the oldest, and goes
-                        if candidate.is_some() {
-                            found = candidate;
-                            break;
-                        }
-                        candidate = Some((link, raw));
-                    }
-                    link = &node.older;
-                }
-                let Some((link, raw)) = found else {
-                    break;
-                };
-                // SAFETY: linked, so alive; nothing else changes its `older`.
-                let older = unsafe { (*raw).older.load(Ordering::Acquire) };
-                // `SeqCst`, as below: a reader counted in after this cannot reach the node.
-                link.store(older, Ordering::SeqCst);
-                retired.current.push(raw);
+        let mut place = Self::find(&self.newest, replaces);
+        // Every one it replaces but the oldest is unlinked first, the newest first: a reader walking meanwhile sees fewer
+        // of the old ones, never the new one beside an old one made after its place, which it would apply in the wrong
+        // order and keep.
+        while let Some((link, raw)) = place {
+            // SAFETY: a linked node is alive: only this thread unlinks and frees.
+            let behind = unsafe { &(*raw).older };
+            // BRANCH: nothing it replaces is behind it: it is the oldest, and stays for now
+            if Self::find(behind, replaces).is_none() {
+                break;
             }
+            // `SeqCst`, as below: a reader counted in after this cannot reach the node.
+            link.store(behind.load(Ordering::Acquire), Ordering::SeqCst);
+            retired.current.push(raw);
+            place = Self::find(link, replaces);
         }
-        // Where the node goes: at the head, or, replacing an earlier one (there is at most one left), in its place. A
-        // registration made after the earlier one may depend on what it set (a query of a function, a collation in
-        // an index), so a reader that applies both must apply the key's latest before it, as the writer did with
-        // the earlier one.
-        let mut link = &self.newest;
-        let mut replaced: *mut GkSetupNode = ptr::null_mut();
-        if key.is_some() {
-            loop {
-                let raw = link.load(Ordering::Acquire);
-                // SAFETY: a linked node is alive: only this thread unlinks and frees.
-                let Some(node) = (unsafe { raw.as_ref() }) else {
-                    break;
-                };
-                if replaces(node) {
-                    replaced = raw;
-                    break;
-                }
-                link = &node.older;
-            }
-            if replaced.is_null() {
-                link = &self.newest;
-            }
-        }
-        let seq = self.count.load(Ordering::Relaxed);
-        // SAFETY: `replaced` is linked, so alive; nothing else changes its `older`.
-        let older = match unsafe { replaced.as_ref() } {
-            Some(old) => old.older.load(Ordering::Acquire),
-            None => self.newest.load(Ordering::Acquire),
+        // Where the node goes: at the head, or, replacing an earlier one, in its place. A registration made after the
+        // earlier one may depend on what it set (a query of a function, a collation in an index), so a reader that
+        // applies both must apply the key's latest before it, as the writer did with the earlier one.
+        let (link, older) = match place {
+            // SAFETY: linked, so alive; nothing else changes its `older`.
+            Some((link, replaced)) => (link, unsafe { &(*replaced).older }),
+            None => (&self.newest, &self.newest),
         };
+        let older = older.load(Ordering::Acquire);
+        let seq = self.count.load(Ordering::Relaxed);
         let node = Box::into_raw(Box::new(GkSetupNode {
             key,
             setup,
@@ -229,7 +207,7 @@ impl GkSetupList {
         // `SeqCst`, against the `walking` load in `reclaim`: a reader counted in after this sees the replaced node
         // gone. A reader walking already sees the old node or the new one, never neither.
         link.store(node, Ordering::SeqCst);
-        if !replaced.is_null() {
+        if let Some((_, replaced)) = place {
             retired.current.push(replaced);
         }
         // After the node: a reader that sees the count finds the node.

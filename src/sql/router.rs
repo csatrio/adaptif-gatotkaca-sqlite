@@ -6,7 +6,8 @@ use crate::contracts::constants;
 use crate::contracts::*;
 use crate::helpers::foldhash::RandomState;
 use crate::helpers::sqlscan::{
-    calls_function, explains_a_pragma, skip_blank, split_name, split_word, sql_words,
+    after_rollback_to, calls_function, explains_a_pragma, is_word_byte, may_hold_several,
+    skip_blank, split_name, split_word, sql_words,
 };
 use rusqlite::{Batch, Connection, fallible_iterator::FallibleIterator};
 use std::io;
@@ -28,8 +29,9 @@ thread_local! {
 /// Upper bound on cached classifications per thread (dynamic SQL would otherwise grow it forever).
 const READONLY_CACHE_LIMIT: usize = 4096;
 
-/// Longest batch whose classification is remembered: a long script is not run often enough to be worth keeping.
-const CACHED_BATCH_LIMIT: usize = 4096;
+/// Longest text whose classification is remembered: a long script, or a statement with an inlined list, is not run often
+/// enough to be worth keeping.
+const CACHED_TEXT_LIMIT: usize = 4096;
 
 // Words looked for anywhere in a text, in lowercase.
 sql_words!(
@@ -153,11 +155,7 @@ fn verb_of(keyword: GkKeyword, rest: &str) -> Option<GkTxnVerb> {
         GkKeyword::Begin => GkTxnVerb::Begin,
         GkKeyword::Commit => GkTxnVerb::Commit,
         GkKeyword::Rollback => {
-            let (mut next, rest) = split_word(skip_blank(rest, false));
-            if next.eq_ignore_ascii_case(constants::TRANSACTION) {
-                next = split_word(skip_blank(rest, false)).0;
-            }
-            if next.eq_ignore_ascii_case(constants::TO) {
+            if after_rollback_to(rest).is_some() {
                 GkTxnVerb::RollbackTo
             } else {
                 GkTxnVerb::Rollback
@@ -178,19 +176,11 @@ pub(crate) fn transaction_verb(sql: &str) -> Option<GkTxnVerb> {
 /// The savepoint a `RELEASE` or `ROLLBACK TO` names, as SQLite reads it (`RELEASE [SAVEPOINT] name`,
 /// `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name`). `None` for any other statement, or with no name.
 pub(crate) fn savepoint_named(sql: &str) -> Option<Cow<'_, str>> {
-    let (keyword, mut rest) = head(sql);
-    if keyword == GkKeyword::Rollback {
-        let (mut word, mut after) = split_word(skip_blank(rest, false));
-        if word.eq_ignore_ascii_case(constants::TRANSACTION) {
-            (word, after) = split_word(skip_blank(after, false));
-        }
-        if !word.eq_ignore_ascii_case(constants::TO) {
-            return None;
-        }
-        rest = after;
-    } else if keyword != GkKeyword::Release {
-        return None;
-    }
+    let rest = match head(sql) {
+        (GkKeyword::Rollback, rest) => after_rollback_to(rest)?,
+        (GkKeyword::Release, rest) => rest,
+        _ => return None,
+    };
     let mut from = skip_blank(rest, false);
     let (mut name, mut after) = split_name(from);
     // `SAVEPOINT` with no quotes is a word of the statement, and the name comes after it.
@@ -374,17 +364,20 @@ pub(crate) fn is_state_modifying_pragma(sql: &str) -> bool {
 fn selects_a_writer_setting(sql: &str) -> bool {
     const PREFIX: &[u8] = constants::PRAGMA_TABLE_PREFIX;
     let bytes = sql.as_bytes();
-    let of_name = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
     bytes.windows(PREFIX.len()).enumerate().any(|(at, found)| {
         // A whole word: what `pragma_` ends is something else.
         if !found.eq_ignore_ascii_case(PREFIX)
-            || at.checked_sub(1).is_some_and(|i| of_name(&bytes[i]))
+            || at.checked_sub(1).is_some_and(|i| is_word_byte(bytes[i]))
         {
             return false;
         }
         // Past ASCII bytes only: both ends are character boundaries.
         let start = at + PREFIX.len();
-        let end = start + bytes[start..].iter().take_while(|&b| of_name(b)).count();
+        let end = start
+            + bytes[start..]
+                .iter()
+                .take_while(|b| is_word_byte(**b))
+                .count();
         let pragma = GkPragma {
             name: &sql[start..end],
             has_value: false,
@@ -443,10 +436,9 @@ pub(crate) fn batch_may_control_transactions(sql: &str) -> bool {
 
 /// Whether the statement, or batch, may change the journal mode. A lone read of it does not.
 pub(crate) fn may_change_journal_mode(sql: &str) -> bool {
-    // A `;` with more behind it may start another statement, which only the first one's parse would miss.
-    let statement = sql.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace());
+    // The parse looks at the first statement only.
     JOURNAL_MODE_WORDS.in_text(sql)
-        && (statement.contains(';')
+        && (may_hold_several(sql)
             || !parse_pragma(sql).is_some_and(|p| {
                 p.name.eq_ignore_ascii_case(constants::JOURNAL_MODE) && !p.has_value
             }))
@@ -552,14 +544,15 @@ pub(crate) fn is_readonly_statement(conn: &Connection, sql: &str) -> Result<bool
 /// answer remembered.
 pub(crate) fn ask_sqlite(conn: &Connection, sql: &str) -> Result<bool, GkSqliteError> {
     let readonly = conn.prepare(sql)?.readonly();
-    // BRANCH: a long statement (an inlined list) is not kept: the cache is bounded in bytes as well as entries
-    if sql.len() <= CACHED_BATCH_LIMIT {
-        remember_readonly(sql, readonly);
-    }
+    remember_readonly(sql, readonly);
     Ok(readonly)
 }
 
 fn remember_readonly(sql: &str, readonly: bool) {
+    // BRANCH: too long to keep: the cache is bounded in bytes as well as entries
+    if sql.len() > CACHED_TEXT_LIMIT {
+        return;
+    }
     // `Err`: the thread is exiting, and there is nothing to remember it for.
     let _ = READONLY_CACHE.try_with(|c| {
         let mut map = c.borrow_mut();
@@ -601,10 +594,7 @@ pub(crate) fn ask_sqlite_about_batch(conn: &Connection, sql: &str) -> Result<boo
                     .expanded_sql()
                     .is_none_or(|text| belongs_to_writer(&text)));
     }
-    // BRANCH: short enough to keep
-    if sql.len() <= CACHED_BATCH_LIMIT {
-        remember_readonly(sql, readonly);
-    }
+    remember_readonly(sql, readonly);
     Ok(readonly)
 }
 

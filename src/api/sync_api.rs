@@ -7,7 +7,9 @@
 
 use crate::contracts::constants;
 use crate::contracts::*;
-use crate::helpers::{blocking::refuse_if_blocking_forbidden, sql::replay_sql};
+use crate::helpers::{
+    blocking::refuse_if_blocking_forbidden, sql::replay_sql, sqlscan::may_hold_several,
+};
 use crate::{
     error, queue, reader,
     router::{self, is_explicit_transaction_sql},
@@ -60,9 +62,7 @@ impl GkSqliteDb {
             &cmd,
             GkSqliteWriteCommand::Execute { sql, .. } | GkSqliteWriteCommand::ExecuteBatch { sql }
                 if is_explicit_transaction_sql(sql)
-                    && !sql
-                        .trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace())
-                        .contains(';')
+                    && !may_hold_several(sql)
         );
         // BRANCH: the writer thread sleeps with nothing to do: run the statement here, as rusqlite would
         let outcome = match self.writer.try_run_here(caller, &cmd) {

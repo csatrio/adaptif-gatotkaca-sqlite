@@ -1,7 +1,8 @@
 //! Byte-level helpers for the string work on the read and write paths: skipping blanks and comments, reading a word or
 //! a name, finding whole words, and quoting text and identifiers.
 //!
-//! Each works on bytes, never decodes `char`s, and hands the long searches to SIMD code (`helpers/memchr/`). Short text, where starting a SIMD search costs more than it saves, is done byte by byte.
+//! Each works on bytes, never decodes `char`s, and hands the long searches to SIMD code (`helpers/memchr/`). Short text,
+//! where starting a SIMD search costs more than it saves, is done byte by byte.
 //! (Measured: a whole-word search runs about 4 times as fast as a `char`-based one at 100 bytes, 8 times at 1 KB.)
 
 // ============================================================================
@@ -33,7 +34,7 @@ const WORD_BYTES: [bool; 256] = {
 };
 
 #[inline(always)]
-fn is_word_byte(byte: u8) -> bool {
+pub(crate) fn is_word_byte(byte: u8) -> bool {
     WORD_BYTES[usize::from(byte)]
 }
 
@@ -84,6 +85,13 @@ pub(crate) fn skip_blank(sql: &str, semicolons: bool) -> &str {
     }
 }
 
+/// Whether `sql` may hold more than one statement: a `;` with more behind it than blanks. One in a comment or a string
+/// counts too.
+pub(crate) fn may_hold_several(sql: &str) -> bool {
+    sql.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace())
+        .contains(';')
+}
+
 /// The leading run of ASCII letters, and what follows it.
 #[inline]
 pub(crate) fn split_word(sql: &str) -> (&str, &str) {
@@ -94,13 +102,20 @@ pub(crate) fn split_word(sql: &str) -> (&str, &str) {
     sql.split_at(end)
 }
 
+/// What follows `ROLLBACK [TRANSACTION] TO`, `rest` being what follows the `ROLLBACK`. `None`: it goes back to no savepoint.
+pub(crate) fn after_rollback_to(rest: &str) -> Option<&str> {
+    let (mut word, mut after) = split_word(skip_blank(rest, false));
+    if word.eq_ignore_ascii_case(constants::TRANSACTION) {
+        (word, after) = split_word(skip_blank(after, false));
+    }
+    word.eq_ignore_ascii_case(constants::TO).then_some(after)
+}
+
 /// One identifier, bare or quoted (`"`, `` ` ``, `'` or `[...]`), and what follows it. A quote doubled inside the name stays
 /// doubled in it. An unclosed quote gives an empty name and the whole text.
 pub(crate) fn split_name(sql: &str) -> (&str, &str) {
     let close = match sql.as_bytes().first() {
-        Some(b'"') => b'"',
-        Some(b'`') => b'`',
-        Some(b'\'') => b'\'',
+        Some(&quote @ (b'"' | b'`' | b'\'')) => quote,
         Some(b'[') => b']',
         _ => {
             let end = sql
@@ -256,8 +271,7 @@ pub(crate) fn calls_function(sql: &str, name: &str) -> bool {
         }
         // BRANCH: a quoted name must be closed by its own quote
         let close = match start.checked_sub(1).map(|at| text[at]) {
-            Some(b'"') => Some(b'"'),
-            Some(b'`') => Some(b'`'),
+            Some(quote @ (b'"' | b'`')) => Some(quote),
             Some(b'[') => Some(b']'),
             _ => None,
         };
@@ -335,14 +349,10 @@ pub(crate) fn valid_pragma_name(name: &str) -> bool {
 
 /// `[A-Za-z0-9_.-]+`, 1..=64 bytes.
 pub(crate) fn valid_pragma_text(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    // BRANCH: length bound and allowed alphabet
-    if bytes.is_empty() || bytes.len() > MAX_TOKEN_LEN {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'-'))
+    (1..=MAX_TOKEN_LEN).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| is_word_byte(b) || matches!(b, b'.' | b'-'))
 }
 
 /// `EXPLAIN [QUERY PLAN] PRAGMA ...`: preparing it prepares the PRAGMA, which may apply it.

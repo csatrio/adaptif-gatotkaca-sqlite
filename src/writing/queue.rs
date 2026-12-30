@@ -612,7 +612,7 @@ pub(crate) fn writer_queue<T: Send + 'static>(
     if config.capacity == 0 {
         return Err(GkQueueError::INVALID_CONFIG);
     }
-    let slab = config.capacity.clamp(1, TREIBER_MAX_SLAB_NODES);
+    let slab = config.capacity.min(TREIBER_MAX_SLAB_NODES);
     let shared = GkQueueShared {
         refs: GkCount::new(),
         id: QUEUE_ID.fetch_add(1, Ordering::Relaxed),

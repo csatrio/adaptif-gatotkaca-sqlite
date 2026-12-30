@@ -268,3 +268,35 @@ fn a_replaced_registration_that_panics_when_dropped_is_reported() {
         Some(GkSqliteErrorCode::REGISTRATION_DROP_PANICKED)
     );
 }
+
+/// Every arrangement of six registrations under keys `a`, `b`, `c` or none, then one of `a` that covers `b` too.
+#[test]
+fn one_registration_replaces_every_one_it_covers() {
+    let keys = [None, Some("a"), Some("b"), Some("c")];
+    for arrangement in 0..4_usize.pow(6) {
+        let list = GkSetupList::new(GkBackgroundErrors::new());
+        let mut expected: Vec<(Option<&str>, i64)> = Vec::new();
+        for n in 0..6 {
+            let key = keys[arrangement / 4_usize.pow(n) % 4];
+            // SAFETY: this test is the one thread that pushes.
+            unsafe { push(&list, key.map(str::to_owned), logging(n.into())) };
+            // Its place is that of the one it replaces.
+            match expected.iter_mut().find(|(k, _)| k.is_some() && *k == key) {
+                Some(earlier) => earlier.1 = n.into(),
+                None => expected.push((key, n.into())),
+            }
+        }
+        // SAFETY: as above.
+        unsafe { list.push_over(Some("a".into()), &["b".to_owned()], logging(9)) };
+        let covered = |(key, _): &(Option<&str>, i64)| matches!(key, Some("a" | "b"));
+        let place = expected.iter().position(covered).unwrap_or(expected.len());
+        expected.retain(|entry| !covered(entry));
+        expected.insert(place, (Some("a"), 9));
+
+        assert_eq!(ALIVE.get(), expected.len(), "{arrangement}");
+        let mut conn = log_table();
+        list.catch_up(&mut conn, &mut 0, &mut Vec::new()).unwrap();
+        let expected: Vec<i64> = expected.into_iter().map(|(_, n)| n).collect();
+        assert_eq!(logged(&conn), expected, "{arrangement}");
+    }
+}

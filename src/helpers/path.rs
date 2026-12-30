@@ -148,19 +148,17 @@ pub(crate) fn resolved_once(path: &str) -> Box<str> {
     };
     let (name, query) = split_uri(uri);
     // The VFS named, if one is. Those of SQLite's own that name files as the default one does are resolved too.
-    let names_files = match &uri_param(query, constants::VFS) {
-        None => true,
-        Some(Some(vfs)) => {
-            matches!(
-                vfs.as_str(),
+    let names_files = uri_param(query, constants::VFS).is_none_or(|vfs| {
+        matches!(
+            vfs.as_deref(),
+            Some(
                 constants::UNIX
                     | constants::UNIX_EXCL
                     | constants::UNIX_NONE
                     | constants::UNIX_DOTFILE
             )
-        }
-        Some(None) => false,
-    };
+        )
+    });
     // BRANCH: absolute already (an authority is followed by one; a leading `/` may be written `%2F`), in memory, or
     // not ours to read
     if !names_files

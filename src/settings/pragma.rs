@@ -75,43 +75,34 @@ impl GkSqlitePragmas {
         &self,
         mut f: impl FnMut(&str, GkPragmaArg<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
-        // BRANCH: emit journal_mode only when set
+        // Each only when set.
         if let Some(v) = self.journal_mode {
             f(constants::JOURNAL_MODE, GkPragmaArg::Text(v.as_str()))?;
         }
-        // BRANCH: emit synchronous only when set
         if let Some(v) = self.synchronous {
             f(constants::SYNCHRONOUS, GkPragmaArg::Text(v.as_str()))?;
         }
-        // BRANCH: emit locking_mode only when set
         if let Some(v) = self.locking_mode {
             f(constants::LOCKING_MODE, GkPragmaArg::Text(v.as_str()))?;
         }
-        // BRANCH: emit temp_store only when set
         if let Some(v) = self.temp_store {
             f(constants::TEMP_STORE, GkPragmaArg::Text(v.as_str()))?;
         }
-        // BRANCH: emit cache_size_kib only when set
         if let Some(v) = self.cache_size_kib {
             f(constants::CACHE_SIZE, GkPragmaArg::Int(-v))?;
         }
-        // BRANCH: emit mmap_size only when set
         if let Some(v) = self.mmap_size {
             f(constants::MMAP_SIZE, GkPragmaArg::Int(v))?;
         }
-        // BRANCH: emit wal_autocheckpoint only when set
         if let Some(v) = self.wal_autocheckpoint {
             f(constants::WAL_AUTOCHECKPOINT, GkPragmaArg::Int(v))?;
         }
-        // BRANCH: emit journal_size_limit only when set
         if let Some(v) = self.journal_size_limit {
             f(constants::JOURNAL_SIZE_LIMIT, GkPragmaArg::Int(v))?;
         }
-        // BRANCH: emit foreign_keys only when set
         if let Some(v) = self.foreign_keys {
             f(constants::FOREIGN_KEYS, GkPragmaArg::Int(i64::from(v)))?;
         }
-        // BRANCH: emit query_only only when set
         if let Some(v) = self.query_only {
             f(constants::QUERY_ONLY, GkPragmaArg::Int(i64::from(v)))?;
         }
@@ -229,27 +220,17 @@ impl GkPragmaSet for GkSqlitePragmas {
     }
 
     fn validate(&self) -> Result<(), GkPragmaError> {
-        // BRANCH: cache_size_kib range
-        if let Some(v) = self.cache_size_kib
-            && !(1..=i64::from(i32::MAX)).contains(&v)
-        {
-            return Err(GkPragmaError::INVALID_VALUE);
-        }
-        // BRANCH: mmap_size must be non-negative
-        if let Some(v) = self.mmap_size
-            && v < 0
-        {
-            return Err(GkPragmaError::INVALID_VALUE);
-        }
-        // BRANCH: wal_autocheckpoint range
-        if let Some(v) = self.wal_autocheckpoint
-            && !(0..=i64::from(i32::MAX)).contains(&v)
-        {
-            return Err(GkPragmaError::INVALID_VALUE);
-        }
-        // BRANCH: journal_size_limit lower bound
-        if let Some(v) = self.journal_size_limit
-            && v < -1
+        const INT_MAX: i64 = i32::MAX as i64;
+        let ranges = [
+            (self.cache_size_kib, 1..=INT_MAX),
+            (self.mmap_size, 0..=i64::MAX),
+            (self.wal_autocheckpoint, 0..=INT_MAX),
+            (self.journal_size_limit, -1..=i64::MAX),
+        ];
+        // BRANCH: a number out of range
+        if ranges
+            .iter()
+            .any(|(value, range)| value.is_some_and(|v| !range.contains(&v)))
         {
             return Err(GkPragmaError::INVALID_VALUE);
         }

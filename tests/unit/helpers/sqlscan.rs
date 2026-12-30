@@ -5,8 +5,8 @@
 // ============================================================================
 
 use crate::helpers::sqlscan::{
-    SHORT_TEXT, push_identifier, push_quoted_identifier, skip_blank, split_name, split_word,
-    sql_words,
+    SHORT_TEXT, after_rollback_to, may_hold_several, push_identifier, push_quoted_identifier,
+    skip_blank, split_name, split_word, sql_words,
 };
 
 // ============================================================================
@@ -73,4 +73,23 @@ fn identifiers_are_quoted_only_where_they_must_be() {
     name.push('.');
     push_identifier(&mut name, "2nd db");
     assert_eq!(name, r#"journal_mode."2nd db""#);
+}
+
+#[test]
+fn a_semicolon_with_more_behind_it_may_start_another_statement() {
+    for one in ["", ";", "COMMIT", "COMMIT;", "COMMIT ; \n;"] {
+        assert!(!may_hold_several(one), "{one:?}");
+    }
+    for several in ["COMMIT; BEGIN", ";COMMIT", "COMMIT; -- done"] {
+        assert!(may_hold_several(several), "{several:?}");
+    }
+}
+
+#[test]
+fn a_rollback_to_a_savepoint_is_told_from_a_whole_one() {
+    assert_eq!(after_rollback_to(" to s"), Some(" s"));
+    assert_eq!(after_rollback_to(" TRANSACTION /* c */ TO s"), Some(" s"));
+    for whole in ["", ";", " TRANSACTION", " TOP s"] {
+        assert_eq!(after_rollback_to(whole), None, "{whole:?}");
+    }
 }
