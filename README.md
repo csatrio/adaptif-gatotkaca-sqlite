@@ -41,7 +41,7 @@ Why it is built this way is in [DESIGN.md](DESIGN.md); how it compares with rusq
   - The writer's control statements (`BEGIN IMMEDIATE`, `COMMIT`, and `SAVEPOINT`/`RELEASE`/`ROLLBACK TO` for multi-statement commands) run through that cache with constant SQL text (the savepoint is always `_gk_writer`; names that start with `_gk_` are the crate's). A single `Execute` runs without a savepoint: SQLite already undoes a failed single statement.
   - `execute_many`, `RETURNING` writes and the writer-side reads use `prepare_cached`.
   - SQL keyword checks (`BEGIN`/`COMMIT`/..., `PRAGMA ...`) work on bytes, compare ASCII case-insensitively in place, and read a statement's first keyword once per check. `RETURNING` is detected from the prepared statement's column count, not by scanning the text.
-  - Searches over a whole text use SIMD (`sqlscan.rs`): `src/helpers/memchr/`, copied from the crate, for comment ends, quotes and keywords in a batch (the text folded to lowercase, then one search per keyword), `simdutf8` for the UTF-8 of text values from 32 bytes. Shorter text goes byte by byte, which is faster there. A batch's statements are read back from SQLite (a copy each) only when the batch holds a keyword that needs it.
+  - Searches over a whole text use SIMD (`sqlscan.rs`): `src/helpers/memchr/`, copied from the crate, for comment ends, quotes and keywords in a batch (the text folded to lowercase, then one search per keyword), `src/helpers/simdutf8/`, copied too, for the UTF-8 of text values from 32 bytes. Shorter text goes byte by byte, which is faster there. A batch's statements are read back from SQLite (a copy each) only when the batch holds a keyword that needs it.
   - `query_row`/`query_map` convert their parameters once, on whichever path runs, without cloning them first.
 - **Causal Read-Your-Writes Consistency**:
   - Each write receives a monotonically increasing sequence token from the writer (`GkSqliteWriteOutcome`).
@@ -932,6 +932,6 @@ Licensed under either of
 
 at your option.
 
-`src/helpers/foldhash/` is an altered copy of part of [foldhash](https://github.com/orlp/foldhash), copyright (c) 2024 Orson Peters, under the [Zlib license](src/helpers/foldhash/LICENSE). `src/helpers/memchr/` is one of [memchr](https://github.com/BurntSushi/memchr), copyright (c) 2015 Andrew Gallant, under its [MIT license](src/helpers/memchr/LICENSE).
+`src/helpers/foldhash/` is an altered copy of part of [foldhash](https://github.com/orlp/foldhash), copyright (c) 2024 Orson Peters, under the [Zlib license](src/helpers/foldhash/LICENSE). `src/helpers/memchr/` is one of [memchr](https://github.com/BurntSushi/memchr), copyright (c) 2015 Andrew Gallant, under its [MIT license](src/helpers/memchr/LICENSE). `src/helpers/simdutf8/` is one of [simdutf8](https://github.com/rusticstuff/simdutf8), by Hans Kratz, under its [MIT license](src/helpers/simdutf8/LICENSE).
 
 Copyright (c) 2026 [PT Adaptif Sinergi Dinamis](https://adaptif.co.id/).

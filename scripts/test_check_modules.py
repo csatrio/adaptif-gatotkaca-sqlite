@@ -153,6 +153,16 @@ class Check(unittest.TestCase):
             part__b="use crate::a::of;\nstruct B;\nfn f(b: B) { of(b) }\n",
         )
 
+    def test_what_a_macro_defines_belongs_to_the_file_that_calls_it(self):
+        files = {
+            "helpers__text": "macro_rules! joins {\n    ($t:ty) => {\n        pub fn join(text: $t) { let x = 1; }\n    };\n}\n",
+            "helpers__scan": "joins!(&str);\n",
+            "part__b": "use crate::helpers::scan;\nstruct B;\nfn of(b: &B) { scan::join(b.0) }\n",
+        }
+        self.check(**files)
+        files["helpers__scan"] = ""
+        self.check("cannot tell where `scan::join` leads", **files)
+
     def test_a_path_it_cannot_resolve_is_an_error(self):
         self.check("cannot tell where `crate::nowhere::X` leads", part__b="use crate::nowhere::X;\nstruct B(X);\n")
 

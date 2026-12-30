@@ -14,7 +14,7 @@
   - `queue::sweep_thread_senders` and `setup::GkConnectionSetup` are no longer public: only the crate had a use for them.
 - Every public type and trait is in `contracts`, and at the crate's root; there is no other path. The modules `async_api`, `caller`, `config`, `counter`, `error`, `pragma`, `queue`, `read_pool`, `reader`, `reply`, `router`, `rows`, `setup`, `sqltext`, `thread_options`, `u64map` and `writer` are private now: write `adaptif_gatotkaca_sqlite::GkPragmaError`, not `adaptif_gatotkaca_sqlite::pragma::GkPragmaError`. A name used from the root (`GkSqliteDb`, `GkSqliteConfig`, ...) stays as it was.
 - The features `csvtab`, `serde_json`, `preupdate_hook` and `session` are gone, and with `preupdate_hook` the method and trait of that name (`GkPreupdateHook`): they brought in `csv`, `serde_json` and `bindgen`, and with them the `memchr` crate. `modern-full` no longer turns the first two on. An application that needs one turns it on in a `rusqlite` dependency of its own (README, "rusqlite's API").
-- The features that only passed rusqlite's on are gone: `array`, `chrono`, `column_decltype`, `column_metadata`, `jiff`, `modern_sqlite`, `pointer`, `series`, `time`, `unlock_notify`, `url`, `uuid`, `vtab` and `wal`. Turn one on in a `rusqlite` dependency of your own. With every feature on, the crate and all it depends on are 14 packages.
+- The features that only passed rusqlite's on are gone: `array`, `chrono`, `column_decltype`, `column_metadata`, `jiff`, `modern_sqlite`, `pointer`, `series`, `time`, `unlock_notify`, `url`, `uuid`, `vtab` and `wal`. Turn one on in a `rusqlite` dependency of your own. With every feature on, the crate and all it depends on are 13 packages.
 - `bundled` is a feature, on by default: with `default-features = false` the system's SQLite is linked. rusqlite's own default features are off, except `cache`.
 - Every method and future returns `std::io::Result`. `GkSqliteErrorEnum` and `GkPanicError` are gone; `error_code()`, of the new trait `GkErrorInfo`, tells which error a `std::io::Error` is:
   - write `Err(e) if e.error_code() == GkSqliteErrorCode::TIMEOUT` for `Err(GkSqliteErrorEnum::Timeout)`, and `e.sqlite_error()` for the `rusqlite::Error` that was in `SqliteError(e)`. The panics are codes too (`PANIC_TRANSACTION_BODY`, ...).
@@ -35,6 +35,7 @@
 - `PANIC_TRANSACTION_BODY`, `PANIC_CONNECTION_CLOSURE`, `PANIC_CONNECTION_HOOK`, `PANIC_REGISTRATION`, `PANIC_POOLED_READ` and `PANIC_WRITER_START` have the panic's message as their cause.
 - `foldhash` is no longer a direct dependency: the part the crate uses is in `src/helpers/foldhash/`, under its Zlib license, so the crate's license is `(MIT OR Apache-2.0) AND MIT AND Zlib`, with the next entry. It hashes as before. rusqlite still brings the `foldhash` crate in, through `hashlink`.
 - `memchr` is no longer a dependency: the part the crate uses is in `src/helpers/memchr/`, under its MIT license. It finds what it found before. No feature brings the `memchr` crate in either.
+- `simdutf8` is no longer a dependency: the part the crate uses is in `src/helpers/simdutf8/`, under its MIT license. It judges text as before.
 - The sources are in `src/`, in a folder for each part.
 
 ### Fixed

@@ -12,6 +12,7 @@ Scope: `src/helpers/`. Above it: [src](../AGENTS.md), [root](../../AGENTS.md).
 | `memchr/` | search for a byte or a word with SIMD: copied from memchr 2.8.4 |
 | `path.rs` | what a database's path or `file:` URI says |
 | `refcount.rs` | `intrusive_refcount!` |
+| `simdutf8/` | whether bytes are UTF-8, with SIMD: copied from simdutf8 0.1.5 |
 | `sql.rs` | SQL statements put together; keys of registrations |
 | `sqlscan.rs` | reading SQL text (SIMD), quoting, what may stand in a pragma |
 | `text.rs` | building text without `format!` and `write!`; UTF-8 checks |
@@ -32,15 +33,18 @@ Scope: `src/helpers/`. Above it: [src](../AGENTS.md), [root](../../AGENTS.md).
 | a constant | move it to `contracts/constants.rs`; an error message stays in `contracts/errors/error.rs`, named by the caller |
 | crate state (a slot, a queue) | it is no helper: leave it with the state |
 
-## `foldhash/` and `memchr/`: other authors' code
+## `foldhash/`, `memchr/` and `simdutf8/`: other authors' code
 
 - Only what the crate uses is kept (owner): no method, trait implementation, derive or platform beyond that. The compiler says
   nothing of an unused trait method or derive: look for them after taking code over.
 - Keep each file's attribution and the folder's `LICENSE`. State every change to the code at the head of its file.
-- The results stay the original's: `tests/unit/helpers/foldhash.rs`, `tests/unit/helpers/memchr.rs`.
+- The results stay the original's: `tests/unit/helpers/foldhash.rs`, `tests/unit/helpers/memchr.rs`,
+  `tests/unit/helpers/simdutf8.rs`.
 - Take over a fix of the original by hand; the version it is from is in `mod.rs`.
-- `memchr/` on x86_64 compiles neither `*_aarch64.rs` nor `byte_fallback.rs`, and the gate sees neither. After a change, check them
-  in a crate of the folder alone (`--target aarch64-unknown-linux-gnu`).
+- `simdutf8/` is word for word (owner): its `#![allow]` in `mod.rs` is for that alone. Don't restyle it.
+- On x86_64 the gate compiles neither `*_aarch64.rs` and `byte_fallback.rs` of `memchr/`, nor `aarch64.rs` and `neon.rs` of
+  `simdutf8/`. After a change, check them in a crate of the folder alone (`--target aarch64-unknown-linux-gnu`; for
+  `simdutf8/` with `RUSTFLAGS="-C target-feature=+avx2"` too).
 - Not run under miri, in any recipe or gate (owner; `copied_code` in the Justfile).
 
 ## Adding one

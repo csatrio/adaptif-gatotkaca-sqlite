@@ -9,6 +9,7 @@ pub(crate) mod foldhash;
 pub(crate) mod memchr;
 pub(crate) mod path;
 pub(crate) mod refcount;
+pub(crate) mod simdutf8;
 pub(crate) mod sql;
 pub(crate) mod sqlscan;
 pub(crate) mod text;

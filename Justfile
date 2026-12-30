@@ -82,7 +82,7 @@ fast_deadline := "180"
 nightly := "nightly"
 full_deadline := "1800"
 # Copies of battle-tested libraries (src/helpers/AGENTS.md): their tests are not run under miri.
-copied_code := "--skip helpers::foldhash:: --skip helpers::memchr::"
+copied_code := "--skip helpers::foldhash:: --skip helpers::memchr:: --skip helpers::simdutf8::"
 miri_flags := "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
 
 # watch <name> <ceiling seconds> <must run a test: 0|1> <command...>

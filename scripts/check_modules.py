@@ -53,6 +53,8 @@ ITEM = re.compile(
     rf"(?<!['\w])(?:fn|struct|enum|union|trait|type|const(?!\s+(?:unsafe\s+)?fn\b)|static|mod|macro_rules!)\s+(?:mut\s+)?({IDENT})"
 )
 SQL_WORDS = re.compile(rf"\bsql_words!\(\s*(?:pub(?:\([a-z]+\))?\s+)?({IDENT})\s*=")
+MACRO = re.compile(rf"^macro_rules!\s+({IDENT})", re.MULTILINE)
+CALL = re.compile(rf"^({IDENT})!\s*[({{\[]", re.MULTILINE)
 USE = re.compile(r"(?<![\w$])use\s+([^;]+);")
 TYPE = re.compile(rf"^[ \t]*(?:(pub)(\([a-z ]+\))?\s+)?(?:struct|enum|union|type)\s+({IDENT})", re.MULTILINE)
 ATTRIBUTE = re.compile(r"#!?\[(?:[^\[\]]|\[[^\[\]]*\])*\]")
@@ -124,6 +126,17 @@ def use_tree(text, prefix=()):
     yield path, name
 
 
+def items_at(code, wanted):
+    """The names of the items of `code` that are inside `wanted` pairs of braces."""
+    depth, names = 0, set()
+    for match in re.finditer(r"[{}]|" + ITEM.pattern, code):
+        if match.group(0) in "{}":
+            depth += 1 if match.group(0) == "{" else -1
+        elif depth == wanted:
+            names.add(match.group(1))
+    return names
+
+
 class Module:
     def __init__(self, src, file):
         self.file = file
@@ -146,12 +159,12 @@ class Module:
         for match in re.finditer(r"^thread_local!\s*\{", self.body, re.MULTILINE):
             text = self.body[match.start() : block_end(self.body, match.start())]
             self.items.update(re.findall(rf"(?<!')\bstatic\s+({IDENT})", text))
-        depth = 0
-        for match in re.finditer(r"[{}]|" + ITEM.pattern, self.body):
-            if match.group(0) in "{}":
-                depth += 1 if match.group(0) == "{" else -1
-            elif depth == 0:
-                self.items.add(match.group(1))
+        self.items.update(items_at(self.body, 0))
+        # What each macro of this file defines where it is called: the items of its arms.
+        self.macros = {
+            m.group(1): items_at(self.body[m.start() : block_end(self.body, m.start())], 2)
+            for m in MACRO.finditer(self.body)
+        }
 
     def line(self, at):
         return self.code.count("\n", 0, at) + 1
@@ -163,6 +176,10 @@ class Crate:
         for file in sorted(src.rglob("*.rs")):
             module = Module(src, file)
             self.modules[module.path] = module
+        macros = {name: items for module in self.modules.values() for name, items in module.macros.items()}
+        for module in self.modules.values():
+            for match in CALL.finditer(module.body):
+                module.items |= macros.get(match.group(1), set())
         self.unresolved = []
 
     def lookup(self, module, name, seen=frozenset()):

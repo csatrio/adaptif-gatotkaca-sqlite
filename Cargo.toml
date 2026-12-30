@@ -7,7 +7,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 rust-version = "1.93"
-# Zlib: `src/helpers/foldhash/`, and MIT alone: `src/helpers/memchr/`, each copied from the crate of that name.
+# Zlib: `src/helpers/foldhash/`, and MIT alone: `src/helpers/memchr/` and `src/helpers/simdutf8/`, each copied from the crate of that name.
 license = "(MIT OR Apache-2.0) AND MIT AND Zlib"
 
 [package]
@@ -43,7 +43,6 @@ adaptif-gatotkaca-utils = "0.20.0"
 # Not pinned on purpose: always the latest rusqlite. (crates.io refuses "*", so this is a floor with no ceiling.)
 # Without its defaults: `cache` is what the crate uses of them. The rest is behind the features below.
 rusqlite = { version = ">=0.44", default-features = false, features = ["cache", "fallible_uint"] }
-simdutf8 = "0.1.5"
 
 # `bundled`: SQLite is compiled in. Without it, the system's is linked.
 # The others are the rusqlite features this crate has code for: each turns on rusqlite's of the same name and the methods it

@@ -6,7 +6,7 @@
 //! to a `String` ([`push_int`], [`push_real`], [`push_hex`], [`push_ascii_lowercase`]) or to a `Formatter`
 //! ([`write_all`]).
 //!
-//! Digits are made as bytes, and become a `&str` through [`utf8`], with no `unsafe`: `simdutf8` checks a chunk of
+//! Digits are made as bytes, and become a `&str` through [`utf8`], with no `unsafe`: `simdutf8/` checks a chunk of
 //! hexadecimal, and the standard library an integer, which is too short for SIMD to pay.
 
 // ============================================================================
@@ -14,6 +14,7 @@
 // ============================================================================
 
 use crate::contracts::{DECIMAL_LEN, GkDecimal, constants};
+use crate::helpers::simdutf8::basic;
 use std::{
     fmt::{self, Write},
     str::Utf8Error,
@@ -31,7 +32,7 @@ const SHORT_UTF8: usize = 32;
 #[inline]
 pub(crate) fn utf8(bytes: &[u8]) -> Result<&str, Utf8Error> {
     if bytes.len() >= SHORT_UTF8
-        && let Ok(text) = simdutf8::basic::from_utf8(bytes)
+        && let Ok(text) = basic::from_utf8(bytes)
     {
         return Ok(text);
     }
