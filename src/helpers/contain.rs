@@ -5,6 +5,8 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::constants;
+use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 // ============================================================================
@@ -23,4 +25,24 @@ pub(crate) fn contain<R>(f: impl FnOnce() -> R) -> Option<R> {
             None
         }
     }
+}
+
+/// [`contain`], for a caller that passes the panic on: `Err` is its message.
+pub(crate) fn contain_message<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(result) => Ok(result),
+        Err(payload) => Err(panic_message(payload)),
+    }
+}
+
+/// The message of a panic, whose payload goes no further.
+pub(crate) fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or(constants::PANIC_WITHOUT_MESSAGE)
+        .to_owned();
+    contain(move || drop(payload));
+    message
 }

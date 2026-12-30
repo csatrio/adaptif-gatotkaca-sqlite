@@ -9,7 +9,7 @@
 
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkMemoryBudget, GkPanicError, GkParam, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
+    GkArc, GkMemoryBudget, GkParam, GkSqliteConfig, GkSqliteDb, GkSqliteError, GkSqliteErrorCode,
     GkSqliteValue, GkToSql, gk_named_params, gk_params, rusqlite,
 };
 use rusqlite::types::{Assign, Null, ToSql, Value, ValueRef};
@@ -90,9 +90,10 @@ fn any_to_sql_value_binds_in_every_parameter_form() {
     assert!(
         matches!(
             too_big,
-            Err(GkSqliteErrorEnum::SqliteError(
-                rusqlite::Error::ToSqlConversionFailure(_)
-            ))
+            Err(GkSqliteError {
+                cause: GkErrorCause::Sqlite(rusqlite::Error::ToSqlConversionFailure(_)),
+                ..
+            })
         ),
         "{too_big:?}"
     );
@@ -206,9 +207,10 @@ fn any_to_sql_type_binds_through_the_wrapper() {
     assert!(
         matches!(
             refused,
-            Err(GkSqliteErrorEnum::SqliteError(
-                rusqlite::Error::ToSqlConversionFailure(_)
-            ))
+            Err(GkSqliteError {
+                cause: GkErrorCause::Sqlite(rusqlite::Error::ToSqlConversionFailure(_)),
+                ..
+            })
         ),
         "{refused:?}"
     );
@@ -267,12 +269,12 @@ fn a_type_of_a_rusqlite_feature_binds_too() {
 
 #[derive(Debug)]
 enum MyError {
-    Db(GkSqliteErrorEnum),
+    Db(GkSqliteError),
     Odd(i64),
 }
 
-impl From<GkSqliteErrorEnum> for MyError {
-    fn from(e: GkSqliteErrorEnum) -> Self {
+impl From<GkSqliteError> for MyError {
+    fn from(e: GkSqliteError) -> Self {
         Self::Db(e)
     }
 }
@@ -294,21 +296,23 @@ fn query_helpers_behave_as_rusqlites() {
     });
     assert!(matches!(
         none,
-        Err(GkSqliteErrorEnum::SqliteError(
-            rusqlite::Error::QueryReturnedNoRows
-        ))
+        Err(GkSqliteError {
+            cause: GkErrorCause::Sqlite(rusqlite::Error::QueryReturnedNoRows),
+            ..
+        })
     ));
     let many = db.query_one("SELECT name FROM t", (), |r| r.get::<_, String>(0));
     assert!(matches!(
         many,
-        Err(GkSqliteErrorEnum::SqliteError(
-            rusqlite::Error::QueryReturnedMoreThanOneRow
-        ))
+        Err(GkSqliteError {
+            cause: GkErrorCause::Sqlite(rusqlite::Error::QueryReturnedMoreThanOneRow),
+            ..
+        })
     ));
 
     let checked: Result<i64, MyError> =
         db.query_row_and_then("SELECT id FROM t WHERE id = 3", (), |r| {
-            let id: i64 = r.get(0).map_err(GkSqliteErrorEnum::from)?;
+            let id: i64 = r.get(0).map_err(GkSqliteError::from)?;
             if id % 2 == 1 {
                 Err(MyError::Odd(id))
             } else {
@@ -322,7 +326,7 @@ fn query_helpers_behave_as_rusqlites() {
     let all: Result<Vec<i64>, MyError> =
         db.query_and_then("SELECT id FROM t ORDER BY id", (), |r| {
             seen += 1;
-            let id: i64 = r.get(0).map_err(GkSqliteErrorEnum::from)?;
+            let id: i64 = r.get(0).map_err(GkSqliteError::from)?;
             if id == 2 {
                 Err(MyError::Odd(id))
             } else {
@@ -333,17 +337,23 @@ fn query_helpers_behave_as_rusqlites() {
     assert_eq!(seen, 2);
     let evens: Result<Vec<i64>, MyError> =
         db.query_and_then("SELECT id FROM t WHERE id % 2 = 0", (), |r| {
-            Ok(r.get(0).map_err(GkSqliteErrorEnum::from)?)
+            Ok(r.get(0).map_err(GkSqliteError::from)?)
         });
     assert_eq!(evens.unwrap(), [2]);
     // The database's own errors come through as the caller's type.
     let failed: Result<i64, MyError> = db.query_row_and_then("SELECT nope FROM t", (), |r| {
-        Ok(r.get(0).map_err(GkSqliteErrorEnum::from)?)
+        Ok(r.get(0).map_err(GkSqliteError::from)?)
     });
     let Err(MyError::Db(inner)) = failed else {
         panic!("{failed:?}");
     };
-    assert!(matches!(inner, GkSqliteErrorEnum::SqliteError(_)));
+    assert!(matches!(
+        inner,
+        GkSqliteError {
+            code: GkSqliteErrorCode::SQLITE,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -508,7 +518,13 @@ fn a_setting_that_ends_the_open_transaction_is_refused() {
     db.execute_batch("BEGIN; INSERT INTO t (id, name) VALUES (1, 'a')")
         .unwrap();
     let ended = db.apply_to_connections(|conn, _| conn.execute_batch("ROLLBACK"));
-    assert!(matches!(ended, Err(GkSqliteErrorEnum::InvalidInput(_))));
+    assert!(matches!(
+        ended,
+        Err(GkSqliteError {
+            code: GkSqliteErrorCode::INVALID_INPUT,
+            ..
+        })
+    ));
     // The transaction is gone: what follows runs on its own.
     assert!(!db.in_transaction());
     db.execute("INSERT INTO t (id, name) VALUES (3, 'c')", ())
@@ -676,7 +692,13 @@ fn a_keyed_setting_changed_often_is_applied_once_by_a_new_reader() {
 fn a_setting_that_leaves_a_transaction_open_is_refused() {
     let (_dir, db) = open();
     let opened = db.apply_to_connections(|conn, _| conn.execute_batch("BEGIN"));
-    assert!(matches!(opened, Err(GkSqliteErrorEnum::InvalidInput(_))));
+    assert!(matches!(
+        opened,
+        Err(GkSqliteError {
+            code: GkSqliteErrorCode::INVALID_INPUT,
+            ..
+        })
+    ));
     // Rolled back: writes commit, and the readers never got it.
     db.execute("INSERT INTO t (id, name) VALUES (1, 'a')", ())
         .unwrap();
@@ -937,9 +959,8 @@ fn a_blob_is_written_in_a_transaction_and_read_on_a_reader() {
     db.execute("INSERT INTO t (id, data) VALUES (1, zeroblob(8))", ())
         .unwrap();
     db.blob_write("main", "t", "data", 1, |blob| {
-        blob.write_all(b"gatotkac").map_err(|e| {
-            GkSqliteErrorEnum::SqliteError(rusqlite::Error::ToSqlConversionFailure(e.into()))
-        })
+        blob.write_all(b"gatotkac")
+            .map_err(|e| GkSqliteError::from(rusqlite::Error::ToSqlConversionFailure(e.into())))
     })
     .unwrap();
     let read = db
@@ -1131,7 +1152,7 @@ fn savepoints_nest_and_roll_back_on_their_own() {
 // ============================================================================
 
 /// `(mmap_size, cache_size)` of a connection.
-fn memory_of(conn: &rusqlite::Connection) -> Result<(i64, i64), GkSqliteErrorEnum> {
+fn memory_of(conn: &rusqlite::Connection) -> Result<(i64, i64), GkSqliteError> {
     let mmap = conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?;
     let cache = conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
     Ok((mmap, cache))
@@ -1174,7 +1195,13 @@ fn a_small_system_sets_every_connections_memory_when_opening() {
     let bad = GkSqliteConfig::builder()
         .reader_memory(GkMemoryBudget::new(-1, 512))
         .build();
-    assert!(matches!(bad, Err(GkSqliteErrorEnum::InvalidInput(_))));
+    assert!(matches!(
+        bad,
+        Err(GkSqliteError {
+            code: GkSqliteErrorCode::INVALID_INPUT,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -1213,11 +1240,17 @@ fn memory_is_changed_at_run_time_for_every_connection_and_for_one_thread() {
     assert_eq!(reader_memory(&db), (8 << 20, -4096));
     assert!(matches!(
         db.set_memory(GkMemoryBudget::new(0, 0)),
-        Err(GkSqliteErrorEnum::InvalidInput(_))
+        Err(GkSqliteError {
+            code: GkSqliteErrorCode::INVALID_INPUT,
+            ..
+        })
     ));
     assert!(matches!(
         db.set_thread_reader_memory(Some(GkMemoryBudget::new(-5, 10))),
-        Err(GkSqliteErrorEnum::InvalidInput(_))
+        Err(GkSqliteError {
+            code: GkSqliteErrorCode::INVALID_INPUT,
+            ..
+        })
     ));
 }
 
@@ -1324,7 +1357,10 @@ fn memory_is_sized_from_the_database_by_default() {
     for bad in [0, -1, i64::from(i32::MAX) + 1] {
         assert!(matches!(
             GkSqliteConfig::builder().max_auto_cache_kib(bad).build(),
-            Err(GkSqliteErrorEnum::InvalidInput(_))
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::INVALID_INPUT,
+                ..
+            })
         ));
     }
 
@@ -1400,7 +1436,13 @@ fn a_journal_mode_sqlite_refuses_at_run_time_is_an_error() {
     let db = GkSqliteDb::open(":memory:", GkSqliteConfig::default()).unwrap();
     let refused = db.pragma_update(None, "journal_mode", "wal");
     assert!(
-        matches!(&refused, Err(GkSqliteErrorEnum::JournalModeRefused { kept, .. }) if kept.eq_ignore_ascii_case("memory")),
+        matches!(
+            &refused,
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::JOURNAL_MODE_REFUSED,
+                ..
+            })
+        ),
         "{refused:?}"
     );
     // One it can take is set, as before.
@@ -1512,7 +1554,10 @@ fn a_panic_on_a_connection_does_not_claim_a_rollback() {
     });
     assert!(matches!(
         outcome,
-        Err(GkSqliteErrorEnum::Panic(GkPanicError::CONNECTION_CLOSURE))
+        Err(GkSqliteError {
+            code: GkSqliteErrorCode::PANIC_CONNECTION_CLOSURE,
+            ..
+        })
     ));
 }
 
@@ -1523,11 +1568,17 @@ fn the_temp_schema_is_not_copied_and_an_empty_database_serializes() {
     let nothing = None::<fn(rusqlite::backup::Progress)>;
     assert!(matches!(
         db.backup("TEMP", dir.path().join("copy.db"), nothing),
-        Err(GkSqliteErrorEnum::InvalidInput(_))
+        Err(GkSqliteError {
+            code: GkSqliteErrorCode::INVALID_INPUT,
+            ..
+        })
     ));
     assert!(matches!(
         db.serialize("temp"),
-        Err(GkSqliteErrorEnum::InvalidInput(_))
+        Err(GkSqliteError {
+            code: GkSqliteErrorCode::INVALID_INPUT,
+            ..
+        })
     ));
     let memory = GkSqliteDb::open_in_memory().unwrap();
     assert!(memory.serialize("main").unwrap().is_empty());

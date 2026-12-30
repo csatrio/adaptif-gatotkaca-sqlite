@@ -6,7 +6,7 @@ use crate::fixtures::ints;
 use crate::fixtures::open_in;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkCallerId, GkReplySender, GkSqlText, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
+    GkArc, GkCallerId, GkReplySender, GkSqlText, GkSqliteConfig, GkSqliteDb, GkSqliteError,
     GkSqliteMsg, GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome, rusqlite,
 };
 use std::{
@@ -21,7 +21,7 @@ const FK_SCHEMA: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY);
     CREATE TABLE c(p REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED);
     CREATE TABLE i(p REFERENCES p(id));";
 
-fn kind<T>(r: &Result<T, GkSqliteErrorEnum>) -> String {
+fn kind<T>(r: &Result<T, GkSqliteError>) -> String {
     match r {
         Ok(_) => "Ok".into(),
         Err(e) => format!("Err({e})"),
@@ -33,7 +33,7 @@ fn kind<T>(r: &Result<T, GkSqliteErrorEnum>) -> String {
 fn batches_in_one_commit(
     db: &GkSqliteDb,
     batches: &[&str],
-) -> Vec<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>> {
+) -> Vec<Result<GkSqliteWriteOutcome, GkSqliteError>> {
     static STARTED: AtomicBool = AtomicBool::new(false);
     STARTED.store(false, Ordering::SeqCst);
     thread::scope(|scope| {
@@ -195,8 +195,8 @@ fn a_savepoint_guard_whose_commit_fails_leaves_no_transaction_open() {
     );
 }
 
-/// The same defect through `finish()` with `DropBehavior::Commit`: rusqlite answers `Ok` (commit failed, so it rolled
-/// back and released), the crate answers `no such savepoint` and leaves the transaction open.
+/// The same defect through `finish()` with `DropBehavior::Commit`: the crate answered `no such savepoint` and left the
+/// transaction open. rusqlite rolls back, and answers `Ok` with the writes lost: here that is the commit's error.
 #[test]
 fn a_savepoint_guard_that_finishes_by_a_failed_commit_leaves_no_transaction_open() {
     use rusqlite::DropBehavior;
@@ -219,8 +219,8 @@ fn a_savepoint_guard_that_finishes_by_a_failed_commit_leaves_no_transaction_open
     let held = db.in_transaction();
     let _ = db.execute("ROLLBACK", ());
     assert!(
-        finished.is_ok() && !held,
-        "finish() answered {} and in_transaction={held}; rusqlite answers Ok and is back in autocommit",
+        kind(&finished).contains("FOREIGN KEY") && !held,
+        "finish() answered {} and in_transaction={held}",
         kind(&finished)
     );
 }

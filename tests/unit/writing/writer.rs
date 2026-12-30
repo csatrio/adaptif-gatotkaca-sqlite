@@ -5,7 +5,7 @@
 // ============================================================================
 
 use crate::contracts::*;
-use crate::{GkArc, GkBackgroundError, GkPanicError};
+use crate::{GkArc, GkSqliteError, GkSqliteErrorCode};
 use std::time::{Duration, Instant};
 
 // ============================================================================
@@ -50,14 +50,20 @@ fn a_panic_of_the_writers_own_code_is_survived_every_time() {
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             if let Some(error) = errors.take() {
-                return error == GkBackgroundError::WRITER_PANICKED;
+                return error.code == GkSqliteErrorCode::WRITER_PANICKED;
             }
             std::thread::yield_now();
         }
         false
     };
-    let lost = |result: Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>| {
-        matches!(result, Err(GkSqliteErrorEnum::Panic(GkPanicError::WRITER)))
+    let lost = |result: Result<GkSqliteWriteOutcome, GkSqliteError>| {
+        matches!(
+            result,
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::PANIC_WRITER,
+                ..
+            })
+        )
     };
     // The last number there is goes to the `BEGIN`: the panic comes in an open transaction.
     db.execute("BEGIN", ()).unwrap();
@@ -66,7 +72,10 @@ fn a_panic_of_the_writers_own_code_is_survived_every_time() {
     // The transaction is gone and its thread is told; the `ROLLBACK` acknowledges it.
     assert!(matches!(
         db.execute("INSERT INTO t VALUES (2)", ()),
-        Err(GkSqliteErrorEnum::TransactionAborted)
+        Err(GkSqliteError {
+            code: GkSqliteErrorCode::TRANSACTION_ABORTED,
+            ..
+        })
     ));
     db.execute("ROLLBACK", ()).unwrap();
     for id in 0..20 {
@@ -82,5 +91,5 @@ fn a_panic_of_the_writers_own_code_is_survived_every_time() {
     assert_eq!(kept, 0);
     // `Ok`: the thread had not panicked.
     GkSqliteDb::close(&mut db).unwrap();
-    assert_eq!(errors.take(), None);
+    assert!(errors.take().is_none());
 }

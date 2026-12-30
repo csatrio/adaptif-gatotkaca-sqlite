@@ -35,7 +35,7 @@ pub struct GkReadPool<E: BlockingExecutor> {
 ///
 /// `spawn_read` takes `read` when it is called, not when its future is first polled, and runs it once on some thread,
 /// or drops it. The future gives what `read` returned, or `None` if it was not run (the read's future then ends with
-/// [`ReadNotRun`](crate::GkSqliteErrorEnum::ReadNotRun)). Dropping the future does not take the
+/// [`READ_NOT_RUN`](GkSqliteErrorCode::READ_NOT_RUN.error())). Dropping the future does not take the
 /// read back. `read` catches its own panics.
 ///
 /// Each thread that runs reads gets a read connection of each database it reads, kept until the thread exits or the
@@ -72,7 +72,7 @@ pub trait GkPooling: GkDbAsyncRead {
     /// Reads on `pool`. Give a clone or a reference to keep the executor the application's. Reads it takes run even if
     /// it is shut down while they are queued, when the executor keeps that promise of `spawn_mandatory`. Reads handed
     /// to a shut-down executor that does not run them end with
-    /// [`ReadNotRun`](crate::GkSqliteErrorEnum::ReadNotRun). How many threads read, and so how many
+    /// [`READ_NOT_RUN`](GkSqliteErrorCode::READ_NOT_RUN.error()). How many threads read, and so how many
     /// read connections each database gets, is the executor's own setting: threads that exit when idle close their
     /// connections and open new ones when they come back.
     fn with_pool(pool: Self::Executor) -> Self;

@@ -6,7 +6,7 @@ use crate::fixtures::int;
 use crate::fixtures::open_with;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkJournalMode, GkMemoryBudget, GkPragmaValue, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
+    GkJournalMode, GkMemoryBudget, GkPragmaValue, GkSqliteConfig, GkSqliteDb, GkSqliteError,
     GkSqlitePragmas, rusqlite,
 };
 use std::{
@@ -54,14 +54,23 @@ fn a_read_in_a_transaction_lost_for_being_idle_says_so() {
     for _ in 0..2 {
         let read = tx.query_row("SELECT count(*) FROM t", (), |r| r.get::<_, i64>(0));
         assert!(
-            matches!(read, Err(GkSqliteErrorEnum::TransactionAborted)),
+            matches!(
+                read,
+                Err(GkSqliteError {
+                    code: GkSqliteErrorCode::TRANSACTION_ABORTED,
+                    ..
+                })
+            ),
             "{read:?}"
         );
     }
     let records = db.query_records("SELECT count(*) FROM t", ());
     assert!(matches!(
         records,
-        Err(GkSqliteErrorEnum::TransactionAborted)
+        Err(GkSqliteError {
+            code: GkSqliteErrorCode::TRANSACTION_ABORTED,
+            ..
+        })
     ));
     // Another thread lost nothing, and reads.
     let other = thread::scope(|s| {
@@ -145,8 +154,15 @@ fn a_row_callback_that_writes_without_wal_is_told_at_once() {
             ))
         })
         .unwrap();
-    let refused =
-        |r: &Result<(), GkSqliteErrorEnum>| matches!(r, Err(GkSqliteErrorEnum::InvalidInput(_)));
+    let refused = |r: &Result<(), GkSqliteError>| {
+        matches!(
+            r,
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::INVALID_INPUT,
+                ..
+            })
+        )
+    };
     let (one, batch, closure) = &answers[0];
     assert!(
         refused(one) && refused(batch) && refused(closure),
@@ -216,9 +232,10 @@ fn a_read_only_execute_in_a_row_callback_is_not_the_threads_last_write() {
         assert!(
             matches!(
                 pragma,
-                Err(GkSqliteErrorEnum::SqliteError(
-                    rusqlite::Error::ExecuteReturnedResults
-                ))
+                Err(GkSqliteError {
+                    cause: GkErrorCause::Sqlite(rusqlite::Error::ExecuteReturnedResults),
+                    ..
+                })
             ),
             "{pragma:?}"
         );

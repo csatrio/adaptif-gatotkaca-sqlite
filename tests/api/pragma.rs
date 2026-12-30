@@ -3,7 +3,7 @@
 // ============================================================================
 
 use adaptif_gatotkaca_sqlite::GkCompactStr;
-use adaptif_gatotkaca_sqlite::GkSqliteErrorEnum;
+use adaptif_gatotkaca_sqlite::GkSqliteError;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
@@ -209,10 +209,9 @@ fn extras_apply_in_order() {
 fn an_extra_pragma_sqlite_does_not_know_is_refused() {
     let (_d, _p, conn) = fresh();
     let misspelt = GkSqlitePragmas::none().with_extra("foriegn_keys", GkPragmaValue::Bool(true));
-    assert!(matches!(
-        misspelt.apply(&conn),
-        Err(GkSqliteErrorEnum::InvalidInput(_))
-    ));
+    let error = misspelt.apply(&conn).unwrap_err();
+    assert_eq!(error.code, GkSqliteErrorCode::UNKNOWN_PRAGMA);
+    assert!(error.to_string().contains("foriegn_keys"));
     // A known one is applied.
     GkSqlitePragmas::none()
         .with_extra("user_version", GkPragmaValue::Int(3))
@@ -253,10 +252,9 @@ fn apply_on_shared_memory_uri() {
     let w = Connection::open_with_flags(uri, flags).unwrap();
     // An in-memory database cannot use WAL: SQLite keeps "memory", and `apply` says so, with why.
     let refused = GkSqlitePragmas::writer_default().apply(&w);
-    assert!(matches!(
-        refused,
-        Err(GkSqliteErrorEnum::JournalModeRefused { ref kept, requested: GkJournalMode::Wal }) if kept == "memory"
-    ));
+    let error = refused.unwrap_err();
+    assert_eq!(error.code, GkSqliteErrorCode::JOURNAL_MODE_REFUSED);
+    assert!(error.to_string().contains("SQLite kept `memory`"));
     GkSqlitePragmas::writer_default()
         .with_journal_mode(GkJournalMode::Memory)
         .apply(&w)
@@ -269,10 +267,8 @@ fn apply_on_shared_memory_uri() {
     let Err(error) = on_disk else {
         panic!("DELETE on an in-memory database was not refused");
     };
-    assert!(matches!(
-        error,
-        GkSqliteErrorEnum::JournalModeRefused { ref kept, requested: GkJournalMode::Delete } if kept == "memory"
-    ));
+    assert_eq!(error.code, GkSqliteErrorCode::JOURNAL_MODE_REFUSED);
+    assert!(error.to_string().contains("SQLite kept `memory`"));
     assert!(error.to_string().contains("keeps its journal in memory"));
     w.execute_batch("CREATE TABLE t(x);").unwrap();
     let r = Connection::open_with_flags(
@@ -380,7 +376,10 @@ fn apply_maps_validation_failure_to_invalid_input_without_touching_connection() 
         .with_extra("a;b", GkPragmaValue::Int(1));
     // BRANCH: expect InvalidInput carrying the static message
     match p.apply(&conn) {
-        Err(GkSqliteErrorEnum::InvalidInput(msg)) => {
+        Err(GkSqliteError {
+            cause: GkErrorCause::Text(msg),
+            ..
+        }) => {
             assert_eq!(msg, GkPragmaError::INVALID_NAME.message());
         }
         other => panic!("unexpected: {other:?}"),

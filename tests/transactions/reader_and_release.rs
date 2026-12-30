@@ -8,7 +8,7 @@ use crate::fixtures::block_on;
 use crate::fixtures::ints;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkJournalMode, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqlitePragmas, rusqlite,
+    GkJournalMode, GkSqliteConfig, GkSqliteDb, GkSqliteError, GkSqlitePragmas, rusqlite,
 };
 use rusqlite::Connection;
 use std::{
@@ -17,10 +17,13 @@ use std::{
 };
 
 /// The standard library's `Wake` takes an `Arc`.
-fn kind<T>(r: &Result<T, GkSqliteErrorEnum>) -> String {
+fn kind<T>(r: &Result<T, GkSqliteError>) -> String {
     match r {
         Ok(_) => "Ok".into(),
-        Err(GkSqliteErrorEnum::SqliteError(e)) => format!("Err({e})"),
+        Err(GkSqliteError {
+            cause: GkErrorCause::Sqlite(e),
+            ..
+        }) => format!("Err({e})"),
         Err(e) => format!("Err({e:?})"),
     }
 }
@@ -360,7 +363,13 @@ mod reader_opened_behind_a_lock {
         });
         other.execute_batch("ROLLBACK").unwrap();
         eprintln!("busy_timeout {BUSY:?}: {} after {waited:?}", kind(&first));
-        assert!(matches!(first, Err(GkSqliteErrorEnum::Timeout)));
+        assert!(matches!(
+            first,
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::TIMEOUT,
+                ..
+            })
+        ));
         // Generous: 15 times the timeout, on a machine that is not quiet. It waits 5.4 s.
         assert!(
             waited < Duration::from_secs(3),

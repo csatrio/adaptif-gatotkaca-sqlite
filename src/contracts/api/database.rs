@@ -5,8 +5,8 @@
 // ============================================================================
 
 use crate::contracts::{
-    GkBackgroundErrors, GkConnectionOptions, GkSqliteCommitCounter, GkSqliteConfig,
-    GkSqliteErrorEnum, GkSqliteMsg, GkSqliteWriterHandle, GkWriterTx,
+    GkBackgroundErrors, GkConnectionOptions, GkSqliteCommitCounter, GkSqliteConfig, GkSqliteError,
+    GkSqliteMsg, GkSqliteWriterHandle, GkWriterTx,
 };
 use crate::reader::GkSlotRegistry;
 use crate::setup::GkSetupList;
@@ -50,7 +50,7 @@ pub struct GkSqliteDb {
 /// Opening, closing and describing a database.
 pub trait GkDatabase: Intrusive + Sized {
     /// Opens or creates a new SQLite database in WAL mode with read/write routing.
-    fn open(path: &str, config: GkSqliteConfig) -> Result<GkArc<Self>, GkSqliteErrorEnum>;
+    fn open(path: &str, config: GkSqliteConfig) -> Result<GkArc<Self>, GkSqliteError>;
 
     /// The number of this database in the process: no two that were opened share one.
     fn id(&self) -> u64;
@@ -80,7 +80,7 @@ pub trait GkDatabase: Intrusive + Sized {
     /// while let Some(error) = db.background_errors().take() {
     ///     eprintln!("{error}");
     /// }
-    /// # Ok::<(), adaptif_gatotkaca_sqlite::GkSqliteErrorEnum>(())
+    /// # Ok::<(), adaptif_gatotkaca_sqlite::GkSqliteError>(())
     /// ```
     fn background_errors(&self) -> &GkArc<GkBackgroundErrors>;
 
@@ -88,9 +88,9 @@ pub trait GkDatabase: Intrusive + Sized {
     fn writer_sender(&self) -> GkArc<GkWriterTx<GkSqliteMsg>>;
 
     /// Closes the calling thread's reader and, when `this` is the only handle, flushes and stops the writer.
-    fn close(this: &mut GkArc<Self>) -> Result<(), GkSqliteErrorEnum>;
+    fn close(this: &mut GkArc<Self>) -> Result<(), GkSqliteError>;
 
     /// A private in-memory database with the default configuration, as rusqlite's `Connection::open_in_memory`. All
     /// of its connections share it.
-    fn open_in_memory() -> Result<GkArc<Self>, GkSqliteErrorEnum>;
+    fn open_in_memory() -> Result<GkArc<Self>, GkSqliteError>;
 }

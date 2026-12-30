@@ -57,15 +57,18 @@ impl GkAsyncSession {
         )));
     }
 
-    fn send(&self, msg: GkSqliteMsg) -> Result<(), GkSqliteErrorEnum> {
+    fn send(&self, msg: GkSqliteMsg) -> Result<(), GkSqliteError> {
         self.db
             .writer
             .sender()
             .send(msg)
-            .map_err(|_| GkSqliteErrorEnum::WriterDead)
+            .map_err(|_| GkSqliteErrorCode::WRITER_DEAD.error())
     }
 
     fn execute(&mut self, cmd: GkSqliteWriteCommand) -> GkSqliteFuture<GkSqliteWriteOutcome> {
+        if let Err(e) = self.db.tell_owed() {
+            return GkSqliteFuture::ready(Err(e));
+        }
         self.send_unwind();
         let session_id = self.id;
         GkSqliteFuture::from_writer(self.db.writer.submit(|reply| GkSqliteMsg::SessionExecute {
@@ -76,6 +79,9 @@ impl GkAsyncSession {
     }
 
     fn query(&mut self, cmd: GkSqliteReadCommand) -> GkSqliteFuture<Vec<GkSqliteRowRecord>> {
+        if let Err(e) = self.db.tell_owed() {
+            return GkSqliteFuture::ready(Err(e));
+        }
         self.send_unwind();
         let session_id = self.id;
         GkSqliteFuture::from_rows(
@@ -89,6 +95,9 @@ impl GkAsyncSession {
     }
 
     fn savepoint(&mut self, action: GkSavepointAction) -> GkSqliteFuture<()> {
+        if let Err(e) = self.db.tell_owed() {
+            return GkSqliteFuture::ready(Err(e));
+        }
         self.send_unwind();
         let session_id = self.id;
         GkSqliteFuture::from_writer(
@@ -225,7 +234,7 @@ macro_rules! async_guard {
 
         fn savepoint(
             &mut self,
-        ) -> impl Future<Output = Result<GkAsyncSavepoint<'_>, GkSqliteErrorEnum>> + Send + '_ {
+        ) -> impl Future<Output = Result<GkAsyncSavepoint<'_>, GkSqliteError>> + Send + '_ {
             let depth = self.depth + 1;
             let name = [
                 constants::SAVEPOINT_NAME_PREFIX,
@@ -238,7 +247,7 @@ macro_rules! async_guard {
         fn savepoint_with_name(
             &mut self,
             name: &str,
-        ) -> impl Future<Output = Result<GkAsyncSavepoint<'_>, GkSqliteErrorEnum>> + Send + '_ {
+        ) -> impl Future<Output = Result<GkAsyncSavepoint<'_>, GkSqliteError>> + Send + '_ {
             let depth = self.depth + 1;
             GkAsyncSavepoint::open(self.session(), name.into(), depth)
         }
@@ -310,7 +319,7 @@ impl<'a> GkAsyncSavepoint<'a> {
         session: &'a mut GkAsyncSession,
         name: GkCompactStr,
         depth: u32,
-    ) -> impl Future<Output = Result<Self, GkSqliteErrorEnum>> + Send + 'a {
+    ) -> impl Future<Output = Result<Self, GkSqliteError>> + Send + 'a {
         let opened = session.savepoint(GkSavepointAction::Savepoint(name.clone()));
         let mut guard = Self {
             name,
@@ -403,14 +412,14 @@ where
     T: Send,
     F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
 {
-    type Output = Result<T, GkSqliteErrorEnum>;
+    type Output = Result<T, GkSqliteError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let records = std::task::ready!(Pin::new(&mut this.records).poll(cx));
         Poll::Ready(match this.f.take() {
             Some(f) => records.and_then(|records| GkSqliteDb::map_first_record(records, f)),
-            None => Err(GkSqliteErrorEnum::Panic(GkPanicError::FUTURE_POLLED_AGAIN)),
+            None => Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.error()),
         })
     }
 }
@@ -420,14 +429,14 @@ where
     T: Send,
     F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
 {
-    type Output = Result<Vec<T>, GkSqliteErrorEnum>;
+    type Output = Result<Vec<T>, GkSqliteError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let records = std::task::ready!(Pin::new(&mut this.records).poll(cx));
         Poll::Ready(match this.f.take() {
             Some(f) => records.and_then(|records| GkSqliteDb::map_records(records, f)),
-            None => Err(GkSqliteErrorEnum::Panic(GkPanicError::FUTURE_POLLED_AGAIN)),
+            None => Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.error()),
         })
     }
 }
@@ -457,11 +466,11 @@ pub(crate) enum GkBeginState {
     Unsent(TransactionBehavior),
     /// Sent to the writer; the ticket settles who ends the session if this future is dropped first.
     Sent(
-        GkReplyReceiver<Result<u64, GkSqliteErrorEnum>>,
+        GkReplyReceiver<Result<u64, GkSqliteError>>,
         GkArc<GkBeginTicket>,
     ),
     /// Could not be sent.
-    Failed(Option<GkSqliteErrorEnum>),
+    Failed(Option<GkSqliteError>),
     /// Answered.
     Done,
 }
@@ -483,7 +492,7 @@ impl std::fmt::Debug for GkBeginFuture {
 }
 
 impl Future for GkBeginFuture {
-    type Output = Result<GkAsyncTransaction, GkSqliteErrorEnum>;
+    type Output = Result<GkAsyncTransaction, GkSqliteError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -500,14 +509,12 @@ impl Future for GkBeginFuture {
             GkBeginState::Failed(error) => {
                 let error = error
                     .take()
-                    .unwrap_or(GkSqliteErrorEnum::Panic(GkPanicError::FUTURE_POLLED_AGAIN));
+                    .unwrap_or(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.error());
                 this.state = GkBeginState::Done;
                 return Poll::Ready(Err(error));
             }
             GkBeginState::Done => {
-                return Poll::Ready(Err(GkSqliteErrorEnum::Panic(
-                    GkPanicError::FUTURE_POLLED_AGAIN,
-                )));
+                return Poll::Ready(Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.error()));
             }
         };
         // Answered: from here the transaction, if any, is the guard's to end, not this future's.
@@ -525,7 +532,7 @@ impl Future for GkBeginFuture {
             // Only `Sent` has a reply, and only a future with a database is sent.
             (Ok(Ok(_)), None) => unreachable!("{}", error::BEGIN_WITHOUT_DATABASE),
             (Ok(Err(e)), _) => Err(e),
-            (Err(_), _) => Err(GkSqliteErrorEnum::WriterDead),
+            (Err(_), _) => Err(GkSqliteErrorCode::WRITER_DEAD.error()),
         })
     }
 }
@@ -555,8 +562,7 @@ impl Drop for GkBeginFuture {
 // ============================================================================
 
 /// The error of an async transaction begun on a database taken out of its `GkArc`.
-const NOT_IN_A_GKARC: GkSqliteErrorEnum =
-    GkSqliteErrorEnum::InvalidInput(error::TRANSACTION_NOT_IN_A_GKARC);
+const NOT_IN_A_GKARC: GkSqliteError = GkSqliteError::invalid(error::TRANSACTION_NOT_IN_A_GKARC);
 
 impl GkSqliteDb {
     /// Sends the `BEGIN` of an async transaction, with the ticket that settles it if its future is dropped first.
@@ -589,9 +595,10 @@ impl GkAsyncTransactions for GkSqliteDb {
         let db = self.counted();
         GkBeginFuture {
             // BRANCH: taken out of its `GkArc`: the guard could not hold the database open
-            state: match db {
-                Some(_) => GkBeginState::Unsent(behavior),
-                None => GkBeginState::Failed(Some(NOT_IN_A_GKARC)),
+            state: match (&db, self.tell_owed()) {
+                (_, Err(e)) => GkBeginState::Failed(Some(e)),
+                (Some(_), Ok(())) => GkBeginState::Unsent(behavior),
+                (None, Ok(())) => GkBeginState::Failed(Some(NOT_IN_A_GKARC)),
             },
             db,
         }

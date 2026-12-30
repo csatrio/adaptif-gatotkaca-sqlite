@@ -254,7 +254,7 @@ fn a_replaced_registration_that_panics_when_dropped_is_reported() {
     });
     // SAFETY: this thread is the only one with the list.
     unsafe { push(&list, Some("k".to_owned()), setup) };
-    assert_eq!(errors.take(), None);
+    assert!(errors.take().is_none());
     // SAFETY: as above.
     unsafe {
         push(
@@ -264,7 +264,7 @@ fn a_replaced_registration_that_panics_when_dropped_is_reported() {
         );
     }
     assert_eq!(
-        errors.take(),
-        Some(GkBackgroundError::REGISTRATION_DROP_PANICKED)
+        errors.take().map(|error| error.code),
+        Some(GkSqliteErrorCode::REGISTRATION_DROP_PANICKED)
     );
 }

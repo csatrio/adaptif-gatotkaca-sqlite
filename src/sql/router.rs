@@ -513,10 +513,7 @@ pub(crate) fn cached_readonly(sql: &str) -> Option<bool> {
 /// Classifies a statement directly via SQLite's native `sqlite3_stmt_readonly`, remembering the
 /// answer per thread. Parses with `conn.prepare()` (not the statement cache) so write statements
 /// never occupy a slot in the reader's compiled-statement cache.
-pub(crate) fn is_readonly_statement(
-    conn: &Connection,
-    sql: &str,
-) -> Result<bool, GkSqliteErrorEnum> {
+pub(crate) fn is_readonly_statement(conn: &Connection, sql: &str) -> Result<bool, GkSqliteError> {
     // BRANCH: Transaction control and statements about the connection go to the writer, whatever SQLite calls them
     if belongs_to_writer(sql) {
         return Ok(false);
@@ -532,7 +529,7 @@ pub(crate) fn is_readonly_statement(
 
 /// [`is_readonly_statement`] for a caller that has already looked at the text and the cache: SQLite is asked, and its
 /// answer remembered.
-pub(crate) fn ask_sqlite(conn: &Connection, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
+pub(crate) fn ask_sqlite(conn: &Connection, sql: &str) -> Result<bool, GkSqliteError> {
     let readonly = conn.prepare(sql)?.readonly();
     // BRANCH: a long statement (an inlined list) is not kept: the cache is bounded in bytes as well as entries
     if sql.len() <= CACHED_BATCH_LIMIT {
@@ -558,7 +555,7 @@ fn remember_readonly(sql: &str, readonly: bool) {
 /// does one that calls `last_insert_rowid()`, `changes()` or `total_changes()`, which report on the writer.
 ///
 /// SQLite splits the batch, so semicolons in strings, comments and trigger bodies do not.
-pub(crate) fn is_readonly_batch(conn: &Connection, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
+pub(crate) fn is_readonly_batch(conn: &Connection, sql: &str) -> Result<bool, GkSqliteError> {
     // BRANCH: Answered by an earlier parse on this thread
     if let Some(readonly) = cached_readonly(sql) {
         return Ok(readonly);
@@ -567,10 +564,7 @@ pub(crate) fn is_readonly_batch(conn: &Connection, sql: &str) -> Result<bool, Gk
 }
 
 /// [`is_readonly_batch`] for a caller that does not trust the cache: SQLite is asked, and its answer remembered.
-pub(crate) fn ask_sqlite_about_batch(
-    conn: &Connection,
-    sql: &str,
-) -> Result<bool, GkSqliteErrorEnum> {
+pub(crate) fn ask_sqlite_about_batch(conn: &Connection, sql: &str) -> Result<bool, GkSqliteError> {
     let mut readonly = !batch_belongs_to_writer(sql);
     // SQLite calls transaction control read-only, and a `CREATE` or `DROP` with nothing to do, so a statement's text is
     // looked at, but only when the batch may hold one: fetching it copies it.
@@ -610,11 +604,11 @@ impl GkSqlClassification for str {
         cached_readonly(self)
     }
 
-    fn is_readonly_statement(&self, conn: &Connection) -> Result<bool, GkSqliteErrorEnum> {
+    fn is_readonly_statement(&self, conn: &Connection) -> Result<bool, GkSqliteError> {
         is_readonly_statement(conn, self)
     }
 
-    fn is_readonly_batch(&self, conn: &Connection) -> Result<bool, GkSqliteErrorEnum> {
+    fn is_readonly_batch(&self, conn: &Connection) -> Result<bool, GkSqliteError> {
         is_readonly_batch(conn, self)
     }
 }

@@ -10,7 +10,7 @@
 **ORDER OF PRIORITY (the same as in [`AGENTS.md`](AGENTS.md); the higher wins): 1. CORRECTNESS OF THE DATA. 2. NO LEAKS. 3. GOAL 3.
 4. GOAL 1. 5. GOAL 2. 6. RUSQLITE PARITY.**
 
-The owner has also decided: a wait that has to end, ends in `Timeout`; an idle transaction is rolled back; and a
+The owner has also decided: a wait that has to end, ends in `TIMEOUT`; an idle transaction is rolled back; and a
 `transaction` closure has a commit of its own.
 
 Within the goals, the crate does what `rusqlite` does, as a program with one connection per caller would see it: what a
@@ -79,14 +79,17 @@ Inside your own `BEGIN` the closure is rusqlite's `savepoint()`, and ends and fa
 
 | rusqlite | this crate | Goal |
 |---|---|---|
-| A caller that waited too long for a lock gets `SQLITE_BUSY` | It gets `GkSqliteErrorEnum::Timeout`, after `busy_timeout` (also set by `PRAGMA busy_timeout`) | 1 |
+| A caller that waited too long for a lock gets `SQLITE_BUSY` | It gets `TIMEOUT`, after `busy_timeout` (also set by `PRAGMA busy_timeout`) | 1 |
 | `transaction()`, `unchecked_transaction()` and `BEGIN` take no lock until needed (`DEFERRED`) | They take the write lock at once (`IMMEDIATE`), also when `DEFERRED` is asked for; so does a savepoint guard with no transaction around it | 1 |
 | A `Savepoint` on its own, left open (`DropBehavior::Ignore`), is ended and committed by `RELEASE name` | The guard's savepoint sits in the `BEGIN IMMEDIATE` it took the lock with, which a `RELEASE` does not end: send `COMMIT` | 1 |
-| A transaction stays open until it is ended | One idle for `idle_transaction_timeout` (15 s; `None` turns it off) is rolled back, and its owner gets `TransactionAborted` until it sends `ROLLBACK`, `COMMIT`, `RELEASE` or `BEGIN`. A guard says that for its own transaction only: a savepoint guard inside another guard's transaction leaves it to that guard, `savepoint()` of a guard whose transaction was lost is `TransactionAborted`, and so is `finish` of a guard that was to commit | 1 |
+| A transaction stays open until it is ended | One idle for `idle_transaction_timeout` (15 s; `None` turns it off) is rolled back, and its owner gets `TRANSACTION_ABORTED` until it sends `ROLLBACK`, `COMMIT`, `RELEASE` or `BEGIN`. A guard says that for its own transaction only: a savepoint guard inside another guard's transaction leaves it to that guard, `savepoint()` of a guard whose transaction was lost is `TRANSACTION_ABORTED`, and so is `finish` of a guard that was to commit | 1 |
 | `execute_batch` without `BEGIN` commits statement by statement | The batch is one transaction, kept whole or not at all | 2 |
 | A commit hook is asked once for each write | Once for each commit, which may carry many writes. `true` rolls that commit back, and then each of its writes runs again in a commit of its own, about which the hook is asked again. `autobatch(false)` gives one per write from the start | 2 |
 | Each `execute` without `BEGIN` commits on its own | Writes queued together share one commit | 2 |
-| A `wal_hook`'s error is the `COMMIT`'s | It is a background error (`WAL_HOOK_FAILED`): many callers would be told that committed writes failed. A hook set on the `Connection` itself keeps rusqlite's behaviour | 2 |
+| A `wal_hook`'s error is the `COMMIT`'s | The next call returns it, and does not run (`WAL_HOOK_FAILED`): many callers would be told that committed writes failed. A hook set on the `Connection` itself keeps rusqlite's behaviour | 2 |
+| A dropped guard's failure is not heard of: `DropBehavior::Commit` refused, a savepoint that cannot be undone | The thread's next call returns it and does not run, and a `commit` rolls back | data |
+| `finish` of a guard that was to commit is `Ok` when the commit is refused, with the writes lost | It is the commit's error | data |
+| A guard with `DropBehavior::Commit` whose `commit()` failed commits again as it drops, and may succeed | It rolls back: what was said to have failed is not kept | data |
 
 ## Where the code misses the goals today
 
@@ -94,8 +97,8 @@ Defects against the goals, not accepted differences.
 
 | Goal | What happens now | Why | Direction of a fix |
 |---|---|---|---|
-| 1 | `Timeout` at once, with no wait, if another connection committed meanwhile: after `SAVEPOINT` sent as SQL, or a `BEGIN` a closure runs on its own connection | Neither takes the write lock until it writes | Take the lock at an outermost `SAVEPOINT` |
-| 1 | `Timeout` when another process holds the file's lock longer than `busy_timeout` | The writer cannot serialize what it does not run | None possible beyond waiting longer |
+| 1 | `TIMEOUT` at once, with no wait, if another connection committed meanwhile: after `SAVEPOINT` sent as SQL, or a `BEGIN` a closure runs on its own connection | Neither takes the write lock until it writes | Take the lock at an outermost `SAVEPOINT` |
+| 1 | `TIMEOUT` when another process holds the file's lock longer than `busy_timeout` | The writer cannot serialize what it does not run | None possible beyond waiting longer |
 | 1 | Behind such a lock, queued writes time out one after another, each after its own wait | Each begins on its own | Fail what is queued together |
 | 2 | Reads are slower than `rusqlite` with four threads: on the Ryzen 5 7520U laptop, 0.70x with four readers beside one writer, and 0.83x for point reads alone (0.95x with one thread, 1.00x with eight). The Ryzen 5 4600G desktop showed 0.72x and 0.95x before 2026-12-11 | Not investigated | Profile before changing anything |
 | 2 | Three writers beside four busy readers write slower than `rusqlite`: 0.91x on the Ryzen 5 7520U laptop (0.74x to 1.01x across six runs), where four or eight writers alone are 1.17x and 1.54x. The Ryzen 5 4600G desktop showed 1.24x before 2026-12-11 | Not investigated | Profile before changing anything |

@@ -4,7 +4,10 @@ mod background;
 mod codes;
 mod error;
 
-pub use background::{GkBackgroundError, GkBackgroundErrors, GkErrorInbox};
+pub use background::{GkBackgroundErrors, GkErrorInbox};
+pub(crate) use background::{GkReport, TO_ANYONE, TO_NOBODY};
+pub use codes::GkErrorCode;
 pub(crate) use codes::GkPointerParameter;
-pub use codes::{GkErrorCode, GkPanicError};
-pub use error::{GkOptionalExtension, GkSqliteError, GkSqliteErrorEnum};
+pub use error::{
+    GkErrorCause, GkErrorOrigin, GkOptionalExtension, GkSqliteError, GkSqliteErrorCode,
+};

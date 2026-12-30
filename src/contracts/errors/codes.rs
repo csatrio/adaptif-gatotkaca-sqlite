@@ -4,11 +4,6 @@
 // Type Definition
 // ============================================================================
 
-/// Where a panic was caught or avoided: one byte, no allocation. The panic's own message went to the panic hook.
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GkPanicError(pub(crate) u8);
-
 /// The refusal of a parameter that is a pointer, for rusqlite's boxed error: with no size, boxing it allocates nothing.
 #[derive(Debug)]
 pub(crate) struct GkPointerParameter;

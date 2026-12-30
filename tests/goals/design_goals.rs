@@ -6,7 +6,7 @@
 use crate::fixtures::block_on;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkJournalMode, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqlitePragmas, rusqlite,
+    GkArc, GkJournalMode, GkSqliteConfig, GkSqliteDb, GkSqliteError, GkSqlitePragmas, rusqlite,
 };
 use rusqlite::Connection;
 use std::{
@@ -46,8 +46,8 @@ fn count(db: &GkSqliteDb) -> i64 {
         .unwrap()
 }
 
-fn is_busy<T>(result: &Result<T, GkSqliteErrorEnum>) -> bool {
-    matches!(result, Err(GkSqliteErrorEnum::SqliteError(rusqlite::Error::SqliteFailure(e, _)))
+fn is_busy<T>(result: &Result<T, GkSqliteError>) -> bool {
+    matches!(result, Err(GkSqliteError { cause: GkErrorCause::Sqlite(rusqlite::Error::SqliteFailure(e, _)), .. })
         if e.code == rusqlite::ErrorCode::DatabaseBusy)
 }
 
@@ -110,7 +110,13 @@ fn a_caller_that_waits_too_long_is_told_timeout_never_busy() {
     let session = db.begin_session().unwrap();
     let waited = db.execute("INSERT INTO t VALUES (1)", ());
     assert!(
-        matches!(waited, Err(GkSqliteErrorEnum::Timeout)),
+        matches!(
+            waited,
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::TIMEOUT,
+                ..
+            })
+        ),
         "{waited:?}"
     );
     db.end_session(session, false).unwrap();
@@ -128,7 +134,13 @@ fn a_caller_that_waits_too_long_is_told_timeout_never_busy() {
     ] {
         assert!(!is_busy(&outcome), "{outcome:?}");
         assert!(
-            matches!(outcome, Err(GkSqliteErrorEnum::Timeout)),
+            matches!(
+                outcome,
+                Err(GkSqliteError {
+                    code: GkSqliteErrorCode::TIMEOUT,
+                    ..
+                })
+            ),
             "{outcome:?}"
         );
     }
@@ -156,7 +168,13 @@ fn a_transaction_nobody_ends_is_rolled_back_by_default() {
     // The idle thread is told, its write is gone, and the database goes on.
     let told = db.execute("INSERT INTO t VALUES (3)", ());
     assert!(
-        matches!(told, Err(GkSqliteErrorEnum::TransactionAborted)),
+        matches!(
+            told,
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::TRANSACTION_ABORTED,
+                ..
+            })
+        ),
         "{told:?}"
     );
     db.execute("ROLLBACK", ()).unwrap();
@@ -276,7 +294,13 @@ fn a_commit_refused_by_another_connection_is_waited_for_once() {
     release_tx.send(()).unwrap();
     holding.join().unwrap().unwrap();
     for write in writes {
-        assert!(matches!(block_on(write), Err(GkSqliteErrorEnum::Timeout)));
+        assert!(matches!(
+            block_on(write),
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::TIMEOUT,
+                ..
+            })
+        ));
     }
     assert!(started.elapsed() < Duration::from_secs(3));
 }

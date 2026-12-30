@@ -4,7 +4,7 @@
 // Import Definition
 // ============================================================================
 
-use crate::contracts::GkSqliteErrorEnum;
+use crate::contracts::GkSqliteError;
 use rusqlite::Connection;
 
 // ============================================================================
@@ -44,9 +44,9 @@ pub trait GkSqlClassification {
 
     /// Whether the statement only reads, as SQLite says when it prepares it on `conn`. The answer is remembered for
     /// the thread.
-    fn is_readonly_statement(&self, conn: &Connection) -> Result<bool, GkSqliteErrorEnum>;
+    fn is_readonly_statement(&self, conn: &Connection) -> Result<bool, GkSqliteError>;
 
     /// Whether every statement of a batch only reads. `false` too, without a look at it, for a batch that mentions
     /// `PRAGMA`, `ATTACH`, `DETACH` or `VACUUM`, or calls `last_insert_rowid()`, `changes()` or `total_changes()`.
-    fn is_readonly_batch(&self, conn: &Connection) -> Result<bool, GkSqliteErrorEnum>;
+    fn is_readonly_batch(&self, conn: &Connection) -> Result<bool, GkSqliteError>;
 }

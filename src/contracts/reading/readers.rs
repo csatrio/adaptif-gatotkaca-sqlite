@@ -5,7 +5,7 @@
 // ============================================================================
 
 use crate::GkArc;
-use crate::contracts::{GkConnectionOptions, GkSqliteErrorEnum};
+use crate::contracts::{GkConnectionOptions, GkSqliteError};
 use crate::reader::GkSlotRegistry;
 use crate::setup::GkSetupList;
 use rusqlite::{Connection, Params, Row};
@@ -49,7 +49,7 @@ pub trait GkReaders {
         sql: &str,
         params: P,
         f: F,
-    ) -> Result<T, GkSqliteErrorEnum>
+    ) -> Result<T, GkSqliteError>
     where
         P: Params,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>;
@@ -60,7 +60,7 @@ pub trait GkReaders {
         sql: &str,
         params: P,
         f: F,
-    ) -> Result<Vec<T>, GkSqliteErrorEnum>
+    ) -> Result<Vec<T>, GkSqliteError>
     where
         P: Params,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>;

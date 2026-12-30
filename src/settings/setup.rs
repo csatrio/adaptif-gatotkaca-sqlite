@@ -17,7 +17,7 @@
 // ============================================================================
 
 use crate::contracts::*;
-use crate::helpers::contain::contain;
+use crate::helpers::contain::contain_message;
 use crate::helpers::refcount::intrusive_refcount;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::Connection;
@@ -267,9 +267,12 @@ impl GkSetupList {
                 // could reach it have counted out (see above): none can reach it any more.
                 let node = unsafe { Box::from_raw(node) };
                 // What a registration captured may panic when dropped, and this is the writer thread.
-                if contain(|| drop(node)).is_none() {
-                    self.errors
-                        .report(GkBackgroundError::REGISTRATION_DROP_PANICKED);
+                if let Err(message) = contain_message(|| drop(node)) {
+                    self.errors.report(
+                        TO_ANYONE,
+                        GkSqliteErrorCode::REGISTRATION_DROP_PANICKED,
+                        message.into(),
+                    );
                 }
             }
             // BRANCH: nothing retired in this epoch: no need to move on

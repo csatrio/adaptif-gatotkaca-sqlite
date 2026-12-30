@@ -6,7 +6,7 @@ use adaptif_gatotkaca_sqlite::Backoff;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
     FastU64Map, GkArc, GkBuildU64Hasher, GkCompactStr, GkCount, GkSavepointAction, GkSqliteConfig,
-    GkSqliteDb, GkSqliteErrorEnum, GkSqliteMsg, GkSqliteParams, GkSqliteReader, GkSqliteRowRecord,
+    GkSqliteDb, GkSqliteError, GkSqliteMsg, GkSqliteParams, GkSqliteReader, GkSqliteRowRecord,
     GkSqliteValue, GkToSql, GkU64Hasher, SqliteFastU64Map, rusqlite,
 };
 
@@ -65,8 +65,8 @@ fn public_paths_used_by_the_python_glue_resolve() {
     intrusive::<GkSqliteDb>();
     assert!(names.iter().all(|n| !n.is_empty()));
 
-    // BRANCH: GkSqliteErrorEnum::SqliteError wraps a rusqlite error (used as a map_err function in the glue)
-    let wrap: fn(rusqlite::Error) -> GkSqliteErrorEnum = GkSqliteErrorEnum::SqliteError;
+    // BRANCH: GkSqliteError::from wraps a rusqlite error (used as a map_err function in the glue)
+    let wrap: fn(rusqlite::Error) -> GkSqliteError = GkSqliteError::from;
     let _ = wrap;
 
     // BRANCH: Backoff and rusqlite are re-exported
@@ -84,15 +84,21 @@ fn the_parameter_and_optional_helpers_resolve() {
         gk_named_params! { ":a": true }.unwrap(),
         GkSqliteParams::named([(":a", 1.into())])
     );
-    let missing: Result<(), GkSqliteErrorEnum> = Err(rusqlite::Error::QueryReturnedNoRows.into());
+    let missing: Result<(), GkSqliteError> = Err(rusqlite::Error::QueryReturnedNoRows.into());
     assert!(missing.optional().is_ok_and(|row| row.is_none()));
-    let invalid: GkSqliteErrorEnum = adaptif_gatotkaca_sqlite::GkPragmaError::INVALID_NAME.into();
-    assert!(matches!(invalid, GkSqliteErrorEnum::InvalidInput(_)));
+    let invalid: GkSqliteError = adaptif_gatotkaca_sqlite::GkPragmaError::INVALID_NAME.into();
+    assert!(matches!(
+        invalid,
+        GkSqliteError {
+            code: GkSqliteErrorCode::INVALID_INPUT,
+            ..
+        }
+    ));
 }
 
 #[test]
 fn batching_rows_and_journal_mode_paths_resolve() {
-    use adaptif_gatotkaca_sqlite::{GkJournalMode, GkSqliteRows};
+    use adaptif_gatotkaca_sqlite::{GkErrorCause, GkSqliteErrorCode, GkSqliteRows};
 
     let config = GkSqliteConfig::builder().autobatch(false).build().unwrap();
     assert!(!config.autobatch);
@@ -101,21 +107,19 @@ fn batching_rows_and_journal_mode_paths_resolve() {
         records: Vec::new(),
     };
     assert!(rows.records.is_empty());
-    let refused = GkSqliteErrorEnum::JournalModeRefused {
-        kept: "memory".into(),
-        requested: GkJournalMode::Wal,
+    let spawn = GkSqliteError {
+        code: GkSqliteErrorCode::WRITER_SPAWN,
+        cause: GkErrorCause::Io(std::io::Error::other("no threads")),
     };
-    assert!(refused.to_string().contains("in-memory database"));
-    let spawn = GkSqliteErrorEnum::WriterSpawn(std::io::Error::other("no threads"));
     assert!(std::error::Error::source(&spawn).is_some());
-    let set: fn(&GkSqliteDb, bool) -> Result<(), GkSqliteErrorEnum> = GkSqliteDb::set_autobatch;
+    let set: fn(&GkSqliteDb, bool) -> Result<(), GkSqliteError> = GkSqliteDb::set_autobatch;
     let _ = set;
     let budget = adaptif_gatotkaca_sqlite::GkMemoryBudget::SMALL;
     assert!(budget.validate().is_ok());
     let set_memory: fn(
         &GkSqliteDb,
         adaptif_gatotkaca_sqlite::GkMemoryBudget,
-    ) -> Result<(), GkSqliteErrorEnum> = GkSqliteDb::set_memory;
+    ) -> Result<(), GkSqliteError> = GkSqliteDb::set_memory;
     let _ = set_memory;
 }
 
@@ -182,20 +186,20 @@ fn async_guards_and_pooled_reads_resolve_and_are_send() {
         std::future::Future::poll(read.as_mut(), &mut cx),
         std::task::Poll::Ready(Ok(7))
     ));
-    let _ = GkSqliteErrorEnum::ReadNotRun;
+    let _ = GkSqliteError::from(GkSqliteErrorCode::READ_NOT_RUN);
 }
 
 /// Every contract by its name, on the type that keeps it: one renamed, removed or no longer kept stops this compiling.
 #[test]
 fn every_type_keeps_its_contracts() {
     use adaptif_gatotkaca_sqlite::{
-        GkAsyncSavepoint, GkAsyncTransaction, GkBackgroundError, GkBackgroundErrors, GkCallerId,
-        GkColumnNames, GkConnectionHook, GkConnectionOptions, GkJournalMode, GkLockingMode,
-        GkMemoryBudget, GkPanicError, GkPragmaError, GkQueueError, GkReadPool, GkReplyError,
-        GkReplyReceiver, GkReplySender, GkSavepoint, GkSqlString, GkSqlText, GkSqliteCommitCounter,
-        GkSqliteConfigBuilder, GkSqlitePragmas, GkSqliteWriterHandle, GkSynchronous, GkTempStore,
-        GkThreadOptions, GkTransaction, GkTransactionBody, GkWriterQueueConfig, GkWriterRx,
-        GkWriterTx, contracts,
+        GkAsyncSavepoint, GkAsyncTransaction, GkBackgroundErrors, GkCallerId, GkColumnNames,
+        GkConnectionHook, GkConnectionOptions, GkJournalMode, GkLockingMode, GkMemoryBudget,
+        GkPragmaError, GkQueueError, GkReadPool, GkReplyError, GkReplyReceiver, GkReplySender,
+        GkSavepoint, GkSqlString, GkSqlText, GkSqliteCommitCounter, GkSqliteConfigBuilder,
+        GkSqliteError, GkSqliteErrorCode, GkSqlitePragmas, GkSqliteWriterHandle, GkSynchronous,
+        GkTempStore, GkThreadOptions, GkTransaction, GkTransactionBody, GkWriterQueueConfig,
+        GkWriterRx, GkWriterTx, contracts,
     };
 
     fn database<T>()
@@ -217,7 +221,9 @@ fn every_type_keeps_its_contracts() {
     }
     fn keyword<T: contracts::GkPragmaKeyword>() {}
     fn code<T: contracts::GkErrorCode>() {}
-    code::<GkBackgroundError>();
+    code::<GkSqliteErrorCode>();
+    fn origin<T: contracts::GkErrorOrigin>() {}
+    origin::<GkSqliteError>();
     fn inbox<T: contracts::GkErrorInbox>() {}
     inbox::<GkBackgroundErrors>();
     fn params<T: contracts::GkParams>() {}
@@ -292,8 +298,8 @@ fn every_type_keeps_its_contracts() {
     fn map<T: contracts::GkU64Map<u8>>() {}
     map::<FastU64Map<u8>>();
     fn optional<T: contracts::GkOptionalExtension<u8>>() {}
-    optional::<Result<u8, GkSqliteErrorEnum>>();
-    code::<GkPanicError>();
+    optional::<Result<u8, GkSqliteError>>();
+    code::<GkSqliteErrorCode>();
     code::<GkPragmaError>();
     code::<GkQueueError>();
     code::<GkReplyError>();
@@ -323,10 +329,10 @@ fn a_database_keeps_the_contracts_of_the_features() {
 /// Code that names only contracts runs on a database, a transaction and a savepoint, and nests them.
 #[test]
 fn code_over_the_contracts_runs_on_every_type_that_keeps_them() {
-    fn add(to: &impl GkStatements, x: i64) -> Result<i64, GkSqliteErrorEnum> {
+    fn add(to: &impl GkStatements, x: i64) -> Result<i64, GkSqliteError> {
         to.execute_insert("INSERT INTO t (x) VALUES (?1)", (x,))
     }
-    fn nested<D: GkTransactions + GkStatements>(db: &D) -> Result<i64, GkSqliteErrorEnum> {
+    fn nested<D: GkTransactions + GkStatements>(db: &D) -> Result<i64, GkSqliteError> {
         add(db, 1)?;
         let mut tx = db.unchecked_transaction()?;
         add(&tx, 2)?;
@@ -340,7 +346,7 @@ fn code_over_the_contracts_runs_on_every_type_that_keeps_them() {
         tx.commit()?;
         db.query_row("SELECT sum(x) FROM t", (), |r| r.get(0))
     }
-    async fn asynchronous<D: GkAsyncTransactions>(db: &D) -> Result<(), GkSqliteErrorEnum> {
+    async fn asynchronous<D: GkAsyncTransactions>(db: &D) -> Result<(), GkSqliteError> {
         let mut tx = db.transaction_async().await?;
         tx.execute("INSERT INTO t (x) VALUES (10)", ()).await?;
         let mut undone = tx.savepoint().await?;

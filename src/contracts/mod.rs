@@ -9,16 +9,16 @@
 //!
 //! let db = GkSqliteDb::open(":memory:", GkSqliteConfig::default())?;
 //! db.execute("CREATE TABLE t (x INTEGER)", ())?;
-//! # Ok::<(), adaptif_gatotkaca_sqlite::GkSqliteErrorEnum>(())
+//! # Ok::<(), adaptif_gatotkaca_sqlite::GkSqliteError>(())
 //! ```
 //!
 //! Code that takes a contract instead of a type runs on every type that keeps it. This inserts through a database, a
 //! transaction or a savepoint:
 //!
 //! ```
-//! use adaptif_gatotkaca_sqlite::{GkSqliteErrorEnum, contracts::GkStatements};
+//! use adaptif_gatotkaca_sqlite::{GkSqliteError, contracts::GkStatements};
 //!
-//! fn add(to: &impl GkStatements, x: i64) -> Result<i64, GkSqliteErrorEnum> {
+//! fn add(to: &impl GkStatements, x: i64) -> Result<i64, GkSqliteError> {
 //!     to.execute_insert("INSERT INTO t (x) VALUES (?1)", (x,))
 //! }
 //! ```

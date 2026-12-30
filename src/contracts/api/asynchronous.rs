@@ -8,8 +8,8 @@ use crate::GkArc;
 use crate::async_api::GkFutureState;
 use crate::async_transaction::{GkAsyncSession, GkBeginState};
 use crate::contracts::{
-    GkCompactStr, GkDbAsyncRead, GkParams, GkSqlText, GkSqliteDb, GkSqliteErrorEnum,
-    GkSqliteRowRecord, GkSqliteWriteOutcome,
+    GkCompactStr, GkDbAsyncRead, GkParams, GkSqlText, GkSqliteDb, GkSqliteError, GkSqliteRowRecord,
+    GkSqliteWriteOutcome,
 };
 use rusqlite::{Connection, Row, TransactionBehavior};
 use std::future::Future;
@@ -103,7 +103,7 @@ pub trait GkAsyncDatabase {
     fn read<T, F>(&self, f: F) -> GkSqliteFuture<T>
     where
         T: Send,
-        F: FnOnce(&Connection) -> Result<T, GkSqliteErrorEnum>;
+        F: FnOnce(&Connection) -> Result<T, GkSqliteError>;
 
     /// Async `execute`: write statements go to the writer thread, read-only ones run on the calling thread.
     ///
@@ -162,11 +162,11 @@ pub trait GkPooledReads {
         &self,
         pool: &P,
         f: F,
-    ) -> impl Future<Output = Result<T, GkSqliteErrorEnum>> + Send + 'static
+    ) -> impl Future<Output = Result<T, GkSqliteError>> + Send + 'static
     where
         P: GkDbAsyncRead,
         T: Send + 'static,
-        F: FnOnce(&Connection) -> Result<T, GkSqliteErrorEnum> + Send + 'static;
+        F: FnOnce(&Connection) -> Result<T, GkSqliteError> + Send + 'static;
 
     /// [`query_row`](crate::contracts::GkStatements::query_row) on a thread `pool` chooses, as
     /// [`read_on`](Self::read_on). A statement that writes (`INSERT ... RETURNING`) goes to the writer from there, as
@@ -177,7 +177,7 @@ pub trait GkPooledReads {
         sql: impl Into<GkSqlText>,
         params: impl GkParams,
         f: F,
-    ) -> impl Future<Output = Result<T, GkSqliteErrorEnum>> + Send + 'static
+    ) -> impl Future<Output = Result<T, GkSqliteError>> + Send + 'static
     where
         P: GkDbAsyncRead,
         T: Send + 'static,
@@ -191,7 +191,7 @@ pub trait GkPooledReads {
         sql: impl Into<GkSqlText>,
         params: impl GkParams,
         f: F,
-    ) -> impl Future<Output = Result<Vec<T>, GkSqliteErrorEnum>> + Send + 'static
+    ) -> impl Future<Output = Result<Vec<T>, GkSqliteError>> + Send + 'static
     where
         P: GkDbAsyncRead,
         T: Send + 'static,
@@ -204,7 +204,7 @@ pub trait GkPooledReads {
         pool: &P,
         sql: impl Into<GkSqlText>,
         params: impl GkParams,
-    ) -> impl Future<Output = Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum>> + Send + 'static
+    ) -> impl Future<Output = Result<Vec<GkSqliteRowRecord>, GkSqliteError>> + Send + 'static
     where
         P: GkDbAsyncRead;
 }
@@ -214,7 +214,7 @@ pub trait GkAsyncTransactions {
     /// The guard of a transaction, which may be held across `.await` and moved between threads.
     type AsyncTransaction: GkAsyncTransactionGuard + Send + 'static;
     /// The future of a transaction.
-    type Begin: Future<Output = Result<Self::AsyncTransaction, GkSqliteErrorEnum>> + Send + 'static;
+    type Begin: Future<Output = Result<Self::AsyncTransaction, GkSqliteError>> + Send + 'static;
 
     /// Begins a transaction for async code, `DEFERRED` as
     /// [`unchecked_transaction`](crate::contracts::GkTransactions::unchecked_transaction), which takes the write lock
@@ -294,13 +294,13 @@ pub trait GkAsyncGuard: GkAsyncStatements + Sized {
     /// A savepoint inside this, as rusqlite's `savepoint`. The guard is borrowed until the savepoint ends.
     fn savepoint(
         &mut self,
-    ) -> impl Future<Output = Result<Self::Savepoint<'_>, GkSqliteErrorEnum>> + Send + '_;
+    ) -> impl Future<Output = Result<Self::Savepoint<'_>, GkSqliteError>> + Send + '_;
 
     /// A savepoint of the given name inside this, as rusqlite's `savepoint_with_name`.
     fn savepoint_with_name(
         &mut self,
         name: &str,
-    ) -> impl Future<Output = Result<Self::Savepoint<'_>, GkSqliteErrorEnum>> + Send + '_;
+    ) -> impl Future<Output = Result<Self::Savepoint<'_>, GkSqliteError>> + Send + '_;
 }
 
 /// Ending an async transaction by hand.

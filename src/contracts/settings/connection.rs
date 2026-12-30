@@ -4,7 +4,7 @@
 // Import Definition
 // ============================================================================
 
-use crate::contracts::{GkSqliteErrorEnum, GkSqlitePragmas};
+use crate::contracts::{GkSqliteError, GkSqlitePragmas};
 use crate::{GkArc, GkCount, Intrusive};
 use rusqlite::Connection;
 use std::time::Duration;
@@ -76,5 +76,5 @@ pub trait GkConnectionCallback: Intrusive + Sized {
 /// Preparing a connection that was just opened.
 pub trait GkConnectionInit {
     /// Runs the post-open initialisation shared by writer and reader connections.
-    fn initialise(&self, conn: &Connection) -> Result<(), GkSqliteErrorEnum>;
+    fn initialise(&self, conn: &Connection) -> Result<(), GkSqliteError>;
 }

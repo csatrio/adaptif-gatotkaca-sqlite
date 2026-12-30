@@ -4,8 +4,8 @@
 use crate::fixtures::open;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkCallerId, GkPanicError, GkReplySender, GkSqlText, GkSqliteConfig, GkSqliteDb,
-    GkSqliteErrorEnum, GkSqliteMsg, GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome,
+    GkArc, GkCallerId, GkReplySender, GkSqlText, GkSqliteConfig, GkSqliteDb, GkSqliteError,
+    GkSqliteErrorCode, GkSqliteMsg, GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome,
     rusqlite,
 };
 use rusqlite::Connection;
@@ -42,7 +42,7 @@ fn stall<'s>(scope: &'s thread::Scope<'s, '_>, db: &'s GkSqliteDb, millis: u64) 
 fn in_one_batch(
     db: &GkSqliteDb,
     statements: &[&str],
-) -> Vec<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>> {
+) -> Vec<Result<GkSqliteWriteOutcome, GkSqliteError>> {
     thread::scope(|scope| {
         stall(scope, db, 50);
         let sender = db.writer_sender();
@@ -214,15 +214,19 @@ fn a_column_name_that_is_not_utf8_costs_only_its_call() {
     assert!(
         matches!(
             in_transaction,
-            Err(GkSqliteErrorEnum::SqliteError(
-                rusqlite::Error::InvalidColumnName(_)
-            ))
+            Err(GkSqliteError {
+                cause: GkErrorCause::Sqlite(rusqlite::Error::InvalidColumnName(_)),
+                ..
+            })
         ),
         "{in_transaction:?}"
     );
     assert!(!matches!(
         in_transaction,
-        Err(GkSqliteErrorEnum::Panic(GkPanicError::WRITER))
+        Err(GkSqliteError {
+            code: GkSqliteErrorCode::PANIC_WRITER,
+            ..
+        })
     ));
     db.execute("INSERT INTO other VALUES (2)", ()).unwrap();
     db.execute("COMMIT", ()).unwrap();

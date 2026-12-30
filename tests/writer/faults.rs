@@ -151,9 +151,10 @@ fn after_a_rollback_the_writer_could_not_make_nothing_runs_until_it_can() {
     .unwrap();
     let failed = db.transaction(|conn| {
         conn.execute("INSERT INTO t VALUES (1)", [])?;
-        Err::<(), _>(adaptif_gatotkaca_sqlite::GkSqliteErrorEnum::InvalidInput(
-            "the closure fails",
-        ))
+        Err::<(), _>(GkSqliteError {
+            code: GkSqliteErrorCode::INVALID_INPUT,
+            cause: GkErrorCause::Text("the closure fails"),
+        })
     });
     assert!(failed.is_err());
     // The connection cannot be brought back while the authorizer refuses the ROLLBACK: nothing runs, and says so,
@@ -320,7 +321,10 @@ fn a_hook_whose_panic_payload_panics_when_dropped_is_still_a_hook_panic() {
     assert!(
         matches!(
             result,
-            Ok(Err(GkSqliteErrorEnum::Panic(GkPanicError::CONNECTION_HOOK)))
+            Ok(Err(GkSqliteError {
+                code: GkSqliteErrorCode::PANIC_CONNECTION_HOOK,
+                ..
+            }))
         ),
         "{result:?}"
     );

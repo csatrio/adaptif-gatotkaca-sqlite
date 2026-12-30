@@ -12,7 +12,7 @@
 
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkThreadOptions, rusqlite,
+    GkArc, GkSqliteConfig, GkSqliteDb, GkSqliteError, GkThreadOptions, rusqlite,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -455,7 +455,15 @@ fn blob_read_backup_and_serialize_answer_clearly_for_an_attached_database() {
     let bytes = db.serialize("aux").map(|bytes| bytes.len());
     // No reader has the attached database: `serialize` is made on the writer; the two that take a closure of this
     // thread's say so, instead of `no such table`.
-    let refused = |e: &GkSqliteErrorEnum| matches!(e, GkSqliteErrorEnum::InvalidInput(_));
+    let refused = |e: &GkSqliteError| {
+        matches!(
+            e,
+            GkSqliteError {
+                code: GkSqliteErrorCode::INVALID_INPUT,
+                ..
+            }
+        )
+    };
     assert!(
         read.as_ref().is_err_and(refused) && backup.as_ref().is_err_and(refused) && bytes.is_ok(),
         "blob_read: {read:?}\nbackup: {backup:?}\nserialize: {bytes:?}"

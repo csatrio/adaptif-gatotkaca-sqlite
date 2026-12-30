@@ -5,35 +5,45 @@
 // ============================================================================
 
 use crate::GkCount;
+use crate::contracts::GkSqliteError;
+use crate::error::GkShelf;
 use std::sync::atomic::AtomicU32;
 
 // ============================================================================
 // Type Definition
 // ============================================================================
 
-/// What failed, or was undone, where no call was waiting to be told: in a destructor, or on the writer thread after the
-/// answer was sent or with nobody to answer. One byte, with a fixed message ([`GkErrorCode`](crate::GkErrorCode)).
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GkBackgroundError(pub(crate) u8);
-
-/// The background errors of one database that nobody has taken yet. Each kind is kept once, however often it happened,
-/// so it never grows.
+/// The background errors of one database that nobody has been given yet, at most 64 of them: the later ones are dropped,
+/// except that the writer has stopped. Each is a [`GkSqliteError`](crate::GkSqliteError) that a later call returns
+/// ([`is_background`](crate::GkErrorOrigin::is_background)).
 ///
 /// [`GkDatabase::background_errors`](crate::GkDatabase::background_errors) gives it. A clone of that handle outlives the
 /// database, and then tells how its closing went.
 pub struct GkBackgroundErrors {
+    pub(crate) reports: GkShelf<GkReport>,
     pub(crate) refs: GkCount,
-    /// Bit `n`: the error with code `n` has happened and was not taken.
-    pub(crate) waiting: AtomicU32,
+    /// How many of `reports` a call is still to return: 0 nearly always, so that a call looks no further.
+    pub(crate) owed: AtomicU32,
 }
+
+/// A background error, and whose call returns it.
+pub(crate) struct GkReport {
+    pub(crate) error: GkSqliteError,
+    /// A [`GkCallerId`](crate::GkCallerId)'s number, or one of [`TO_ANYONE`] and [`TO_NOBODY`].
+    pub(crate) to: u64,
+}
+
+/// The next call of any thread returns it. The number of `GkCallerId::NOBODY`: work no thread sent.
+pub(crate) const TO_ANYONE: u64 = 0;
+/// No call returns it: who it concerns has been told in another way, or has exited.
+pub(crate) const TO_NOBODY: u64 = u64::MAX;
 
 // ============================================================================
 // Contract Definition
 // ============================================================================
 
-/// Asking for errors that no call returned.
+/// Background errors, for who does not wait for a call to return them.
 pub trait GkErrorInbox {
-    /// Takes one error out, the gravest first. `None`: there is none. It never waits.
-    fn take(&self) -> Option<GkBackgroundError>;
+    /// Takes the oldest one out: no call will return it. `None`: there is none.
+    fn take(&self) -> Option<GkSqliteError>;
 }

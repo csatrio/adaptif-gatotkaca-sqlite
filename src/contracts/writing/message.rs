@@ -6,7 +6,7 @@
 
 use crate::GkCount;
 use crate::contracts::{
-    GkCallerId, GkCompactStr, GkReplySender, GkSqlText, GkSqliteErrorEnum, GkSqliteParams,
+    GkCallerId, GkCompactStr, GkReplySender, GkSqlText, GkSqliteError, GkSqliteParams,
     GkSqliteRows, GkSqliteWriteOutcome,
 };
 use crate::writer::GkInternal;
@@ -31,10 +31,10 @@ pub const CTL_SHUTDOWN: u32 = 5;
 pub const CTL_SET_AUTOBATCH: u32 = 6;
 
 /// Where the writer answers with the commit counter.
-pub(crate) type GkCounterReply = GkReplySender<Result<u64, GkSqliteErrorEnum>>;
+pub(crate) type GkCounterReply = GkReplySender<Result<u64, GkSqliteError>>;
 
 /// The closure in a [`GkTransactionBody`].
-type GkBodyFn = dyn FnOnce(&mut Connection) -> Result<(), GkSqliteErrorEnum> + Send;
+type GkBodyFn = dyn FnOnce(&mut Connection) -> Result<(), GkSqliteError> + Send;
 
 /// A write transaction body run on the writer thread.
 pub struct GkTransactionBody(pub(crate) Box<GkBodyFn>);
@@ -100,7 +100,7 @@ pub enum GkSqliteMsg {
         /// The write.
         cmd: GkSqliteWriteCommand,
         /// Where the answer goes.
-        reply: GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>,
+        reply: GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteError>>,
     },
     /// A statement that returns rows and has to run on the writer
     ReadFallback {
@@ -109,7 +109,7 @@ pub enum GkSqliteMsg {
         /// The query.
         cmd: GkSqliteReadCommand,
         /// Where the answer goes.
-        reply: GkReplySender<Result<GkSqliteRows, GkSqliteErrorEnum>>,
+        reply: GkReplySender<Result<GkSqliteRows, GkSqliteError>>,
     },
     /// Programmatic transaction closure.
     /// STRICT REQUIREMENT: Closures MUST NOT perform external network/disk I/O
@@ -120,7 +120,7 @@ pub enum GkSqliteMsg {
         /// What to run.
         closure: GkTransactionBody,
         /// Where the answer goes.
-        reply: GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>,
+        reply: GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteError>>,
     },
     /// Session transaction begin (leases writer thread for async transactions)
     BeginSession {
@@ -138,7 +138,7 @@ pub enum GkSqliteMsg {
         /// The write.
         cmd: GkSqliteWriteCommand,
         /// Where the answer goes.
-        reply: GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>,
+        reply: GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteError>>,
     },
     /// Session query execution (runs on writer connection to see uncommitted writes). The reply says what it wrote,
     /// if it wrote (`INSERT ... RETURNING`).
@@ -148,7 +148,7 @@ pub enum GkSqliteMsg {
         /// The query.
         cmd: GkSqliteReadCommand,
         /// Where the answer goes.
-        reply: GkReplySender<Result<GkSqliteRows, GkSqliteErrorEnum>>,
+        reply: GkReplySender<Result<GkSqliteRows, GkSqliteError>>,
     },
     /// Session savepoint operations (nested transactions)
     SessionSavepoint {
@@ -157,7 +157,7 @@ pub enum GkSqliteMsg {
         /// What to do.
         action: GkSavepointAction,
         /// Where the answer goes.
-        reply: GkReplySender<Result<(), GkSqliteErrorEnum>>,
+        reply: GkReplySender<Result<(), GkSqliteError>>,
     },
     /// Session end (commit or rollback). Reply is optional for fire-and-forget on Drop.
     EndSession {
@@ -166,7 +166,7 @@ pub enum GkSqliteMsg {
         /// Whether to commit; otherwise it is rolled back.
         commit: bool,
         /// Where the answer goes.
-        reply: Option<GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>>,
+        reply: Option<GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteError>>>,
     },
     /// A closure on the writer's connection, outside any transaction but the caller's own: settings, registrations,
     /// a restore. It waits for a transaction another thread holds.
@@ -217,8 +217,8 @@ pub trait GkWriterBody: Sized {
     /// Stores `f`.
     fn new<F>(f: F) -> Self
     where
-        F: FnOnce(&mut Connection) -> Result<(), GkSqliteErrorEnum> + Send + 'static;
+        F: FnOnce(&mut Connection) -> Result<(), GkSqliteError> + Send + 'static;
 
     /// Runs it on `conn`.
-    fn call(self, conn: &mut Connection) -> Result<(), GkSqliteErrorEnum>;
+    fn call(self, conn: &mut Connection) -> Result<(), GkSqliteError>;
 }

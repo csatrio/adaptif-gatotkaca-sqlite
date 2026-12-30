@@ -294,9 +294,9 @@ macro_rules! pooled_replies {
 }
 
 pooled_replies!(
-    Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>,
-    Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum>,
-    Result<GkSqliteRows, GkSqliteErrorEnum>,
-    Result<u64, GkSqliteErrorEnum>,
-    Result<(), GkSqliteErrorEnum>,
+    Result<GkSqliteWriteOutcome, GkSqliteError>,
+    Result<Vec<GkSqliteRowRecord>, GkSqliteError>,
+    Result<GkSqliteRows, GkSqliteError>,
+    Result<u64, GkSqliteError>,
+    Result<(), GkSqliteError>,
 );

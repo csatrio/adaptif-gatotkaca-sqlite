@@ -6,7 +6,7 @@
 
 use crate::GkArc;
 use crate::contracts::{
-    GkConnectionHook, GkConnectionRole, GkMemorySizing, GkSqliteErrorEnum, GkSqlitePragmas,
+    GkConnectionHook, GkConnectionRole, GkMemorySizing, GkSqliteError, GkSqlitePragmas,
     GkThreadOptions,
 };
 use rusqlite::Connection;
@@ -31,10 +31,10 @@ pub struct GkSqliteConfig {
     pub reader_memory: GkMemorySizing,
     /// The memory map and page cache of the writer (default: sized from the database).
     pub writer_memory: GkMemorySizing,
-    /// How long a wait for another's transaction or file lock may last before it ends in `Timeout` (default: 5 s).
+    /// How long a wait for another's transaction or file lock may last before it ends in `TIMEOUT` (default: 5 s).
     pub busy_timeout: Duration,
     /// A transaction or session unused this long is rolled back (default: 15 s). While one is open every other write
-    /// waits. `None` leaves it open until it is ended, and waiting callers to their `Timeout`.
+    /// waits. `None` leaves it open until it is ended, and waiting callers to their `TIMEOUT`.
     pub idle_transaction_timeout: Option<Duration>,
     /// Messages each producing thread's share of the writer queue holds before it grows for a burst (and shrinks back
     /// after it). Not a bound: a send never waits for the writer.
@@ -55,7 +55,7 @@ pub struct GkSqliteConfig {
     /// Once the writer connection has a temporary table or an attached database, they ask it about what the reader
     /// does not find. Off, it answers at once, inside whatever transaction is open on it: a table another caller has
     /// created and not committed is reported, and is gone again if that transaction rolls back. On, the question waits
-    /// its turn behind that transaction instead, and fails with `Timeout` after `busy_timeout`; so it does behind a
+    /// its turn behind that transaction instead, and fails with `TIMEOUT` after `busy_timeout`; so it does behind a
     /// session the calling thread itself holds (ask through the session's own queries then). Inside a transaction the
     /// thread opened with `BEGIN` or a guard, it is asked in that transaction.
     pub committed_schema_only: bool,
@@ -116,7 +116,7 @@ pub trait GkConfiguration: Sized {
     fn low_memory() -> Self;
 
     /// Checks the pieces that can be wrong before any thread or file is touched.
-    fn validate(&self) -> Result<(), GkSqliteErrorEnum>;
+    fn validate(&self) -> Result<(), GkSqliteError>;
 }
 
 /// Building a configuration step by step.
@@ -128,7 +128,7 @@ pub trait GkConfigurationBuilder: Sized {
     /// [`GkSqliteConfig::committed_schema_only`].
     fn committed_schema_only(self, v: bool) -> Self;
 
-    /// How long a wait for another's transaction or lock may last before it ends in `Timeout`.
+    /// How long a wait for another's transaction or lock may last before it ends in `TIMEOUT`.
     fn busy_timeout(self, v: Duration) -> Self;
 
     /// How long a transaction may go unused before it is rolled back: see
@@ -186,5 +186,5 @@ pub trait GkConfigurationBuilder: Sized {
     fn caller_spin(self, v: bool) -> Self;
 
     /// Checks the configuration and returns it.
-    fn build(self) -> Result<GkSqliteConfig, GkSqliteErrorEnum>;
+    fn build(self) -> Result<GkSqliteConfig, GkSqliteError>;
 }

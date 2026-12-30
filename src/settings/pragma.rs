@@ -50,9 +50,9 @@ impl fmt::Display for GkPragmaError {
 impl std::error::Error for GkPragmaError {}
 
 /// A pragma value that does not validate is the caller's invalid input.
-impl From<GkPragmaError> for GkSqliteErrorEnum {
+impl From<GkPragmaError> for GkSqliteError {
     fn from(err: GkPragmaError) -> Self {
-        Self::InvalidInput(err.message())
+        Self::invalid(err.message())
     }
 }
 
@@ -285,13 +285,13 @@ impl GkPragmaSet for GkSqlitePragmas {
         Ok(())
     }
 
-    fn apply(&self, conn: &Connection) -> Result<(), GkSqliteErrorEnum> {
+    fn apply(&self, conn: &Connection) -> Result<(), GkSqliteError> {
         self.validate()
-            .map_err(|err| GkSqliteErrorEnum::InvalidInput(err.message()))?;
+            .map_err(|err| GkSqliteError::invalid(err.message()))?;
         // SQLite ignores a pragma it does not know, with no error: a misspelt extra would do nothing, unnoticed.
         for (name, _) in &self.extra {
             if !is_known_pragma(conn, name) {
-                return Err(GkSqliteErrorEnum::InvalidInput(error::PRAGMA_NOT_KNOWN));
+                return Err(GkSqliteErrorCode::UNKNOWN_PRAGMA.because(name.clone().into()));
             }
         }
         self.for_each_step(|name, arg| {
@@ -306,7 +306,7 @@ impl GkPragmaSet for GkSqlitePragmas {
                     if let Some(requested) = self.journal_mode
                         && !kept.eq_ignore_ascii_case(v)
                     {
-                        return Err(GkSqliteErrorEnum::JournalModeRefused { kept, requested });
+                        return Err(crate::error::journal_mode_refused(&kept, requested));
                     }
                     Ok(())
                 }

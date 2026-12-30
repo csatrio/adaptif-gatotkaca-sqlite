@@ -4,7 +4,7 @@
 // Import Definition
 // ============================================================================
 
-use crate::contracts::{GkCompactStr, GkSqliteErrorEnum};
+use crate::contracts::{GkCompactStr, GkSqliteError};
 use rusqlite::Connection;
 
 // ============================================================================
@@ -49,7 +49,7 @@ pub struct GkPragmaError(pub(crate) u8);
 ///
 /// WAL needs a database file: an in-memory database cannot have it, and keeps its journal in memory
 /// ([`Memory`](Self::Memory)), which `GkSqliteDb::open(":memory:")` asks for by itself. A mode SQLite refuses fails the
-/// open with [`JournalModeRefused`](crate::GkSqliteErrorEnum::JournalModeRefused), whose message says why.
+/// open with [`JOURNAL_MODE_REFUSED`](crate::GkSqliteErrorCode::JOURNAL_MODE_REFUSED), whose message says why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GkJournalMode {
     /// Write-ahead log (readers and the writer do not block each other). Needs a database file on a filesystem with
@@ -180,8 +180,8 @@ pub trait GkPragmaSet: Sized {
 
     /// Validates, then applies the pragmas to `conn` in a fixed order: `journal_mode`, `synchronous`,
     /// `locking_mode`, `temp_store`, `cache_size`, `mmap_size`, `wal_autocheckpoint`, `journal_size_limit`,
-    /// `foreign_keys`, `query_only`, then the extras. A validation failure is `InvalidInput`.
-    fn apply(&self, conn: &Connection) -> Result<(), GkSqliteErrorEnum>;
+    /// `foreign_keys`, `query_only`, then the extras. A validation failure is `INVALID_INPUT`.
+    fn apply(&self, conn: &Connection) -> Result<(), GkSqliteError>;
 
     /// The `PRAGMA name=value` statements `apply` runs, in order. Meant for logging and tests.
     fn to_sql_statements(&self) -> Result<Vec<String>, GkPragmaError>;

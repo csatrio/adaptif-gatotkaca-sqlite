@@ -329,3 +329,5 @@ pub(crate) const QUEUE_ID: &str = "queue_id";
 pub(crate) const IS_SHUTDOWN: &str = "is_shutdown";
 pub(crate) const COLUMN_NAMES: &str = "column_names";
 pub(crate) const VALUES: &str = "values";
+/// Of a panic whose payload is no text.
+pub(crate) const PANIC_WITHOUT_MESSAGE: &str = "a panic without a message";

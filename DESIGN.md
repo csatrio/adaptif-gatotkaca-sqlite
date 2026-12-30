@@ -26,7 +26,7 @@ is opened able to write and kept from it by `query_only`. It still writes no row
    rusqlite itself keeps), one thread's writes are never reordered, no read returns wrong rows.
 2. **No leaks.** Whatever a thread, a queue or a database no longer needs is freed, at the latest at the next use.
 3. **No panic kills the writer.** It is the only thread that writes: if it died, every caller would fail for good.
-4. **No caller sees `SQLITE_BUSY`.** A wait that has to end, ends in `Timeout`.
+4. **No caller sees `SQLITE_BUSY`.** A wait that has to end, ends in `TIMEOUT`.
 5. **Throughput.** Concurrent writes much faster than rusqlite; reads no slower.
 6. **rusqlite parity**, wherever the above allow.
 
@@ -98,8 +98,8 @@ writes share commits again.
 A transaction is held by a **thread** (it sent `BEGIN` or `SAVEPOINT`, or holds a `GkTransaction` guard, as a
 connection would) or by a **session** (an id, for async code and for steps not known up front; the async guards are
 sessions). While one is open, the writer's lease names its holder: the holder's statements run in it, everyone else's
-work queues behind it and is answered with `Timeout` after `busy_timeout`. A lease unused for
-`idle_transaction_timeout` is rolled back, and its holder told `TransactionAborted` until it acknowledges; a thread
+work queues behind it and is answered with `TIMEOUT` after `busy_timeout`. A lease unused for
+`idle_transaction_timeout` is rolled back, and its holder told `TRANSACTION_ABORTED` until it acknowledges; a thread
 that exits holding one has it rolled back as soon as the writer notices (within about 10 ms).
 
 Everything that may write takes the write lock when it begins (`IMMEDIATE`, also when `DEFERRED` is asked for), so
@@ -129,7 +129,7 @@ Code that is not the crate's own and runs on the writer thread (a transaction cl
 of something captured) runs inside `contain`, which turns a panic into that call's `Panic` error and drops the payload
 safely. Under that, the writer loop has a net (`recover`): a panic anywhere else rolls back what was open, answers
 everyone who was waiting, and the loop goes on. Every error from SQLite becomes the crate's through one conversion,
-which turns a busy error into `Timeout`, so that no path can hand `SQLITE_BUSY` to a caller by mistake.
+which turns a busy error into `TIMEOUT`, so that no path can hand `SQLITE_BUSY` to a caller by mistake.
 
 ## Memory: who owns what
 

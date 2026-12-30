@@ -6,7 +6,7 @@ use crate::fixtures::block_on;
 use crate::fixtures::open_with;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkDbAsyncRead, GkPanicError, GkReadPool, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
+    GkArc, GkDbAsyncRead, GkReadPool, GkSqliteConfig, GkSqliteDb, GkSqliteError, GkSqliteErrorCode,
 };
 use adaptif_gatotkaca_threadpool::GkThreadPool;
 use std::{
@@ -34,8 +34,8 @@ fn open_seeded() -> (tempfile::TempDir, GkArc<GkSqliteDb>) {
     (dir, db)
 }
 
-fn panicked(result: Result<(), GkSqliteErrorEnum>, expected: GkPanicError) -> bool {
-    matches!(result, Err(GkSqliteErrorEnum::Panic(code)) if code == expected)
+fn panicked(result: Result<(), GkSqliteError>, expected: GkSqliteErrorCode) -> bool {
+    matches!(result, Err(GkSqliteError { code, .. }) if code == expected)
 }
 
 fn pool(threads: usize, queue: usize) -> GkReadPool<GkThreadPool> {
@@ -149,7 +149,13 @@ fn a_pooled_read_is_refused_inside_the_threads_transaction() {
     let read =
         block_on(db.query_row_on(&pool, "SELECT count(*) FROM t", (), |r| r.get::<_, i64>(0)));
     assert!(
-        matches!(read, Err(GkSqliteErrorEnum::InvalidInput(_))),
+        matches!(
+            read,
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::INVALID_INPUT,
+                ..
+            })
+        ),
         "{read:?}"
     );
     db.execute_batch("ROLLBACK").unwrap();
@@ -160,7 +166,7 @@ fn a_panicking_read_is_an_error_and_the_thread_goes_on() {
     let (_dir, db) = open_seeded();
     let pool = pool(1, 4);
     let read: Result<(), _> = block_on(db.read_on(&pool, |_| panic!("expected by the test")));
-    assert!(panicked(read, GkPanicError::POOLED_READ));
+    assert!(panicked(read, GkSqliteErrorCode::PANIC_POOLED_READ));
     let id: i64 = block_on(db.query_row_on(&pool, "SELECT id FROM t", (), |r| r.get(0))).unwrap();
     assert_eq!(id, 1);
 }
@@ -210,7 +216,13 @@ fn a_thread_pool_given_to_the_read_pool_outlives_it() {
     );
     let read = block_on(db.read_on(&reads, |_| Ok(())));
     assert!(
-        matches!(read, Err(GkSqliteErrorEnum::ReadNotRun)),
+        matches!(
+            read,
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::READ_NOT_RUN,
+                ..
+            })
+        ),
         "{read:?}"
     );
 }
@@ -289,12 +301,24 @@ fn a_database_taken_out_of_its_gkarc_refuses_reads_that_would_outlive_the_call()
     let owned = GkArc::try_unwrap(db).ok().expect("the only handle");
     let read = block_on(owned.read_on(&pool, |_| Ok(1)));
     assert!(
-        matches!(read, Err(GkSqliteErrorEnum::InvalidInput(_))),
+        matches!(
+            read,
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::INVALID_INPUT,
+                ..
+            })
+        ),
         "{read:?}"
     );
     let begun = block_on(owned.transaction_async());
     assert!(
-        matches!(begun, Err(GkSqliteErrorEnum::InvalidInput(_))),
+        matches!(
+            begun,
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::INVALID_INPUT,
+                ..
+            })
+        ),
         "{:?}",
         begun.err()
     );
@@ -393,14 +417,17 @@ fn a_pooled_read_whose_panic_payload_panics_when_dropped_still_answers() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("payload.db");
     let db = GkSqliteDb::open(path.to_str().unwrap(), GkSqliteConfig::default()).unwrap();
-    let read = db.read_on(&GkInline, |_| -> Result<(), GkSqliteErrorEnum> {
+    let read = db.read_on(&GkInline, |_| -> Result<(), GkSqliteError> {
         panic_any(GkPanicsOnDrop)
     });
     let answer = std::pin::pin!(read).poll(&mut Context::from_waker(Waker::noop()));
     assert!(
         matches!(
             answer,
-            Poll::Ready(Err(GkSqliteErrorEnum::Panic(GkPanicError::POOLED_READ)))
+            Poll::Ready(Err(GkSqliteError {
+                code: GkSqliteErrorCode::PANIC_POOLED_READ,
+                ..
+            }))
         ),
         "{answer:?}"
     );

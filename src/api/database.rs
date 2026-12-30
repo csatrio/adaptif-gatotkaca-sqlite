@@ -57,21 +57,19 @@ impl GkSqliteDb {
 static DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 impl GkDatabase for GkSqliteDb {
-    fn open(path: &str, config: GkSqliteConfig) -> Result<GkArc<Self>, GkSqliteErrorEnum> {
+    fn open(path: &str, config: GkSqliteConfig) -> Result<GkArc<Self>, GkSqliteError> {
         config.validate()?;
         // BRANCH: SQLite would give the writer and every reader a database of its own
         if gives_each_connection_its_own(path) {
-            return Err(GkSqliteErrorEnum::InvalidInput(error::PATH_IS_PRIVATE));
+            return Err(GkSqliteError::invalid(error::PATH_IS_PRIVATE));
         }
         let id = DB_COUNTER.fetch_add(1, Ordering::Relaxed);
         // Memory map and page cache, from the database's size unless set: before any connection opens, so that a new
         // file counts as empty. Resolved on the connections' options, not on the config kept: `config()` hands back
         // what the caller asked for, and a database opened with it again is sized for its own file.
         let errors = GkBackgroundErrors::new();
-        let file_len = database_file_len(path).unwrap_or_else(|_| {
-            errors.report(GkBackgroundError::SIZE_UNKNOWN);
-            None
-        });
+        let file_len = database_file_len(path)
+            .map_err(|e| GkSqliteErrorCode::FILE_UNREADABLE.because(GkErrorCause::Io(e)))?;
         let mut reader_options = config.reader_options();
         let mut writer_options = config.writer_options();
         // BRANCH: an in-memory database cannot have WAL: it keeps its journal in memory, which is asked for instead
@@ -190,7 +188,7 @@ impl GkDatabase for GkSqliteDb {
         self.writer.sender().clone()
     }
 
-    fn close(this: &mut GkArc<Self>) -> Result<(), GkSqliteErrorEnum> {
+    fn close(this: &mut GkArc<Self>) -> Result<(), GkSqliteError> {
         GkSqliteReader::close_thread_reader(this.id);
         if let Some(db) = GkArc::get_mut(this) {
             // The calling thread's own memory budget goes with its slot: kept, for the reader it opens next.
@@ -203,11 +201,16 @@ impl GkDatabase for GkSqliteDb {
                 reader::set_thread_memory(db.id, &db.slots, memory, &mut created)?;
             }
             closed.and(stopped)?;
+            // The last chance: the database is closed, but not all went well.
+            return match db.background_errors().unheard() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
         }
-        Ok(())
+        this.tell_owed()
     }
 
-    fn open_in_memory() -> Result<GkArc<Self>, GkSqliteErrorEnum> {
+    fn open_in_memory() -> Result<GkArc<Self>, GkSqliteError> {
         Self::open(constants::MEMORY_PATH, GkSqliteConfig::default())
     }
 }
@@ -222,11 +225,11 @@ impl GkWriterControl for GkSqliteDb {
         self.writer.is_autocommit_mode()
     }
 
-    fn set_autocommit_mode(&self, enabled: bool) -> Result<(), GkSqliteErrorEnum> {
+    fn set_autocommit_mode(&self, enabled: bool) -> Result<(), GkSqliteError> {
         self.writer.set_autocommit_mode(enabled)
     }
 
-    fn set_autobatch(&self, enabled: bool) -> Result<(), GkSqliteErrorEnum> {
+    fn set_autobatch(&self, enabled: bool) -> Result<(), GkSqliteError> {
         self.writer.set_autobatch(enabled)
     }
 
@@ -234,7 +237,7 @@ impl GkWriterControl for GkSqliteDb {
         self.writer.is_autobatch()
     }
 
-    fn checkpoint(&self) -> Result<(), GkSqliteErrorEnum> {
+    fn checkpoint(&self) -> Result<(), GkSqliteError> {
         self.writer.checkpoint()
     }
 }

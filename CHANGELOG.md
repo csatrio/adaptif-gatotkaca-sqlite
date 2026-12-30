@@ -16,8 +16,11 @@
 - The features `csvtab`, `serde_json`, `preupdate_hook` and `session` are gone, and with `preupdate_hook` the method and trait of that name (`GkPreupdateHook`): they brought in `csv`, `serde_json` and `bindgen`, and with them the `memchr` crate. `modern-full` no longer turns the first two on. An application that needs one turns it on in a `rusqlite` dependency of its own (README, "rusqlite's API").
 - The features that only passed rusqlite's on are gone: `array`, `chrono`, `column_decltype`, `column_metadata`, `jiff`, `modern_sqlite`, `pointer`, `series`, `time`, `unlock_notify`, `url`, `uuid`, `vtab` and `wal`. Turn one on in a `rusqlite` dependency of your own. With every feature on, the crate and all it depends on are 14 packages.
 - `bundled` is a feature, on by default: with `default-features = false` the system's SQLite is linked. rusqlite's own default features are off, except `cache`.
-- The crate logs nothing any more, and `log` is no longer a dependency. What only the log told is now a `GkBackgroundError`, which `db.background_errors().take()` gives (README, "Background errors"): an application that watched the log asks there. The values in the log lines (SQLite's own message, the name of an unknown pragma) are not kept.
-- `GkDatabase` has a new method, `background_errors`.
+- `GkSqliteErrorEnum` is now `GkSqliteError`, a struct: `code`, a constant of `GkSqliteErrorCode`, and `cause`. `GkPanicError` is gone: its constants are codes too (`PANIC_TRANSACTION_BODY`, ...). Write `Err(e) if e.code == GkSqliteErrorCode::TIMEOUT` for `Err(GkSqliteErrorEnum::Timeout)`, and `GkErrorCause::Sqlite(e)` in `cause` for `SqliteError(e)`. `?` turns it into a `std::io::Error`, and makes it of one.
+- The crate logs nothing any more, and `log` is no longer a dependency. A failure that no call was waiting for is returned by the next call, which does not run (README, "Background errors"); `db.background_errors()` (`GkDatabase`) has them all.
+- An extra pragma SQLite does not know is `UNKNOWN_PRAGMA`, with its name; it was `InvalidInput`. A database file whose size cannot be read fails `open` (`FILE_UNREADABLE`); it was a warning.
+- `finish` of a guard with `DropBehavior::Commit` returns the error of a commit that is refused. It answered `Ok`, as rusqlite's does, with the writes lost.
+- After a `commit` that failed, a guard with `DropBehavior::Commit` no longer commits as it drops.
 - `GkReplyError` has `code()`, as the other errors do.
 
 ### Changed
@@ -27,9 +30,9 @@
 
 ### Fixed
 - A panic in a caller's wait for a `transaction` or `writer_connection` closure ended the process. It unwinds like any other, once the writer is done with the closure.
-- If the writer's state were ever missing when the writer thread takes it back, the thread panicked and died. It stops without a panic, and callers are told `WriterDead`.
-- A guard with `DropBehavior::Commit` whose commit is refused when it drops lost its writes in silence. They are still rolled back, and `TRANSACTION_NOT_ENDED` or `SAVEPOINT_NOT_ENDED` says so. `finish` answers as before, as rusqlite's does.
-- The commit of a session sent with no reply (`EndSession` built by hand) that fails is `TRANSACTION_NOT_ENDED`.
+- If the writer's state were ever missing when the writer thread takes it back, the thread panicked and died. It stops without a panic, and callers are told `WRITER_DEAD`.
+- A guard with `DropBehavior::Commit` whose commit is refused when it drops lost its writes in silence. They are still rolled back, and the thread's next call says so.
+- A dropped savepoint that could not be undone left its writes in the transaction, to be committed with it. The `commit` rolls back and says so.
 
 ## 0.8.0 - the thread pool is no longer a dependency
 

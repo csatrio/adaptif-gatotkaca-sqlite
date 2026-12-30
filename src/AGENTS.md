@@ -13,7 +13,7 @@ Scope: `src/`. Above it: [root](../AGENTS.md). Architecture: `DESIGN.md`.
 | `sql/` | statements and values | [sql/AGENTS.md](sql/AGENTS.md) |
 | `settings/` | what a database is opened with, and what is set later | [settings/AGENTS.md](settings/AGENTS.md) |
 | `helpers/` | every helper | [helpers/AGENTS.md](helpers/AGENTS.md) |
-| `error.rs` | `GkSqliteErrorEnum`'s implementation, every fixed error message | below |
+| `error.rs` | `GkSqliteError`'s implementation, the error codes and their messages, every fixed error message | below |
 | `lib.rs` | modules and public paths | below |
 
 - `contracts` is the only public module; the root re-exports all of it.
@@ -44,7 +44,11 @@ Failure:
   `[error::PREFIX, name].concat()`, or the format of a `panic!`. Where an owned message is demanded
   (`SqliteFailure`, `io::Error::new`), its text is still a constant there.
 - **No logging, and no `log` crate** (owner). An error is returned to the call that waits. Where none does (`Drop`, the writer
-  after its answer), it is a constant of `GkBackgroundError`, left with `GkBackgroundErrors::report`.
+  after its answer), it is left with `GkBackgroundErrors::report`, for whose next call returns it.
+- **An error is a constant of `GkSqliteErrorCode` and a cause** (owner; as `SnapError` of `adaptif-gatotkaca-snap`), never an enum
+  with a variant for each. A new one: a number, a message, its name in `Debug`, a kind in `kind_of`, a row in the README.
+- **An error that says "failed" is followed by no commit of what failed**, and one returned instead of running says so
+  (`is_background`): `tell_owed` comes before anything a call does, `tell_owed_before` where the call may be a `ROLLBACK`.
 - **Every other string is in `contracts/constants.rs`, once**, used as `constants::NAME`. Exceptions: attributes, `cfg!`,
   format strings, the empty string. One used only behind a feature has its `#[cfg]`.
 

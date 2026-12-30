@@ -8,7 +8,11 @@
 use crate::contracts::constants;
 use crate::contracts::*;
 use crate::error;
-use crate::{helpers::contain::contain, reader, writer::records_from_conn};
+use crate::{
+    helpers::contain::{contain, contain_message},
+    reader,
+    writer::records_from_conn,
+};
 use rusqlite::{Connection, Row};
 use std::{
     future::Future,
@@ -37,18 +41,18 @@ pub(crate) use statement_args;
 pub(crate) enum GkFutureState<T> {
     /// Finished when the method returned: a read, or a call that failed before it reached the writer. `None` once
     /// the result has been handed out.
-    Ready(Option<Result<T, GkSqliteErrorEnum>>),
+    Ready(Option<Result<T, GkSqliteError>>),
     /// Waiting for the writer thread.
-    Pending(GkReplyReceiver<Result<T, GkSqliteErrorEnum>>),
+    Pending(GkReplyReceiver<Result<T, GkSqliteError>>),
     /// Waiting for rows from the writer thread, which become the result.
     Rows(
-        GkReplyReceiver<Result<GkSqliteRows, GkSqliteErrorEnum>>,
+        GkReplyReceiver<Result<GkSqliteRows, GkSqliteError>>,
         fn(GkSqliteRows) -> T,
     ),
     /// Waiting for a write's outcome, which becomes the result.
     Outcome(
-        GkReplyReceiver<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>,
-        fn(GkSqliteWriteOutcome) -> Result<T, GkSqliteErrorEnum>,
+        GkReplyReceiver<Result<GkSqliteWriteOutcome, GkSqliteError>>,
+        fn(GkSqliteWriteOutcome) -> Result<T, GkSqliteError>,
     ),
 }
 
@@ -70,7 +74,7 @@ impl<T> std::fmt::Debug for GkSqliteFuture<T> {
 }
 
 impl<T: Send> GkSqliteFuture<T> {
-    pub(crate) fn ready(result: Result<T, GkSqliteErrorEnum>) -> Self {
+    pub(crate) fn ready(result: Result<T, GkSqliteError>) -> Self {
         Self {
             state: GkFutureState::Ready(Some(result)),
         }
@@ -78,7 +82,7 @@ impl<T: Send> GkSqliteFuture<T> {
 
     /// The future of a message sent to the writer thread.
     pub(crate) fn from_writer(
-        sent: Result<GkReplyReceiver<Result<T, GkSqliteErrorEnum>>, GkSqliteErrorEnum>,
+        sent: Result<GkReplyReceiver<Result<T, GkSqliteError>>, GkSqliteError>,
     ) -> Self {
         match sent {
             Ok(rx) => Self {
@@ -91,7 +95,7 @@ impl<T: Send> GkSqliteFuture<T> {
     /// The future of a write sent to the writer thread, whose outcome `outcome` makes the result.
     pub(crate) fn from_outcome(
         write: GkSqliteFuture<GkSqliteWriteOutcome>,
-        outcome: fn(GkSqliteWriteOutcome) -> Result<T, GkSqliteErrorEnum>,
+        outcome: fn(GkSqliteWriteOutcome) -> Result<T, GkSqliteError>,
     ) -> Self {
         match write.state {
             GkFutureState::Pending(rx) => Self {
@@ -99,15 +103,13 @@ impl<T: Send> GkSqliteFuture<T> {
             },
             GkFutureState::Ready(Some(done)) => Self::ready(done.and_then(outcome)),
             // A write's future is never anything else when it is made.
-            _ => Self::ready(Err(GkSqliteErrorEnum::Panic(
-                GkPanicError::FUTURE_POLLED_AGAIN,
-            ))),
+            _ => Self::ready(Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.error())),
         }
     }
 
     /// The future of a statement sent to the writer thread, whose rows `rows` makes the result.
     pub(crate) fn from_rows(
-        sent: Result<GkReplyReceiver<Result<GkSqliteRows, GkSqliteErrorEnum>>, GkSqliteErrorEnum>,
+        sent: Result<GkReplyReceiver<Result<GkSqliteRows, GkSqliteError>>, GkSqliteError>,
         rows: fn(GkSqliteRows) -> T,
     ) -> Self {
         match sent {
@@ -120,19 +122,21 @@ impl<T: Send> GkSqliteFuture<T> {
 }
 
 impl<T: Send> Future for GkSqliteFuture<T> {
-    type Output = Result<T, GkSqliteErrorEnum>;
+    type Output = Result<T, GkSqliteError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let state = &mut self.get_mut().state;
         // BRANCH: finished at call time, or poll the writer's reply
         match state {
-            GkFutureState::Ready(result) => Poll::Ready(result.take().unwrap_or(Err(
-                GkSqliteErrorEnum::Panic(GkPanicError::FUTURE_POLLED_AGAIN),
-            ))),
+            GkFutureState::Ready(result) => Poll::Ready(
+                result
+                    .take()
+                    .unwrap_or(Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.error())),
+            ),
             GkFutureState::Pending(rx) => {
                 let reply = std::task::ready!(Pin::new(rx).poll(cx));
                 *state = GkFutureState::Ready(None);
-                Poll::Ready(reply.unwrap_or(Err(GkSqliteErrorEnum::WriterDead)))
+                Poll::Ready(reply.unwrap_or(Err(GkSqliteErrorCode::WRITER_DEAD.error())))
             }
             GkFutureState::Outcome(rx, outcome) => {
                 let outcome = *outcome;
@@ -140,7 +144,7 @@ impl<T: Send> Future for GkSqliteFuture<T> {
                 *state = GkFutureState::Ready(None);
                 Poll::Ready(
                     reply
-                        .unwrap_or(Err(GkSqliteErrorEnum::WriterDead))
+                        .unwrap_or(Err(GkSqliteErrorCode::WRITER_DEAD.error()))
                         .and_then(outcome),
                 )
             }
@@ -150,7 +154,7 @@ impl<T: Send> Future for GkSqliteFuture<T> {
                 *state = GkFutureState::Ready(None);
                 Poll::Ready(
                     reply
-                        .unwrap_or(Err(GkSqliteErrorEnum::WriterDead))
+                        .unwrap_or(Err(GkSqliteErrorCode::WRITER_DEAD.error()))
                         .map(rows),
                 )
             }
@@ -170,60 +174,59 @@ impl GkSqliteDb {
         pool: &P,
         input: rusqlite::Result<I>,
         read: F,
-    ) -> impl Future<Output = Result<T, GkSqliteErrorEnum>> + Send + 'static
+    ) -> impl Future<Output = Result<T, GkSqliteError>> + Send + 'static
     where
         P: GkDbAsyncRead,
         I: Send + 'static,
         T: Send + 'static,
-        F: FnOnce(&GkSqliteDb, I) -> Result<T, GkSqliteErrorEnum> + Send + 'static,
+        F: FnOnce(&GkSqliteDb, I) -> Result<T, GkSqliteError> + Send + 'static,
     {
+        let input = self.tell_owed().and_then(|()| Ok(input?));
         let started = match (input, self.counted()) {
-            // BRANCH: a parameter could not be converted
-            (Err(e), _) => Err(e.into()),
+            // BRANCH: an earlier failure, or a parameter that could not be converted
+            (Err(e), _) => Err(e),
             // BRANCH: the pool's thread could not see the transaction this thread holds, and would read past it
-            _ if self.in_transaction() => Err(GkSqliteErrorEnum::InvalidInput(
-                error::POOLED_READ_IN_TRANSACTION,
-            )),
+            _ if self.in_transaction() => {
+                Err(GkSqliteError::invalid(error::POOLED_READ_IN_TRANSACTION))
+            }
             // BRANCH: taken out of its `GkArc`: a read on another thread cannot hold this database open
-            (Ok(_), None) => Err(GkSqliteErrorEnum::InvalidInput(
-                error::POOLED_READ_NOT_IN_A_GKARC,
-            )),
+            (Ok(_), None) => Err(GkSqliteError::invalid(error::POOLED_READ_NOT_IN_A_GKARC)),
             (Ok(input), Some(db)) => Ok(pool.spawn_read(move || {
-                let errors = db.background_errors().clone();
                 let result =
                     catch_unwind(AssertUnwindSafe(|| read(&db, input))).unwrap_or_else(|panic| {
                         // The payload is the application's: its drop may panic too, and must not cost the answer.
                         contain(move || drop(panic));
-                        Err(GkSqliteErrorEnum::Panic(GkPanicError::POOLED_READ))
+                        Err(GkSqliteErrorCode::PANIC_POOLED_READ.error())
                     });
-                // If it is the database's last handle, the database closes here. A panic in that (a hook's) does not
-                // cost the read its answer.
-                if contain(move || drop(db)).is_none() {
-                    errors.report(GkBackgroundError::CLOSE_PANICKED);
+                // If it is the database's last handle, the database closes here. A panic in that (a hook's) is
+                // told as an error.
+                match contain_message(move || drop(db)) {
+                    // BRANCH: the read worked, and this future is the one left to hear of it
+                    Err(message) if result.is_ok() => {
+                        Err(GkSqliteErrorCode::CLOSE_PANICKED.because(message.into()))
+                    }
+                    _ => result,
                 }
-                result
             })),
         };
         async move {
             match started {
-                Ok(answer) => answer.await.unwrap_or(Err(GkSqliteErrorEnum::ReadNotRun)),
+                Ok(answer) => answer
+                    .await
+                    .unwrap_or(Err(GkSqliteErrorCode::READ_NOT_RUN.error())),
                 Err(e) => Err(e),
             }
         }
     }
 
-    fn require_readonly(&self, sql: &str) -> Result<(), GkSqliteErrorEnum> {
+    fn require_readonly(&self, sql: &str) -> Result<(), GkSqliteError> {
         // BRANCH: these run on a reader, which cannot see the transaction
         if self.in_transaction() {
-            return Err(GkSqliteErrorEnum::InvalidInput(
-                error::ASYNC_READ_IN_TRANSACTION,
-            ));
+            return Err(GkSqliteError::invalid(error::ASYNC_READ_IN_TRANSACTION));
         }
         // BRANCH: reject statements that must run on the writer
         if !self.classify_statement(sql)? {
-            return Err(GkSqliteErrorEnum::InvalidInput(
-                error::ASYNC_QUERY_NOT_READ_ONLY,
-            ));
+            return Err(GkSqliteError::invalid(error::ASYNC_QUERY_NOT_READ_ONLY));
         }
         Ok(())
     }
@@ -233,7 +236,7 @@ impl GkAsyncDatabase for GkSqliteDb {
     fn read<T, F>(&self, f: F) -> GkSqliteFuture<T>
     where
         T: Send,
-        F: FnOnce(&Connection) -> Result<T, GkSqliteErrorEnum>,
+        F: FnOnce(&Connection) -> Result<T, GkSqliteError>,
     {
         GkSqliteFuture::ready(self.with_reader(f))
     }
@@ -245,6 +248,9 @@ impl GkAsyncDatabase for GkSqliteDb {
     ) -> GkSqliteFuture<GkSqliteWriteOutcome> {
         let sql: GkSqlText = sql.into();
         let params = statement_args!(params);
+        if let Err(e) = self.tell_owed_before(&sql) {
+            return GkSqliteFuture::ready(Err(e));
+        }
         let readonly = match self.classify_for_execute(&sql) {
             // Nothing known of it (the reader could not be had): the writer runs it.
             Ok(r) => r.unwrap_or(false),
@@ -313,6 +319,9 @@ impl GkAsyncDatabase for GkSqliteDb {
     ) -> GkSqliteFuture<Vec<GkSqliteRowRecord>> {
         let sql: GkSqlText = sql.into();
         let params = statement_args!(params);
+        if let Err(e) = self.tell_owed() {
+            return GkSqliteFuture::ready(Err(e));
+        }
         let readonly = match self.classify_statement(&sql) {
             Ok(r) => r,
             // BRANCH: classification failed (bad SQL)
@@ -337,11 +346,11 @@ impl GkPooledReads for GkSqliteDb {
         &self,
         pool: &P,
         f: F,
-    ) -> impl Future<Output = Result<T, GkSqliteErrorEnum>> + Send + 'static
+    ) -> impl Future<Output = Result<T, GkSqliteError>> + Send + 'static
     where
         P: GkDbAsyncRead,
         T: Send + 'static,
-        F: FnOnce(&Connection) -> Result<T, GkSqliteErrorEnum> + Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, GkSqliteError> + Send + 'static,
     {
         self.pooled(pool, Ok::<_, rusqlite::Error>(()), move |db, ()| {
             db.with_reader(f)
@@ -354,7 +363,7 @@ impl GkPooledReads for GkSqliteDb {
         sql: impl Into<GkSqlText>,
         params: impl GkParams,
         f: F,
-    ) -> impl Future<Output = Result<T, GkSqliteErrorEnum>> + Send + 'static
+    ) -> impl Future<Output = Result<T, GkSqliteError>> + Send + 'static
     where
         P: GkDbAsyncRead,
         T: Send + 'static,
@@ -373,7 +382,7 @@ impl GkPooledReads for GkSqliteDb {
         sql: impl Into<GkSqlText>,
         params: impl GkParams,
         f: F,
-    ) -> impl Future<Output = Result<Vec<T>, GkSqliteErrorEnum>> + Send + 'static
+    ) -> impl Future<Output = Result<Vec<T>, GkSqliteError>> + Send + 'static
     where
         P: GkDbAsyncRead,
         T: Send + 'static,
@@ -391,7 +400,7 @@ impl GkPooledReads for GkSqliteDb {
         pool: &P,
         sql: impl Into<GkSqlText>,
         params: impl GkParams,
-    ) -> impl Future<Output = Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum>> + Send + 'static
+    ) -> impl Future<Output = Result<Vec<GkSqliteRowRecord>, GkSqliteError>> + Send + 'static
     where
         P: GkDbAsyncRead,
     {

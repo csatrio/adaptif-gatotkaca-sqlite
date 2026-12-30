@@ -69,9 +69,9 @@ Everything the crate does is a method of a trait in `contracts`, so bring those 
 
 ```rust
 use adaptif_gatotkaca_sqlite::contracts::*;
-use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqliteWriteOutcome};
+use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb, GkSqliteError, GkSqliteWriteOutcome};
 
-fn main() -> Result<(), GkSqliteErrorEnum> {
+fn main() -> Result<(), GkSqliteError> {
     // Open a WAL database with read/write routing
     let db = GkSqliteDb::open("app.db", GkSqliteConfig::default())?;
 
@@ -113,7 +113,7 @@ fn main() -> Result<(), GkSqliteErrorEnum> {
 The types (`GkSqliteDb`, `GkTransaction`, `GkSqliteConfig`, ...) and the traits that say what they can do are in `adaptif_gatotkaca_sqlite::contracts`, one trait for each subject. The crate's root has every one of them too, and there is no other path. Without the trait in scope the compiler does not find the method, and names the trait to import. Take a trait instead of a type, and the code runs on whatever keeps it: this one on a database, a transaction or a savepoint.
 
 ```rust
-fn add_user(to: &impl GkStatements, name: &str) -> Result<i64, GkSqliteErrorEnum> {
+fn add_user(to: &impl GkStatements, name: &str) -> Result<i64, GkSqliteError> {
     to.execute_insert("INSERT INTO users (name) VALUES (?1)", (name,))
 }
 ```
@@ -184,14 +184,14 @@ let id: Option<i64> = db.query_row("SELECT id FROM users WHERE name = ?1", ("zoe
 
 `execute_insert` returns the new rowid, as rusqlite's `Statement::insert` does: a statement that inserts no row (such as `INSERT OR IGNORE` on a duplicate) or several is `StatementChangedRows(n)`. With `RETURNING`, the rowid is still the connection's last one, whatever the statement returns.
 
-A row callback must not read from the database again on the same thread: it gets an `InvalidInput` error. Collect the rows first, then query. It may write, in WAL; on a database without WAL (in memory, or a rollback journal) a write from a row callback is `InvalidInput` too, since the writer's commit would wait for the callback's own read.
+A row callback must not read from the database again on the same thread: it gets an `INVALID_INPUT` error. Collect the rows first, then query. It may write, in WAL; on a database without WAL (in memory, or a rollback journal) a write from a row callback is `INVALID_INPUT` too, since the writer's commit would wait for the callback's own read.
 
 #### In-memory databases cannot use WAL
 
 WAL keeps a log file (`-wal`) and a shared-memory index (`-shm`) beside the database file. An in-memory database has no file, so SQLite refuses WAL for it and keeps its rollback journal in memory (`journal_mode = memory`). What that means here:
 
 - `open(":memory:", ..)` and `open_in_memory()` give a database of that handle's own, limited to 1 GiB, and ask for `GkJournalMode::Memory` themselves, in place of the default `Wal`.
-- Any other in-memory path (`file:name?mode=memory&cache=shared`, or a `vfs=memdb` URI whose name starts with `/`, such as `file:/name?vfs=memdb`) keeps your `writer_pragmas`. (A `memdb` name without the `/`, like a `mode=memory` URI without `cache=shared`, gives each connection a database of its own, and `open` refuses it.) With the default (`Wal`) the open fails with `GkSqliteErrorEnum::JournalModeRefused { kept: "memory", requested: Wal }`, whose message says why and what to set: `writer_pragmas.journal_mode = Some(GkJournalMode::Memory)` (or `None`).
+- Any other in-memory path (`file:name?mode=memory&cache=shared`, or a `vfs=memdb` URI whose name starts with `/`, such as `file:/name?vfs=memdb`) keeps your `writer_pragmas`. (A `memdb` name without the `/`, like a `mode=memory` URI without `cache=shared`, gives each connection a database of its own, and `open` refuses it.) With the default (`Wal`) the open fails with `JOURNAL_MODE_REFUSED`, whose message says why and what to set: `writer_pragmas.journal_mode = Some(GkJournalMode::Memory)` (or `None`).
 - Without WAL, readers and the writer take turns: a read waits for the write, transaction or session in progress, up to `busy_timeout`, instead of reading the last commit beside it. A shared-cache database (`cache=shared`) is the exception, as it is with rusqlite: its connections lock each other's tables, and SQLite answers such a lock at once with `SQLITE_LOCKED` ("database table is locked"), which `busy_timeout` does not wait for (with the `unlock_notify` feature the read waits instead, until the transaction ends). For ordinary locks, use `file:/name?vfs=memdb`. Keep in-memory databases for tests and scratch data; for reads that run beside writes, use a database file.
 - A file database can be refused WAL too: on a network filesystem (NFS, SMB), in a directory where the `-wal` and `-shm` files cannot be created, or on a read-only medium. That is the same error, with a message for that case. The crate does not go on without WAL in silence: readers and the writer would block each other.
 
@@ -221,7 +221,7 @@ let total: i64 = db.transaction(|conn| {
 })?;
 ```
 
-- A panic in the closure is caught: its writes are rolled back, the call returns `Panic(GkPanicError::TRANSACTION_BODY)` and the writer goes on. This needs unwinding: with `panic = "abort"` in your profile the process ends instead.
+- A panic in the closure is caught: its writes are rolled back, the call returns `PANIC_TRANSACTION_BODY` and the writer goes on. This needs unwinding: with `panic = "abort"` in your profile the process ends instead.
 - Inside the closure, `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` nest as usual. Don't `COMMIT` or `ROLLBACK` the closure's transaction: return `Ok` or `Err`.
 - A closure behaves as code holding a rusqlite `Transaction`. Returning `Ok` issues `COMMIT`, whose error is the call's: a closure that ended the transaction itself, or ignored that SQLite rolled it back, gets `cannot commit - no transaction is active`. What it committed, or ran afterwards, stays. See [RUSQLITE_PARITY.md](RUSQLITE_PARITY.md).
 
@@ -241,12 +241,12 @@ db.execute_batch("BEGIN; UPDATE users SET name = upper(name); COMMIT;")?;
 The transaction belongs to **the thread that opened it**, as it would to a connection of its own (`db.in_transaction()` tells whether it holds one):
 
 - That thread's statements and `query_*` calls run in the transaction, on the writer. `transaction` and `execute_many` nest in it.
-- Writes from other threads wait until it ends, and fail with `Timeout` if that takes longer than `busy_timeout`; no caller is ever handed SQLite's `database is locked`. `BEGIN` takes the write lock at once, also when it says `DEFERRED`. So does their `checkpoint`; `set_autocommit_mode` takes effect at once. Their reads go on, and see only committed data.
+- Writes from other threads wait until it ends, and fail with `TIMEOUT` if that takes longer than `busy_timeout`; no caller is ever handed SQLite's `database is locked`. `BEGIN` takes the write lock at once, also when it says `DEFERRED`. So does their `checkpoint`; `set_autocommit_mode` takes effect at once. Their reads go on, and see only committed data.
 - `read` never sees it, and `query_row_async` and `query_map_async` return an error while it is open. Use `query_records_async`.
 - A batch that fails part-way leaves its transaction open: send `ROLLBACK`. A batch without transaction control stays atomic.
-- It is rolled back when unused for longer than `idle_transaction_timeout` (15 s by default), when its thread exits, or when the database closes. After a rollback for being idle, the thread's writes return `TransactionAborted` until it sends `ROLLBACK`, `COMMIT`, `RELEASE` or `BEGIN`. After SQLite's own rollback (as in `INSERT OR ROLLBACK`) the thread's next statement runs on its own, as on a connection.
+- It is rolled back when unused for longer than `idle_transaction_timeout` (15 s by default), when its thread exits, or when the database closes. After a rollback for being idle, the thread's writes return `TRANSACTION_ABORTED` until it sends `ROLLBACK`, `COMMIT`, `RELEASE` or `BEGIN`. After SQLite's own rollback (as in `INSERT OR ROLLBACK`) the thread's next statement runs on its own, as on a connection.
 - **Async:** ownership follows the thread, not the task. Tasks that share a thread share the transaction, and a task that moves to another thread leaves it behind. Use a session there. `await` the `BEGIN` before relying on it.
-- `query_*`, `session_query_*` and `execute_many` can't run these statements (`UseTransactionApi`).
+- `query_*`, `session_query_*` and `execute_many` can't run these statements (`USE_TRANSACTION_API`).
 
 ### Sessions
 
@@ -260,14 +260,14 @@ let outcome = db.end_session(session, true)?;   // true = commit, false = roll b
 
 A session is a transaction held by an id instead of a thread: any thread, or any async task, that has the id may use it. `COMMIT` or `ROLLBACK` sent through `session_execute` ends it.
 
-Writes that arrive while a session is open queue behind it, including `INSERT ... RETURNING` through `query_*`, and fail with `Timeout` after `busy_timeout`. So do a `transaction` and a `checkpoint`; `set_autocommit_mode` takes effect at once. So use the `session_*` methods for the session's own statements: a plain write from the thread that holds the session waits for it, and gets `Timeout`. Keep sessions short. Plain `query_*` calls do not see a session's uncommitted writes; use `session_query_*`. A session ends by itself when SQLite rolls its transaction back (for example `INSERT OR ROLLBACK`), when the database is dropped or closed (with a rollback), or when it is unused for longer than `idle_transaction_timeout`.
+Writes that arrive while a session is open queue behind it, including `INSERT ... RETURNING` through `query_*`, and fail with `TIMEOUT` after `busy_timeout`. So do a `transaction` and a `checkpoint`; `set_autocommit_mode` takes effect at once. So use the `session_*` methods for the session's own statements: a plain write from the thread that holds the session waits for it, and gets `TIMEOUT`. Keep sessions short. Plain `query_*` calls do not see a session's uncommitted writes; use `session_query_*`. A session ends by itself when SQLite rolls its transaction back (for example `INSERT OR ROLLBACK`), when the database is dropped or closed (with a rollback), or when it is unused for longer than `idle_transaction_timeout`.
 
 ### Coming from rusqlite
 
 A `rusqlite` program has one connection. Here there is a writer connection and a reader connection per reading thread, and the crate routes each statement:
 
 - **Statements about the connection** work as usual: `PRAGMA name = value`, `VACUUM`, `ATTACH`, `DETACH` run on the writer, outside any transaction where SQLite needs that. A PRAGMA set this way does not change the readers: set theirs with `reader_pragmas` or `on_connection_open`. Reading a setting back (`PRAGMA cache_size`) asks the writer, where it was set; a PRAGMA that reads the database (`user_version`, `page_count`, `table_info(t)`) runs on a reader. `SELECT last_insert_rowid()`, `changes()` and `total_changes()` run on the writer too, since they report on the connection that runs them.
-- **Attached databases and temporary tables** made with `execute`, `execute_batch` or a session live on the writer connection. Reading them works, but those reads run on the writer, one at a time, and wait for an open transaction. `query_row_async` and `query_map_async` refuse them (use `query_records_async`), and `read` cannot see them. To attach a database for every connection, so that reads stay parallel, do it in `on_connection_open`. One limit: a temporary table with the name of a real one is not what plain reads see. A real table dropped and made again as a temporary or attached one is found by the writer from the second read on: the one read that meets the thread's old statement for it fails with `no such table`. `blob_read` and `backup` of such a database are `InvalidInput` (they run on a reader, which lacks it: use `writer_connection`); `serialize` of one is made on the writer.
+- **Attached databases and temporary tables** made with `execute`, `execute_batch` or a session live on the writer connection. Reading them works, but those reads run on the writer, one at a time, and wait for an open transaction. `query_row_async` and `query_map_async` refuse them (use `query_records_async`), and `read` cannot see them. To attach a database for every connection, so that reads stay parallel, do it in `on_connection_open`. One limit: a temporary table with the name of a real one is not what plain reads see. A real table dropped and made again as a temporary or attached one is found by the writer from the second read on: the one read that meets the thread's old statement for it fails with `no such table`. `blob_read` and `backup` of such a database are `INVALID_INPUT` (they run on a reader, which lacks it: use `writer_connection`); `serialize` of one is made on the writer.
 - **Leaving WAL** (`PRAGMA journal_mode = DELETE`) needs every other connection closed, so it fails once other threads have read. Set `writer_pragmas.journal_mode` when opening instead.
 - **`Connection`'s own methods** are mirrored on `GkSqliteDb`: see [rusqlite's API](#rusqlites-api). What borrows one connection (`prepare`, `Statement`, `Rows`, a `Blob` kept open, the `session` extension) is reachable through `read(|conn| ..)` for reading, `transaction(|conn| ..)` for writing and `writer_connection(|conn| ..)` for the writer outside a transaction. Where transactions and commits behave differently from rusqlite, and why, is in [RUSQLITE_PARITY.md](RUSQLITE_PARITY.md).
 - **Not available:** opening a database read-only or with other open flags, `deserialize` (it would give one connection a private copy), and an empty path or a private in-memory URI (each connection would get its own database).
@@ -306,7 +306,7 @@ Where each runs, since there are several connections:
 | Kind | Methods | Runs on |
 |---|---|---|
 | Queries | `query_one`, `query_row_and_then`, `query_and_then` (collected, up to the first error) | as `query_row` |
-| Pragmas | `pragma_query_value`, `pragma_query`, `pragma`, `pragma_update`, `pragma_update_and_check` | the writer (set readers' with `reader_pragmas` or `apply_to_connections`). A `journal_mode` SQLite will not set is `JournalModeRefused`, not a quiet `Ok` |
+| Pragmas | `pragma_query_value`, `pragma_query`, `pragma`, `pragma_update`, `pragma_update_and_check` | the writer (set readers' with `reader_pragmas` or `apply_to_connections`). A `journal_mode` SQLite will not set is `JOURNAL_MODE_REFUSED`, not a quiet `Ok` |
 | State | `last_insert_rowid`, `changes` | the calling thread's last synchronous write |
 | | `total_changes`, `is_busy`, `is_readonly`, `db_name`, `db_config`, `limit` (`limits`) | the writer, at once |
 | | `is_autocommit` | the calling thread: no `BEGIN` of its own open |
@@ -331,7 +331,7 @@ What differs:
 
 ### Checklist when adding it to a project
 
-1. Open one database at startup. `GkSqliteDb::open` returns a `GkArc<GkSqliteDb>` (the intrusive `Arc` of `adaptif-gatotkaca-arc`, re-exported), which is cheap to clone. Keep the database in it: one taken out by value (`GkArc::try_unwrap`, `GkArc::into_inner`) refuses pooled reads and `transaction_async` with `InvalidInput`: clone it into each thread or task that needs it.
+1. Open one database at startup. `GkSqliteDb::open` returns a `GkArc<GkSqliteDb>` (the intrusive `Arc` of `adaptif-gatotkaca-arc`, re-exported), which is cheap to clone. Keep the database in it: one taken out by value (`GkArc::try_unwrap`, `GkArc::into_inner`) refuses pooled reads and `transaction_async` with `INVALID_INPUT`: clone it into each thread or task that needs it.
 2. Put the schema in `execute_batch` at startup.
 3. Use `execute` for single writes, and `transaction` for multi-statement writes.
 4. Use `query_row` and `query_map` for reads. Use `*_async` inside async code.
@@ -367,8 +367,8 @@ Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`. `open`
 
 | Option | Default | Notes |
 |---|---|---|
-| `busy_timeout` | 5 s | SQLite busy timeout on every connection; also how long work waits behind another's transaction before it gets `Timeout` (`busy_timeout` and `PRAGMA busy_timeout` both set it). |
-| `idle_transaction_timeout` | 15 s | A transaction opened with `BEGIN` or `SAVEPOINT`, or a session, unused this long (from the end of its last statement) is rolled back; its thread then gets `TransactionAborted`, and so does a session until it is ended, after which its id is no longer valid. Every other write waits for it, so keep it short. More than 0, at most `i32::MAX` ms; `None` turns it off. |
+| `busy_timeout` | 5 s | SQLite busy timeout on every connection; also how long work waits behind another's transaction before it gets `TIMEOUT` (`busy_timeout` and `PRAGMA busy_timeout` both set it). |
+| `idle_transaction_timeout` | 15 s | A transaction opened with `BEGIN` or `SAVEPOINT`, or a session, unused this long (from the end of its last statement) is rolled back; its thread then gets `TRANSACTION_ABORTED`, and so does a session until it is ended, after which its id is no longer valid. Every other write waits for it, so keep it short. More than 0, at most `i32::MAX` ms; `None` turns it off. |
 | `autocommit_mode` | `true` | Group-commit each drained batch (`false`: a batch also ends after 5 ms, and writes never run on the calling thread). |
 | `autobatch` | `true` | Whether the writes of different callers may share one transaction. `false` gives every write a transaction of its own: no caller's failure decides another's outcome, at the cost of one commit per write. See [Batching](#batching-autobatch). `db.set_autobatch(bool)` changes it at run time. |
 | `writer_queue_size` | 1024 | The writer queue is `GkTreiberChannel` from `adaptif-gatotkaca-utils`: one sender per producing thread (created on its first write), FIFO per producer. The size is the slab **of each producing thread** (about 104 KiB, preallocated, at 1024 messages; `GkSqliteMsg` is 96 bytes; lower it for many producer threads). It is not a bound: a send never waits for the writer. A thread that has more messages queued grows by a chunk of the same size, and gives the chunks back at its first send or read once they are all taken (under steady load, after a number of calls). |
@@ -378,7 +378,7 @@ Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`. `open`
 | `writer_thread` | prefix `sqlite-writer` (the thread is `sqlite-writer-0`) | `GkThreadOptions`: name prefix and stack size. |
 | `on_connection_open` | none | Runs on every new writer and reader connection after its pragmas. |
 | `spin` | `GkSpinOptions::ON` | `GkSpinOptions { writer, callers }`: whether the writer thread waits awake for the next write, and a blocked caller for its reply, a few microseconds before sleeping. `GkSpinOptions::OFF` (or `writer_spin(false)`, `caller_spin(false)`) sleeps at once, for battery-powered or CPU-limited hosts. See [Spinning off](#spinning-off). |
-| `committed_schema_only` | `false` | Whether `table_exists` / `column_exists` leave out tables of a transaction others have not committed. Off, a writer with a temporary or attached schema answers at once, and may report such a table. On, the question waits behind that transaction (`Timeout` after `busy_timeout`); one the asking thread holds itself (`BEGIN`, a guard) it is asked inside. |
+| `committed_schema_only` | `false` | Whether `table_exists` / `column_exists` leave out tables of a transaction others have not committed. Off, a writer with a temporary or attached schema answers at once, and may report such a table. On, the question waits behind that transaction (`TIMEOUT` after `busy_timeout`); one the asking thread holds itself (`BEGIN`, a guard) it is asked inside. |
 
 ### Memory: mmap and page cache
 
@@ -397,7 +397,7 @@ let config = GkSqliteConfig::builder()
 **The default, `GkMemorySizing::Auto`, sizes them from the database when it opens**, so that a small database does not reserve memory it cannot use:
 
 - A database with a file: the memory map is the file's size rounded up to a power of two of whole MB (at least 1 MB), and the page cache a quarter of that, at most 64 MB (the cap is `max_auto_cache_kib` in the builder: lower it for a small system with a large database, or set `i32::MAX` to take it away). A 4 MB database gets 4 MB of mmap and 1 MB of cache; a 5 MB one, 8 MB and 2 MB. The size counts the `-wal` file, and is read once, at open: a database that grows a lot keeps its budget until it is opened again or `set_memory` changes it.
-- A database with no file (`:memory:`, an in-memory URI), a new or empty one, or one whose size cannot be read (a [background error](#background-errors)): 8 MB of mmap and 2 MB of cache. (An in-memory database has nothing to map, so in effect only the cache applies.)
+- A database with no file (`:memory:`, an in-memory URI), a new or empty one: 8 MB of mmap and 2 MB of cache. (An in-memory database has nothing to map, so in effect only the cache applies.)
 - An `mmap_size` or `cache_size_kib` set in `reader_pragmas` or `writer_pragmas` stays; `Auto` sizes only what is left unset. A fixed budget goes over the pragmas.
 
 `GkMemoryBudget::sized_for(file_len, max_cache_kib)` gives the rule's result for a size, to check it. Presets: `GkMemoryBudget::SMALL` (no mmap, 2 MB of cache: SQLite's own defaults, which plain rusqlite has), `IN_MEMORY` (8 MB, 2 MB), `LARGE` (256 MB, 64 MB: for a server with a large database). `GkSqliteConfig::low_memory()` gives every connection `SMALL`.
@@ -447,7 +447,7 @@ adaptif-gatotkaca-sqlite = { version = "0.8", features = ["hooks"] }
 `modern-full` turns it on too. `db.commit_hook`, `db.rollback_hook`, `db.update_hook` and `db.wal_hook` register on the writer connection, and `db.authorizer` on every connection; `None` removes a hook. They are rusqlite's hooks, with what follows from one writer serving every caller:
 
 - A commit may carry the writes of many callers: your `commit_hook` is asked once for it. Returning `true` rolls that commit back; each of its writes then runs again in a commit of its own, and the hook is asked about each (see [Batching](#batching-autobatch)).
-- An error your `wal_hook` returns is a [background error](#background-errors), not given to the writers: SQLite runs the hook after the commit.
+- An error your `wal_hook` returns is a [background error](#background-errors), returned by the next call and not by the write: SQLite runs the hook after the commit.
 - The writer commits, rolls back and sets savepoints of its own, which your hooks and authorizer see.
 
 ## Async API
@@ -479,7 +479,7 @@ Reader connections are thread-local and opened on a thread's first read, so ever
 
 On an async runtime, a read on the calling thread stalls that worker thread for the read's length, and every worker that reads opens a connection. The `*_on` methods hand the read to a pool instead and return a future of its result: `read_on`, `query_row_on`, `query_map_on`, `query_records_on`. Only the pool's threads read, so their number bounds the read connections, and the calling thread opens none.
 
-A pool is anything that implements `GkDbAsyncRead`: one method, `spawn_read(&self, read)`, which takes a `FnOnce() -> R` when it is called, runs it once on a thread of its choosing (or drops it), and returns a future of `Option<R>`: `None` ends the read with `GkSqliteErrorEnum::ReadNotRun`. With tokio that is `let task = tokio::task::spawn_blocking(read); async move { task.await.ok() }`.
+A pool is anything that implements `GkDbAsyncRead`: one method, `spawn_read(&self, read)`, which takes a `FnOnce() -> R` when it is called, runs it once on a thread of its choosing (or drops it), and returns a future of `Option<R>`: `None` ends the read with `READ_NOT_RUN`. With tokio that is `let task = tokio::task::spawn_blocking(read); async move { task.await.ok() }`.
 
 `GkReadPool` is the ready-made one. The crate builds no threads for it: `GkReadPool::with_pool(pool)` reads on any executor that implements `adaptif-gatotkaca-threadpool-interface`'s `BlockingExecutor` trait (re-exported), such as `adaptif-gatotkaca-threadpool`'s `GkThreadPool` or an adapter over another engine. Your application depends on the engine it picks. `get_threadpool()` hands the executor back, so other blocking work can share the threads. Handing a read over never waits for the read to run, and it is never handed back or run elsewhere. Shutting the executor down, and waiting for its threads, is up to it and to you: dropping a `GkReadPool` only drops the executor it holds.
 
@@ -507,10 +507,10 @@ let n: i64 = db.query_row_on(&reads, "SELECT COUNT(*) FROM users", (), |r| r.get
 ```
 
 - The read's closure, SQL and parameters move to the pool's thread: they are `Send + 'static`. A read keeps its database open until it has run.
-- While the calling thread holds a transaction (`BEGIN`), it is refused with `InvalidInput`: the pool's thread could not see it. As `read`, it does not wait for earlier writes: `await` them first.
+- While the calling thread holds a transaction (`BEGIN`), it is refused with `INVALID_INPUT`: the pool's thread could not see it. As `read`, it does not wait for earlier writes: `await` them first.
 - The `*_on` methods return an `impl Future + Send + 'static`, not a `GkSqliteFuture`: it is not `Unpin` (pin it to poll it by hand), and polling it after it finished panics. Dropping it does not take the read back.
 - A statement that writes (`INSERT ... RETURNING`) goes to the writer from the pool's thread, and does not change the calling thread's `last_insert_rowid` or `changes`.
-- A panic in the read becomes `Panic(GkPanicError::POOLED_READ)`; the thread goes on.
+- A panic in the read becomes `PANIC_POOLED_READ`; the thread goes on.
 - Inside a task wrapped by `adaptif_gatotkaca_utils::gk_forbid_blocking`, `GkReplyReceiver::wait` panics instead of blocking when its value is not there yet; handing a read to a `GkReadPool` never blocks.
 
 ### Transactions in async code
@@ -533,7 +533,7 @@ txn.commit().await?;
 - The `BEGIN` is sent when the `transaction_async()` future is first polled: one made early holds nothing up.
 - Each statement is sent when the method is called; dropping its future does not take it back. Await each before the next: messages sent from different threads may be reordered.
 - **Cancellation is safe.** A `transaction_async()` future dropped before its answer leaves no session behind: one not yet begun never is, one begun meanwhile is rolled back. A guard dropped unended is rolled back without waiting. A savepoint dropped unended (or whose opening future was dropped) is rolled back to and released ahead of the transaction's next message; one that cannot be undone stays in the transaction, as a dropped `Savepoint` whose rollback fails.
-- A transaction left unused for `idle_transaction_timeout` is rolled back; its calls fail with `TransactionAborted` until it is ended (a `rollback` of it succeeds).
+- A transaction left unused for `idle_transaction_timeout` is rolled back; its calls fail with `TRANSACTION_ABORTED` until it is ended (a `rollback` of it succeeds).
 - `transaction_async` waits, without blocking, for a transaction another caller holds (up to `busy_timeout`), including a `BEGIN` the calling thread sent through `execute`.
 - Writes through it do not change the thread's `last_insert_rowid` or `changes`; the outcome each method returns has them.
 
@@ -541,39 +541,65 @@ txn.commit().await?;
 
 ## Errors
 
-`GkSqliteErrorEnum` variants:
+Every call returns a `GkSqliteError`: a `code`, which is a constant to compare with, and its `cause`.
 
-| Variant | Meaning |
+```rust
+match db.execute("INSERT INTO users (id) VALUES (1)", ()) {
+    Err(e) if e.code == GkSqliteErrorCode::TIMEOUT => retry_later(),
+    Err(e) => eprintln!("{:?}: {e}", e.code), // SQLITE: SQLite error: UNIQUE constraint failed: users.id
+    Ok(_) => {}
+}
+```
+
+It is a `std::error::Error` whose `source()` is the cause: SQLite's own error (`rusqlite::Error`, also as `GkErrorCause::Sqlite`) or the system's. In a function that returns `std::io::Result`, `?` turns it into a `std::io::Error` of a fitting kind (`TimedOut`, `NotFound` for no row, `StorageFull`, ...), with the whole error inside for `downcast`. The other way, a closure given to `transaction` may use `?` on `rusqlite` and on `std::io` calls.
+
+| Code | Meaning |
 |---|---|
-| `SqliteError(rusqlite::Error)` | the statement failed in SQLite |
-| `WriterDead` | the writer thread stopped |
-| `UseTransactionApi` | transaction control (`BEGIN`, `COMMIT`, ...) through a method that can't run it |
-| `TransactionAborted` | a transaction was rolled back for being idle longer than `idle_transaction_timeout` |
-| `Panic(GkPanicError)` | something panicked or would have; the one-byte code says what (transaction closure, connection hook, future polled again, thread exiting, writer start) |
-| `Panic(GkPanicError::WRITER)` | the writer thread caught a panic outside any closure: this call is lost, a transaction open on the writer was rolled back, and the writer goes on. A future says `WriterDead` for it |
-| `Timeout` | waited longer than `busy_timeout` behind another's transaction or file lock. `SQLITE_BUSY` is never returned |
-| `NotAutocommit` | a `read` closure left its reader inside a transaction |
-| `InvalidInput(&str)` | bad input, such as an invalid config |
-| `WriterSpawn(std::io::Error)` | the operating system would not start the writer thread |
-| `ReadNotRun` | a read handed to a `GkDbAsyncRead` was dropped without being run (the pool was shut down, or refused it) |
-| `JournalModeRefused { kept, requested }` | SQLite would not set the asked journal mode at open and kept `kept`: WAL on an in-memory database or a filesystem without shared memory. The message says why and what to set; see [In-memory databases cannot use WAL](#in-memory-databases-cannot-use-wal) |
+| `SQLITE` | the statement failed in SQLite: the cause says how |
+| `TIMEOUT` | waited longer than `busy_timeout` behind another's transaction or file lock. `SQLITE_BUSY` is never returned |
+| `WRITER_DEAD` | the writer thread stopped |
+| `USE_TRANSACTION_API` | transaction control (`BEGIN`, `COMMIT`, ...) through a method that can't run it |
+| `TRANSACTION_ABORTED` | a transaction was rolled back for being idle longer than `idle_transaction_timeout` |
+| `NOT_AUTOCOMMIT` | a `read` closure left its reader inside a transaction |
+| `INVALID_INPUT` | bad input, such as an invalid config |
+| `UNKNOWN_PRAGMA` | an extra pragma SQLite does not know; the cause has its name |
+| `JOURNAL_MODE_REFUSED` | SQLite kept another journal mode than the one asked for: WAL on an in-memory database or a filesystem without shared memory. The cause says why and what to set; see [In-memory databases cannot use WAL](#in-memory-databases-cannot-use-wal) |
+| `WRITER_SPAWN`, `FILE_UNREADABLE` | the system would not start the writer thread, or tell the size of the database file, at `open` |
+| `READ_NOT_RUN` | a read handed to a `GkDbAsyncRead` was dropped without being run (the pool was shut down, or refused it) |
+| `IO` | an `std::io::Error` your own closure returned |
+| `PANIC_...` | something panicked or would have: `PANIC_TRANSACTION_BODY`, `PANIC_CONNECTION_HOOK`, `PANIC_FUTURE_POLLED_AGAIN`, `PANIC_THREAD_EXITING`, ... After `PANIC_WRITER` this call is lost, a transaction open on the writer was rolled back, and the writer goes on (a future says `WRITER_DEAD` for it) |
+| the rest | an earlier failure: see [Background errors](#background-errors) |
 
 A write error is final for that statement: the crate does not retry it, and neither should your code. The one re-run is of writes that did nothing wrong: when another write of the same batch loses the shared commit, they run again, each alone, and only when they are certainly not committed (see [Batching](#batching-autobatch)). The reader path never retries on its own. Reads have no side effects, so you can retry them yourself if you want.
 
 ### Background errors
 
-The crate writes no log. Some failures have no call to answer: a guard that is dropped, a transaction rolled back for being idle, a panic the writer caught. Each is kept in the database until you take it:
+The crate writes no log. Some failures have no call to answer: a guard that is dropped, a hook that fails after the commit. **The next call returns them**, so `?` carries them up like any other error. `e.is_background()` says that an error is one.
+
+- **That call was not run**: nothing it would have written was written. Make it again if you still want it. An open transaction is still open. Each error is returned once.
+- `commit`, `finish` and `end_session` roll back instead of committing: what the transaction built on is not what your code believes.
+- A `ROLLBACK` always runs; the call after it returns the error.
+- A guard's failure goes to the thread that dropped it, and to no other. One that is nobody's in particular (`WAL_HOOK_FAILED`, `REGISTRATION_DROP_PANICKED`) goes to the next call of any thread.
+- `GkSqliteDb::close` returns what nobody has been told, such as a transaction whose thread exited (`TRANSACTION_ABANDONED`).
+
+| Code | What failed |
+|---|---|
+| `TRANSACTION_NOT_ENDED`, `SAVEPOINT_NOT_ENDED` | a dropped guard could not end as asked: with `DropBehavior::Commit`, its writes are lost |
+| `WAL_HOOK_FAILED` | your `wal_hook` returned an error; the commit stands |
+| `CLOSURE_DROP_PANICKED`, `REGISTRATION_DROP_PANICKED`, `CLOSE_PANICKED` | a destructor of yours panicked: the cause is its message |
+| `BUSY_TIMEOUT_NOT_READ` | what a `PRAGMA busy_timeout` set could not be read back |
+| `TRANSACTION_ABANDONED`, `TRANSACTION_LOST_UNTOLD` | rolled back, and the thread that held it is gone or cannot be told |
+| `TRANSACTION_IDLE`, `ROLLBACK_FAILED`, `WRITE_NOT_UNDONE_ALONE`, `WRITER_PANICKED`, `WRITER_DIED`, `WRITER_STATE_GONE` | someone was told in another way already (`TRANSACTION_ABORTED`, `WRITER_DEAD`, ...): no call returns these |
+
+To see them all, those no call returns included, take them yourself, for a logger or a metric. What you take, no call returns:
 
 ```rust
 while let Some(error) = db.background_errors().take() {
-    eprintln!("{error}"); // or your own logger
+    eprintln!("{error}");
 }
 ```
 
-- An error is a `GkBackgroundError`: a constant with a fixed message, to compare with (`GkBackgroundError::TRANSACTION_IDLE`). It carries no text of SQLite's.
-- Each kind is kept once until it is taken, however often it happened. The gravest comes first.
-- Taking one never waits, so do it on a timer or after your own work.
-- `db.background_errors().clone()` outlives the database: ask it after the last handle is dropped, to learn whether the writer had panicked (`WRITER_DIED`).
+At most 64 are kept. `db.background_errors().clone()` outlives the database: ask it after the last handle is dropped, to learn how closing went.
 
 ---
 
@@ -582,8 +608,8 @@ while let Some(error) = db.background_errors().take() {
 `GkSqliteDb` exposes runtime controls:
 - `db.set_autocommit_mode(bool)`: Toggle between Autocommit batching and Non-autocommit batching.
 - `db.set_autobatch(bool)`: Let the writes of different callers share a transaction, or give each its own. See [Batching](#batching-autobatch).
-- `db.checkpoint()`: Triggers a passive WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE);`). It waits, up to `busy_timeout`, for an open transaction or session to end; from the thread that holds the transaction it is `InvalidInput`.
-- `GkSqliteDb::close(&mut db)`: closes the calling thread's reader connection and, when this is the only remaining handle, runs the queued writes and stops the writer thread (`WriterDead` if it had panicked). Dropping the last handle does the same without the result. With a session open, it is rolled back and the writes behind it fail. Other threads' readers close when their threads exit.
+- `db.checkpoint()`: Triggers a passive WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE);`). It waits, up to `busy_timeout`, for an open transaction or session to end; from the thread that holds the transaction it is `INVALID_INPUT`.
+- `GkSqliteDb::close(&mut db)`: closes the calling thread's reader connection and, when this is the only remaining handle, runs the queued writes and stops the writer thread (`WRITER_DEAD` if it had panicked). Dropping the last handle does the same without the result. With a session open, it is rolled back and the writes behind it fail. Other threads' readers close when their threads exit.
 
 ---
 
@@ -597,7 +623,7 @@ Small gaps that are noted rather than closed:
 - Extra pragmas are applied after `journal_mode=WAL`, so an extra `page_size` has no effect.
 - Dropping an async statement's or savepoint's future does not take its message back, and it does not count as awaiting it: from another thread, a later `commit` or rollback can overtake it.
 - The writer checks for a temporary or attached schema with a query of its own, which an authorizer or trace hook on the writer sees. An authorizer that refuses it only costs speed.
-- Statements sent without awaiting the answer to the `BEGIN` before them (`execute_async("BEGIN")`, then writes) run on their own when that `BEGIN` fails, with `Timeout` behind another transaction for one: as on a connection whose `BEGIN` failed. Await the `BEGIN`, or use `transaction_async`.
+- Statements sent without awaiting the answer to the `BEGIN` before them (`execute_async("BEGIN")`, then writes) run on their own when that `BEGIN` fails, with `TIMEOUT` behind another transaction for one: as on a connection whose `BEGIN` failed. Await the `BEGIN`, or use `transaction_async`.
 - `busy_handler` changes the connections, not how long queued work waits behind a transaction: use `busy_timeout`, or `PRAGMA busy_timeout=...`, which sets both.
 - `backup` of a database that is not in WAL mode (`:memory:`, a rollback journal) starts over whenever the writer commits, so under steady writes it may not end.
 - `backup` and `serialize` refuse the `temp` schema: each connection has its own.
@@ -854,14 +880,14 @@ All tests of the public API but two are one binary, `sqlite_suite` (`tests/suite
 | | `reader_and_release.rs` | a rollback-journal reader never writes and opens within `busy_timeout`; a `RELEASE` sent by hand in a session undoes nothing; removing a function that never was |
 | `writer/` | `queue.rs`, `reply.rs` | the writer-queue and reply-oneshot modules |
 | | `faults.rs` | a connection hook that leaves a transaction open; a `ROLLBACK` of the writer's own refused or cancelled; `execute` on a thread whose reader cannot open |
-| | `callbacks_and_shutdown.rs` | writes and `last_insert_rowid` from a row callback; a caller waiting when the writer is shut down is told `WriterDead` |
+| | `callbacks_and_shutdown.rs` | writes and `last_insert_rowid` from a row callback; a caller waiting when the writer is shut down is told `WRITER_DEAD` |
 | | `exit_and_open.rs` | writes and `BEGIN` from a thread-local destructor, URIs spelt with escapes, functions registered for two encodings |
 | `api/` | `features.rs` | writer channel, pragmas, connection hook, writer thread options, async API, session and batch regressions |
 | | `routing.rs` | the routing/consistency invariants |
 | | `pragma.rs` | the pragma module |
 | | `edges.rs` | a cancelling progress handler loses no acknowledged write; function encodings; attached databases; a backup onto the database itself; the writer stack floor |
 | | `settled.rs` | a read in a transaction lost for being idle; sequence tokens; readers tried at `open`; reader memory across `close`; row callbacks without WAL; a `RELEASE` with nothing open; functions for two encodings |
-| | `background_errors.rs` | failures that no call can return are kept, once each, until taken |
+| | `background_errors.rs` | failures no call was waiting for: the next call returns them, before it runs; conversion to and from `std::io::Error` |
 | | `surface.rs` | compile test: every public path of this crate (including `FastU64Map`, and `GkArc` from `adaptif-gatotkaca-arc`) still resolves |
 | `pool/` | `pooled_reads.rs` | reads through a `GkReadPool` over a `GkThreadPool` |
 | `unit/` | a file for each file of `src/` | target `sqlite_unit`: what is private, such as the queue's senders, the registrations and the slots of threads. It is the library compiled from its sources with these tests in it (`tests/unit_suite.rs`) |

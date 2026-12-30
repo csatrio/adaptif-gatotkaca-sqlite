@@ -17,18 +17,18 @@ use crate::{queue, reader, router};
 impl GkSqliteDb {
     /// Runs `f` on this thread's read-only connection for this database.
     #[inline]
-    pub(crate) fn with_reader<F, R>(&self, f: F) -> Result<R, GkSqliteErrorEnum>
+    pub(crate) fn with_reader<F, R>(&self, f: F) -> Result<R, GkSqliteError>
     where
-        F: FnOnce(&rusqlite::Connection) -> Result<R, GkSqliteErrorEnum>,
+        F: FnOnce(&rusqlite::Connection) -> Result<R, GkSqliteError>,
     {
         self.with_reader_mut(|conn| f(conn))
     }
 
     /// [`with_reader`](Self::with_reader), for what takes the connection mutably.
     #[inline]
-    pub(crate) fn with_reader_mut<F, R>(&self, f: F) -> Result<R, GkSqliteErrorEnum>
+    pub(crate) fn with_reader_mut<F, R>(&self, f: F) -> Result<R, GkSqliteError>
     where
-        F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteErrorEnum>,
+        F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteError>,
     {
         self.on_reader(true, f)
     }
@@ -36,9 +36,9 @@ impl GkSqliteDb {
     /// Runs `f` on this thread's reader. `running`: `f` runs a read, and is not only asking whether the reader can
     /// prepare a statement (which fails every time for a table only the writer has).
     #[inline]
-    pub(crate) fn on_reader<F, R>(&self, running: bool, f: F) -> Result<R, GkSqliteErrorEnum>
+    pub(crate) fn on_reader<F, R>(&self, running: bool, f: F) -> Result<R, GkSqliteError>
     where
-        F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteErrorEnum>,
+        F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteError>,
     {
         let target = GkReaderTarget {
             path: &self.path,
@@ -47,6 +47,9 @@ impl GkSqliteDb {
             registry: &self.slots,
             id: self.id,
         };
+        if running {
+            self.tell_owed()?;
+        }
         // A thread that reads but no longer writes gives back the sender slabs of databases that dropped.
         queue::sweep_thread_senders();
         let mut created = false;
@@ -56,7 +59,7 @@ impl GkSqliteDb {
             // its table was the database's, and is the writer's alone now, fails when it is stepped: forgotten here,
             // so that the next look at the text (`reader_prepares`) prepares it anew and sends it to the writer.
             if running
-                && matches!(&result, Err(GkSqliteErrorEnum::SqliteError(e)) if is_sql_error(e))
+                && matches!(&result, Err(GkSqliteError { cause: GkErrorCause::Sqlite(e), .. }) if is_sql_error(e))
                 && self.writer.has_private_schema()
             {
                 conn.flush_prepared_statement_cache();
@@ -67,15 +70,39 @@ impl GkSqliteDb {
         result
     }
 
+    /// `Err`: something failed earlier with no call to return it, and this call does. For the start of every call of the
+    /// application's, before it does anything: what it would have done has not happened.
+    #[inline]
+    pub(crate) fn tell_owed(&self) -> Result<(), GkSqliteError> {
+        // BRANCH: nearly always
+        if !self.writer.errors.any_owed() {
+            return Ok(());
+        }
+        match self.writer.errors.owed_to(GkCallerId::current().raw()) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// [`tell_owed`](Self::tell_owed) before `sql`. Not before a `ROLLBACK`: nobody expects one to fail, and one that did
+    /// not run would leave its transaction holding the writer. The next call tells it.
+    #[inline]
+    pub(crate) fn tell_owed_before(&self, sql: &str) -> Result<(), GkSqliteError> {
+        if self.writer.errors.any_owed()
+            && router::transaction_verb(sql) != Some(GkTxnVerb::Rollback)
+        {
+            return self.tell_owed();
+        }
+        Ok(())
+    }
+
     /// Refuses a call that waits for the writer from a row callback of this thread, on a database that is not in WAL:
     /// there the writer's commit waits for the callback's own read to end, and the call for the commit, until
     /// `busy_timeout` has passed. Said at once instead.
     #[inline]
-    pub(crate) fn refuse_in_callback_without_wal(&self) -> Result<(), GkSqliteErrorEnum> {
+    pub(crate) fn refuse_in_callback_without_wal(&self) -> Result<(), GkSqliteError> {
         if !self.writer.is_wal() && reader::in_row_callback(self.id) {
-            return Err(GkSqliteErrorEnum::InvalidInput(
-                error::WRITE_IN_ROW_CALLBACK,
-            ));
+            return Err(GkSqliteError::invalid(error::WRITE_IN_ROW_CALLBACK));
         }
         Ok(())
     }
@@ -109,7 +136,7 @@ impl GkSqliteDb {
     /// Read-only classification of one statement. A thread-local cache answers repeats without
     /// borrowing the reader connection or calling into SQLite.
     #[inline]
-    pub(crate) fn classify_statement(&self, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
+    pub(crate) fn classify_statement(&self, sql: &str) -> Result<bool, GkSqliteError> {
         self.classify_noting(sql, &mut true)
     }
 
@@ -119,10 +146,7 @@ impl GkSqliteDb {
     /// reader would answer it. An error of the statement's own (it does not prepare) stays its error.
     ///
     /// `None`: the reader could not be had, and nothing is known of the statement.
-    pub(crate) fn classify_for_execute(
-        &self,
-        sql: &str,
-    ) -> Result<Option<bool>, GkSqliteErrorEnum> {
+    pub(crate) fn classify_for_execute(&self, sql: &str) -> Result<Option<bool>, GkSqliteError> {
         let mut had = true;
         match self.classify_noting(sql, &mut had) {
             Err(_) if !had => Ok(None),
@@ -131,7 +155,7 @@ impl GkSqliteDb {
     }
 
     /// [`classify_statement`](Self::classify_statement); `had` is set to `false` when the reader could not be had.
-    fn classify_noting(&self, sql: &str, had: &mut bool) -> Result<bool, GkSqliteErrorEnum> {
+    fn classify_noting(&self, sql: &str, had: &mut bool) -> Result<bool, GkSqliteError> {
         // BRANCH: a reader cannot see the caller's open transaction
         if self.in_transaction() {
             return Ok(false);
@@ -143,7 +167,7 @@ impl GkSqliteDb {
             && reader::transaction_lost(self.id)
             && router::transaction_verb(sql).is_none()
         {
-            return Err(GkSqliteErrorEnum::TransactionAborted);
+            return Err(GkSqliteErrorCode::TRANSACTION_ABORTED.error());
         }
         // BRANCH: about a schema the writer may have and readers lack (a temporary table, an attached database). Before
         // the cache: the answer changed when the writer got one.
@@ -181,8 +205,8 @@ impl GkSqliteDb {
     fn on_reader_or_writer(
         &self,
         had: &mut bool,
-        classify: impl FnOnce(&rusqlite::Connection) -> Result<bool, GkSqliteErrorEnum>,
-    ) -> Result<bool, GkSqliteErrorEnum> {
+        classify: impl FnOnce(&rusqlite::Connection) -> Result<bool, GkSqliteError>,
+    ) -> Result<bool, GkSqliteError> {
         let mut asked = false;
         let answer = self.on_reader(false, |conn| {
             asked = true;
@@ -190,10 +214,16 @@ impl GkSqliteDb {
         });
         *had = asked;
         match answer {
-            Err(GkSqliteErrorEnum::SqliteError(_)) if self.writer.has_private_schema() => Ok(false),
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::SQLITE,
+                ..
+            }) if self.writer.has_private_schema() => Ok(false),
             // BRANCH: the thread is exiting and its reader is gone (a thread-local destructor): the writer runs the
             // statement, whatever it is, instead of a write being refused for want of a reader to ask
-            Err(GkSqliteErrorEnum::Panic(GkPanicError::THREAD_EXITING)) => Ok(false),
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::PANIC_THREAD_EXITING,
+                ..
+            }) => Ok(false),
             result => result,
         }
     }
@@ -201,7 +231,7 @@ impl GkSqliteDb {
     /// Whether this thread's reader can prepare a statement known to be read-only. When it cannot, the statement goes
     /// to the writer, which has the attached databases and temporary objects the reader lacks, or reports the error.
     /// The statement stays in the reader's cache for the read that follows.
-    fn reader_prepares(&self, sql: &str, had: &mut bool) -> Result<bool, GkSqliteErrorEnum> {
+    fn reader_prepares(&self, sql: &str, had: &mut bool) -> Result<bool, GkSqliteError> {
         let mut asked = false;
         let prepared = self.on_reader(false, |conn| {
             asked = true;
@@ -210,7 +240,10 @@ impl GkSqliteDb {
         *had = asked;
         match prepared {
             Ok(()) => Ok(true),
-            Err(GkSqliteErrorEnum::SqliteError(_)) => Ok(false),
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::SQLITE,
+                ..
+            }) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -219,7 +252,7 @@ impl GkSqliteDb {
     /// writer's own, what an earlier look remembered is not trusted: the batch may name a table only the writer has
     /// now.
     /// `None`: the reader could not be had, and nothing is known of the batch.
-    pub(crate) fn classify_batch(&self, sql: &str) -> Result<Option<bool>, GkSqliteErrorEnum> {
+    pub(crate) fn classify_batch(&self, sql: &str) -> Result<Option<bool>, GkSqliteError> {
         let private_schema = self.writer.has_private_schema();
         let mut had = true;
         let classified = self.on_reader_or_writer(&mut had, |conn| {
@@ -247,7 +280,7 @@ impl GkSqliteDb {
         &self,
         sql: &str,
         params: &GkSqliteParams,
-    ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
+    ) -> Result<GkSqliteWriteOutcome, GkSqliteError> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare_cached(sql)?;
             let bound = params.bound_to(&stmt)?;

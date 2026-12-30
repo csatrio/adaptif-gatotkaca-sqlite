@@ -5,7 +5,7 @@
 // ============================================================================
 
 use crate::contracts::GkParams;
-use crate::{GkSqliteErrorEnum, GkSqliteRowRecord, GkSqliteWriteOutcome};
+use crate::{GkSqliteError, GkSqliteRowRecord, GkSqliteWriteOutcome};
 use rusqlite::Row;
 
 // ============================================================================
@@ -24,7 +24,7 @@ pub trait GkStatements {
         &self,
         sql: &str,
         params: impl GkParams,
-    ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>;
+    ) -> Result<GkSqliteWriteOutcome, GkSqliteError>;
 
     /// Executes an arbitrary batch of statements.
     /// Non-readonly batches are routed to the dedicated writer thread.
@@ -32,21 +32,21 @@ pub trait GkStatements {
     /// A batch without transaction control is atomic, and shares its commit with other writes. One with `BEGIN`,
     /// `COMMIT` and the like runs as SQLite runs a script: it stops at the first error, and a transaction it leaves
     /// open stays this thread's.
-    fn execute_batch(&self, sql: &str) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>;
+    fn execute_batch(&self, sql: &str) -> Result<GkSqliteWriteOutcome, GkSqliteError>;
 
     /// Runs an `INSERT` of one row and returns its rowid. A statement that inserts no row (`INSERT OR IGNORE` on a
     /// duplicate) or several is `StatementChangedRows(n)`, as rusqlite's `Statement::insert` has it.
-    fn execute_insert(&self, sql: &str, params: impl GkParams) -> Result<i64, GkSqliteErrorEnum>;
+    fn execute_insert(&self, sql: &str, params: impl GkParams) -> Result<i64, GkSqliteError>;
 
     /// Executes a read query expecting a single row on a thread-local reader connection.
     /// A write this thread was acknowledged for is already committed, so the read sees it.
-    fn query_row<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteErrorEnum>
+    fn query_row<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteError>
     where
         P: GkParams,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>;
 
     /// Executes a read query mapping all rows on a thread-local reader connection.
-    fn query_map<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<Vec<T>, GkSqliteErrorEnum>
+    fn query_map<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<Vec<T>, GkSqliteError>
     where
         P: GkParams,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>;
@@ -56,11 +56,11 @@ pub trait GkStatements {
         &self,
         sql: &str,
         params: impl GkParams,
-    ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum>;
+    ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteError>;
 
     /// A query that must return exactly one row, as rusqlite's `query_one`: `QueryReturnedNoRows` without one,
     /// `QueryReturnedMoreThanOneRow` with more.
-    fn query_one<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteErrorEnum>
+    fn query_one<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteError>
     where
         P: GkParams,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>;
@@ -73,14 +73,14 @@ pub trait GkDatabaseStatements: GkStatements {
         &self,
         sql: &str,
         params: impl IntoIterator<Item = P>,
-    ) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>;
+    ) -> Result<GkSqliteWriteOutcome, GkSqliteError>;
 
     /// `query_row` with a closure that returns an error type of the caller's, as rusqlite's `query_row_and_then`.
     fn query_row_and_then<T, E, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, E>
     where
         P: GkParams,
         F: FnOnce(&Row<'_>) -> Result<T, E>,
-        E: From<GkSqliteErrorEnum>;
+        E: From<GkSqliteError>;
 
     /// `query_map` with a closure that returns an error type of the caller's, as rusqlite's `Statement::query_and_then`
     /// collected: the rows up to the first error, which is returned.
@@ -88,5 +88,5 @@ pub trait GkDatabaseStatements: GkStatements {
     where
         P: GkParams,
         F: FnMut(&Row<'_>) -> Result<T, E>,
-        E: From<GkSqliteErrorEnum>;
+        E: From<GkSqliteError>;
 }

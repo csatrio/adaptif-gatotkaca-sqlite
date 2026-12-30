@@ -4,52 +4,57 @@
 // Import Definition
 // ============================================================================
 
-use crate::contracts::{GkCompactStr, GkJournalMode, GkPanicError};
+use std::io;
 
 // ============================================================================
 // Type Definition
 // ============================================================================
 
-/// The error of the crate. One of SQLite becomes it through `From<rusqlite::Error>`, which makes a busy database
-/// [`Timeout`](Self::Timeout).
+/// What went wrong: a constant, with a fixed message ([`GkErrorCode`](crate::GkErrorCode)). Plain data: to make one, copy it
+/// and compare it costs nothing.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GkSqliteErrorCode(pub(crate) u8);
+
+/// The error of the crate: a constant, and its cause. Making one of the crate's own allocates nothing.
+///
+/// `?` makes it of a `rusqlite::Error` (a busy database is [`TIMEOUT`](GkSqliteErrorCode::TIMEOUT)) and of a
+/// `std::io::Error`, and turns it into a `std::io::Error` in a function that returns `std::io::Result`: the kind fits, and this
+/// is inside.
+///
+/// ```
+/// use adaptif_gatotkaca_sqlite::{GkSqliteDb, GkSqliteError, GkSqliteErrorCode, contracts::*};
+///
+/// fn count(db: &GkSqliteDb) -> std::io::Result<i64> {
+///     Ok(db.query_row("SELECT count(*) FROM t", (), |row| row.get(0))?)
+/// }
+///
+/// let db = GkSqliteDb::open_in_memory()?;
+/// let error = count(&db).unwrap_err().downcast::<GkSqliteError>().unwrap();
+/// assert_eq!(error.code, GkSqliteErrorCode::SQLITE);
+/// assert!(error.to_string().contains("no such table: t"));
+/// # Ok::<(), GkSqliteError>(())
+/// ```
 #[derive(Debug)]
-pub enum GkSqliteErrorEnum {
-    /// An error of SQLite or of rusqlite, as it came.
-    SqliteError(rusqlite::Error),
-    /// The writer has stopped. From a future, also: the call was lost to a panic the writer caught and survived.
-    WriterDead,
-    /// `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` or `RELEASE` was given to a method that cannot run it: use
-    /// `execute` or `execute_batch`.
-    UseTransactionApi,
-    /// A wait for another's transaction or file lock lasted longer than `busy_timeout`. SQLite's own `SQLITE_BUSY` is
-    /// never handed to a caller: it is this.
-    Timeout,
-    /// A read left a transaction open on the reader; it was rolled back.
-    NotAutocommit,
-    /// An argument or a configuration the crate refuses, with the reason.
-    InvalidInput(&'static str),
-    /// Code that would have panicked, reported instead.
-    Panic(GkPanicError),
-    /// The transaction this thread opened was rolled back without its asking: it went unused for longer than
-    /// `idle_transaction_timeout`, when one is set. Send `ROLLBACK` (or `BEGIN`) to go on.
-    TransactionAborted,
-    /// SQLite would not set the journal mode the pragmas ask for (the writer's, or the readers' if they set one), and
-    /// kept another: `WAL` on an in-memory database, which has no file to keep a log beside, or on a filesystem
-    /// without shared memory. Its message says why, and what to do.
-    JournalModeRefused {
-        /// The mode SQLite kept, as it names it (`memory`, `delete`, ...).
-        kept: GkCompactStr,
-        /// The mode asked for.
-        requested: GkJournalMode,
-    },
-    /// The operating system would not start the writer thread (too many threads, no memory for its stack): the cause.
-    WriterSpawn(std::io::Error),
-    /// A read handed to a `GkDbAsyncRead` was dropped without being run: the pool was shut down, or refused it.
-    ReadNotRun,
+pub struct GkSqliteError {
+    /// Why. It is the [`source`](std::error::Error::source) too, and printed after the code's message.
+    pub cause: GkErrorCause,
+    /// What.
+    pub code: GkSqliteErrorCode,
 }
 
-/// The short name of [`GkSqliteErrorEnum`].
-pub type GkSqliteError = GkSqliteErrorEnum;
+/// Why a [`GkSqliteError`] happened.
+#[derive(Debug)]
+pub enum GkErrorCause {
+    /// The code says it all.
+    None,
+    /// A fixed text.
+    Text(&'static str),
+    /// An error of SQLite or of rusqlite.
+    Sqlite(rusqlite::Error),
+    /// An error of the system, or a text that was put together (the message of a panic, a name).
+    Io(io::Error),
+}
 
 // ============================================================================
 // Contract Definition
@@ -59,5 +64,15 @@ pub type GkSqliteError = GkSqliteErrorEnum;
 /// `Ok(None)`.
 pub trait GkOptionalExtension<T> {
     /// `Ok(None)` for no row; every other error stays.
-    fn optional(self) -> Result<Option<T>, GkSqliteErrorEnum>;
+    fn optional(self) -> Result<Option<T>, GkSqliteError>;
+}
+
+/// Where an error comes from.
+pub trait GkErrorOrigin {
+    /// Whether something failed earlier with no call to return it, and this call returned it, once.
+    ///
+    /// **The call was not run**, so it may be made again; an open transaction is still open. But a `commit`, `finish` or
+    /// `end_session` rolled its transaction back instead of committing it, `close` closed the database, and a pooled read
+    /// ran and closed it.
+    fn is_background(&self) -> bool;
 }

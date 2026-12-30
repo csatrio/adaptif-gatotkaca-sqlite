@@ -4,7 +4,7 @@
 use crate::fixtures::open;
 use crate::fixtures::shared;
 use adaptif_gatotkaca_sqlite::contracts::*;
-use adaptif_gatotkaca_sqlite::{CTL_SHUTDOWN, GkSqliteDb, GkSqliteErrorEnum, GkSqliteMsg};
+use adaptif_gatotkaca_sqlite::{CTL_SHUTDOWN, GkSqliteDb, GkSqliteError, GkSqliteMsg};
 use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
@@ -20,16 +20,16 @@ fn shutdown(db: &GkSqliteDb) {
     });
 }
 
-fn kind<T>(result: &Result<T, GkSqliteErrorEnum>) -> String {
+fn kind<T>(result: &Result<T, GkSqliteError>) -> String {
     match result {
         Ok(_) => "Ok".into(),
-        Err(e) => format!("{e:?}"),
+        Err(e) => format!("{:?}", e.code),
     }
 }
 
 // ============================================================================
 // Bug 1 (low: a misreported error). A blocked caller is told "the writer thread caught a panic and goes on"
-// (`Panic(GkPanicError::WRITER)`) when the writer was in fact shut down and nothing panicked.
+// (`Panic(GkSqliteErrorCode::PANIC_WRITER)`) when the writer was in fact shut down and nothing panicked.
 // ============================================================================
 
 /// Sleeps when dropped: it only widens the window between the two steps of the writer's exit, to make the order
@@ -44,7 +44,7 @@ impl Drop for GkSlowDrop {
 
 /// Was: thread A holds a transaction (`BEGIN`); thread B's `execute` waits behind it (a pending job of the
 /// writer); a `CTL_SHUTDOWN` arrives through the public `writer_sender()`. B returns
-/// `Panic(GkPanicError(9))`, "the writer thread caught a panic and goes on". Nothing panicked, and the writer does
+/// `Panic(GkSqliteErrorCode(9))`, "the writer thread caught a panic and goes on". Nothing panicked, and the writer does
 /// not go on: B's next call gets `WriterDead`.
 ///
 /// Now: `WriterDead`, as the writer promises ("their callers get `WriterDead` instead of waiting
@@ -84,7 +84,7 @@ fn a_caller_waiting_behind_a_transaction_at_shutdown_is_told_the_writer_is_dead(
         release.store(true, Ordering::SeqCst);
         holder.join().unwrap();
         eprintln!("the waiting write: {waiter}; the waiting closure: {second}");
-        assert_eq!(waiter, "WriterDead");
+        assert_eq!(waiter, "WRITER_DEAD");
     });
 }
 
@@ -120,7 +120,7 @@ fn callers_waiting_behind_a_transaction_at_shutdown_are_told_the_writer_is_dead(
             }
             thread::sleep(Duration::from_millis(3));
             shutdown(&db);
-            if waiter.join().unwrap() != "WriterDead" {
+            if waiter.join().unwrap() != "WRITER_DEAD" {
                 WRONG.fetch_add(1, Ordering::SeqCst);
             }
             release.store(true, Ordering::SeqCst);

@@ -4,7 +4,7 @@
 
 use crate::fixtures::block_on;
 use adaptif_gatotkaca_sqlite::contracts::*;
-use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqliteValue};
+use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb, GkSqliteError, GkSqliteValue};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -256,7 +256,7 @@ fn test_07_reader_autocommit_invariant_after_error() {
         .expect("create table");
 
     // Intentionally execute a read of a column that does not exist
-    let err_res: Result<i64, GkSqliteErrorEnum> =
+    let err_res: Result<i64, GkSqliteError> =
         db.query_row("SELECT non_existent_col FROM status;", (), |r| r.get(0));
     assert!(err_res.is_err(), "Query must fail");
 
@@ -319,12 +319,13 @@ fn test_09_transaction_full_rollback_on_err() {
 
     let initial_committed = db.last_committed();
 
-    let res: Result<(), GkSqliteErrorEnum> = db.transaction(|conn| {
+    let res: Result<(), GkSqliteError> = db.transaction(|conn| {
         conn.execute("INSERT INTO ledger (entry) VALUES ('first');", [])?;
         conn.execute("INSERT INTO ledger (entry) VALUES ('second');", [])?;
-        Err(GkSqliteErrorEnum::InvalidInput(
-            "forced business logic abort",
-        ))
+        Err(GkSqliteError {
+            code: GkSqliteErrorCode::INVALID_INPUT,
+            cause: GkErrorCause::Text("forced business logic abort"),
+        })
     });
 
     assert!(res.is_err());

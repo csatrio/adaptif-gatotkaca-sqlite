@@ -6,7 +6,7 @@
 
 use crate::GkArc;
 use crate::contracts::{
-    GkBackgroundErrors, GkSqliteCommitCounter, GkSqliteErrorEnum, GkSqliteMsg, GkWriterTx,
+    GkBackgroundErrors, GkSqliteCommitCounter, GkSqliteError, GkSqliteMsg, GkWriterTx,
 };
 use crate::reader::GkSlotRegistry;
 use crate::setup::GkSetupList;
@@ -54,16 +54,16 @@ pub trait GkWriterControl {
     fn is_autocommit_mode(&self) -> bool;
 
     /// Turns autocommit mode on or off. It takes effect at once.
-    fn set_autocommit_mode(&self, enabled: bool) -> Result<(), GkSqliteErrorEnum>;
+    fn set_autocommit_mode(&self, enabled: bool) -> Result<(), GkSqliteError>;
 
     /// Turns batching on or off at run time: see [`GkSqliteConfig::autobatch`](crate::GkSqliteConfig::autobatch).
-    fn set_autobatch(&self, enabled: bool) -> Result<(), GkSqliteErrorEnum>;
+    fn set_autobatch(&self, enabled: bool) -> Result<(), GkSqliteError>;
 
     /// Whether writes of different callers may share a transaction.
     fn is_autobatch(&self) -> bool;
 
     /// A passive WAL checkpoint. It waits, up to `busy_timeout`, for a transaction another thread holds to end.
-    fn checkpoint(&self) -> Result<(), GkSqliteErrorEnum>;
+    fn checkpoint(&self) -> Result<(), GkSqliteError>;
 }
 
 /// The handle of the writer thread.
@@ -78,6 +78,6 @@ pub trait GkWriterHandle: GkWriterControl {
     fn committed(&self) -> &GkSqliteCommitCounter;
 
     /// Stops the writer after it has run what is queued (an open session is rolled back instead) and joins it.
-    /// `WriterDead` when the writer had panicked.
-    fn shutdown(&mut self) -> Result<(), GkSqliteErrorEnum>;
+    /// `WRITER_DEAD` when the writer had panicked.
+    fn shutdown(&mut self) -> Result<(), GkSqliteError>;
 }
