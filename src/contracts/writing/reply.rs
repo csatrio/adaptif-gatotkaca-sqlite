@@ -25,10 +25,6 @@ pub struct GkReplyReceiver<T>(pub(crate) GkOneshotReceiver<T, Waker>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GkReplyError(pub u8);
 
-/// Ends the process if dropped: held over a wait that must not unwind, because another thread may still write to the
-/// waiting frame. [`done`](Self::done) disarms it.
-pub(crate) struct GkNoUnwind;
-
 // ============================================================================
 // Contract Definition
 // ============================================================================

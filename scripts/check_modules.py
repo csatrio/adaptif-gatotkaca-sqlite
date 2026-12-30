@@ -37,7 +37,7 @@ INTERFACE = "contracts"
 BELOW = {(INTERFACE, BOTTOM), (INTERFACE, "constants")}
 # Types of the crate's own that parts share and that stay beside their code: `unsafe` code there relies on their fields,
 # which only stay private in the file that defines them (src/contracts/AGENTS.md).
-KEPT = {"GkSetupList", "GkSlotRegistry", "GkStackReply", "GkThreadSlot", "RandomState"}
+KEPT = {"GkSetupList", "GkSlotRegistry", "GkStackSlot", "GkThreadSlot", "RandomState"}
 # The files that only declare modules and re-export.
 ROOTS = ("lib.rs", "main.rs", "mod.rs")
 # Where a name leads that another crate defines.

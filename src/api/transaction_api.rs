@@ -16,7 +16,7 @@ use crate::helpers::{
     blocking::refuse_if_blocking_forbidden,
     sql::{begin_sql, savepoint_sql},
 };
-use crate::reply::GkStackReply;
+use crate::reply::GkStackSlot;
 use adaptif_gatotkaca_utils::gk_allow_blocking;
 use rusqlite::{DropBehavior, Row, TransactionBehavior};
 use std::marker::PhantomData;
@@ -412,26 +412,22 @@ impl GkTransactions for GkSqliteDb {
             constants::INSTEAD_TRANSACTION_ASYNC,
         );
         self.refuse_in_callback_without_wal()?;
-        let mut result = None;
-        // SAFETY: the writer runs the body, the only place that puts, before it acknowledges the transaction, and
-        // never after: the body travels with the acknowledgement's sender until it runs or is dropped. `call` waits
-        // for that acknowledgement with no deadline, and `GkNoUnwind` keeps a panic from leaving this frame earlier.
-        let slot = unsafe { GkStackReply::new(&mut result) };
+        let on_stack = GkStackSlot::new();
+        // SAFETY: called once, and `result` drops at the end of this frame, if not in `take`.
+        let (slot, result) = unsafe { on_stack.lend() };
         let closure = GkTransactionBody::new(move |conn: &mut rusqlite::Connection| {
             slot.put(f(conn)?);
             Ok(())
         });
 
         let caller = self.caller();
-        let waiting = GkNoUnwind;
         let acknowledged = self.writer.call(|reply| GkSqliteMsg::TransactionClosure {
             caller,
             closure,
             reply,
-        });
-        waiting.done();
-        self.note_write(&acknowledged?);
-        result.ok_or(GkSqliteErrorEnum::WriterDead)
+        })?;
+        self.note_write(&acknowledged);
+        result.take().ok_or(GkSqliteErrorEnum::WriterDead)
     }
 
     fn unchecked_transaction(&self) -> Result<GkTransaction<'_>, GkSqliteErrorEnum> {

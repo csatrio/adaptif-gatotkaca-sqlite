@@ -26,6 +26,7 @@
 - The sources are in `src/`, in a folder for each part.
 
 ### Fixed
+- A panic in a caller's wait for a `transaction` or `writer_connection` closure ended the process. It unwinds like any other, once the writer is done with the closure.
 - If the writer's state were ever missing when the writer thread takes it back, the thread panicked and died. It stops without a panic, and callers are told `WriterDead`.
 - A guard with `DropBehavior::Commit` whose commit is refused when it drops lost its writes in silence. They are still rolled back, and `TRANSACTION_NOT_ENDED` or `SAVEPOINT_NOT_ENDED` says so. `finish` answers as before, as rusqlite's does.
 - The commit of a session sent with no reply (`EndSession` built by hand) that fails is `TRANSACTION_NOT_ENDED`.

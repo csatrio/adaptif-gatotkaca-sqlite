@@ -15,8 +15,9 @@ use std::{
 // Blocking Definition
 // ============================================================================
 
-/// Panics, as [`blocking_forbidden`] does, if the calling task forbids blocking. For a call that holds a `GkNoUnwind` over
-/// its wait: it must refuse here, before it lends anything, since a panic in the wait would abort the process.
+/// Panics, as [`blocking_forbidden`] does, if the calling task forbids blocking. For a call that lends
+/// the writer its stack, or begins something: it refuses here, before anything is sent, since a panic in the wait would
+/// come after the writer has the work.
 pub(crate) fn refuse_if_blocking_forbidden(call: &'static str, instead: &'static str) {
     if gk_blocking_forbidden() {
         blocking_forbidden(call, instead);

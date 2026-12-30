@@ -25,7 +25,7 @@ use crate::helpers::sql::schema_sql;
 use crate::helpers::sql::{FUNCTION_ENCODINGS, function_key, function_keys};
 use crate::helpers::{blocking::refuse_if_blocking_forbidden, connection::refresh_schema};
 use crate::{
-    config::check_busy_timeout, helpers::sqlscan::push_identifier, reader, reply::GkStackReply,
+    config::check_busy_timeout, helpers::sqlscan::push_identifier, reader, reply::GkStackSlot,
 };
 use adaptif_gatotkaca_arc::GkArc;
 use rusqlite::{Connection, InterruptHandle, Row, config::DbConfig};
@@ -92,25 +92,20 @@ impl GkSqliteDb {
         R: Send + 'static,
     {
         refuse_if_blocking_forbidden(constants::CALL_WRITER_WAIT, constants::INSTEAD_ASYNC_API);
-        let mut result = None;
-        // SAFETY: the writer runs the closure, the only place that puts, before it answers the message, and never
-        // after: the closure travels with the reply's sender until it runs or is dropped. `call` waits for the reply
-        // with no deadline, and `GkNoUnwind` keeps a panic from leaving this frame earlier.
-        let slot = unsafe { GkStackReply::new(&mut result) };
+        let on_stack = GkStackSlot::new();
+        // SAFETY: called once, and `result` drops at the end of this frame, if not in `take`.
+        let (slot, result) = unsafe { on_stack.lend() };
         let closure = GkTransactionBody::new(move |conn: &mut Connection| {
             slot.put(f(conn)?);
             Ok(())
         });
-        let waiting = GkNoUnwind;
-        let answered = self.writer.call(|reply| GkSqliteMsg::Connection {
+        self.writer.call(|reply| GkSqliteMsg::Connection {
             caller,
             closure,
             reply,
             setting,
-        });
-        waiting.done();
-        answered?;
-        result.ok_or(GkSqliteErrorEnum::WriterDead)
+        })?;
+        result.take().ok_or(GkSqliteErrorEnum::WriterDead)
     }
 
     /// A registration of the crate's own, which replaces the one before it of the same `key`.

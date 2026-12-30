@@ -19,5 +19,4 @@ pub use queue::{
     DEFAULT_WRITER_QUEUE_CAPACITY, GkQueueConfiguration, GkQueueError, GkQueueReceiver,
     GkQueueSender, GkWriterQueueConfig, GkWriterRx, GkWriterTx, TREIBER_MAX_SLAB_NODES,
 };
-pub(crate) use reply::GkNoUnwind;
 pub use reply::{GkReplyError, GkReplyReceive, GkReplyReceiver, GkReplySend, GkReplySender};

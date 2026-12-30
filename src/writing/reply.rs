@@ -19,12 +19,13 @@ use adaptif_gatotkaca_utils::{
     gk_blocking_forbidden, gk_oneshot,
 };
 use std::{
-    cell::RefCell,
+    cell::{RefCell, UnsafeCell},
     error::Error,
     fmt,
     future::Future,
     pin::Pin,
     ptr::NonNull,
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -175,44 +176,84 @@ impl<T> Future for GkReplyReceiver<T> {
 // Stack Reply Definition
 // ============================================================================
 
-/// A value for a caller that blocks for an acknowledgement, put in an `Option` on the caller's own stack: no channel
-/// and no allocation. The acknowledgement orders the two threads: the value is put before it is sent, and read after
-/// it is received.
-pub(crate) struct GkStackReply<T>(NonNull<Option<T>>);
+/// Where the writer puts a value for a caller that waits, on the caller's own stack: no channel and no allocation.
+/// [`lend`](Self::lend) gives the writer its way in and the caller a guard, which does not let go of the slot while the
+/// writer can still reach it.
+pub(crate) struct GkStackSlot<T> {
+    value: UnsafeCell<Option<T>>,
+    /// Set by the reply as its last touch of the slot.
+    left: AtomicBool,
+}
+
+/// The caller's end of a lent [`GkStackSlot`]: taking the value and dropping this both wait until the [`GkStackReply`]
+/// is gone. A panic that unwinds the waiting frame therefore goes on once the writer is done with the closure, and
+/// reaches the caller like any other. (Not the slot's own `Drop`: that takes the slot as `&mut`, which nothing else may
+/// point into, and the writer still does.)
+pub(crate) struct GkStackWait<'a, T>(&'a GkStackSlot<T>);
+
+/// The writer's way to a [`GkStackSlot`].
+pub(crate) struct GkStackReply<T>(NonNull<GkStackSlot<T>>);
 
 // SAFETY: it only moves a `T` to the thread that owns the slot.
 unsafe impl<T: Send> Send for GkStackReply<T> {}
 
-impl<T> GkStackReply<T> {
-    /// A way to put a value in `slot` from another thread.
+impl<T> GkStackSlot<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            value: UnsafeCell::new(None),
+            left: AtomicBool::new(false),
+        }
+    }
+
+    /// Lends the slot to another thread, through the reply.
     ///
     /// # Safety
     ///
-    /// [`put`](Self::put) is called, if at all, before the acknowledgement the caller waits for is sent or its sender
-    /// is dropped; the caller leaves the frame that owns `slot` only after that, and reads `slot` only after that.
-    /// Hold a [`GkNoUnwind`] over the wait, so that a panic cannot leave the frame early.
-    pub(crate) unsafe fn new(slot: &mut Option<T>) -> Self {
-        Self(NonNull::from(slot))
+    /// It is called once, and the guard is not forgotten: its `Drop` is what keeps the slot in place for the reply.
+    pub(crate) unsafe fn lend(&self) -> (GkStackReply<T>, GkStackWait<'_, T>) {
+        (GkStackReply(NonNull::from(self)), GkStackWait(self))
+    }
+}
+
+impl<T> GkStackWait<'_, T> {
+    /// The value, once the reply is gone. `None`: it was dropped without one.
+    pub(crate) fn take(self) -> Option<T> {
+        self.wait_until_left();
+        // SAFETY: the reply is gone, and neither the slot nor this is `Sync`: only this thread touches the value.
+        unsafe { (*self.0.value.get()).take() }
     }
 
+    /// The caller has its acknowledgement by now, except when a panic cut its wait short: nearly always one look. It
+    /// must not panic or give up, so it sleeps between looks instead of parking.
+    fn wait_until_left(&self) {
+        let mut pause = Duration::from_micros(1);
+        while !self.0.left.load(Ordering::Acquire) {
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(1));
+        }
+    }
+}
+
+impl<T> Drop for GkStackWait<'_, T> {
+    fn drop(&mut self) {
+        self.wait_until_left();
+    }
+}
+
+impl<T> GkStackReply<T> {
     /// Puts `value` in the caller's slot.
     pub(crate) fn put(self, value: T) {
-        // SAFETY: by the contract of `new`, the slot is alive and its owner does not touch it until the
-        // acknowledgement, which comes after this.
-        unsafe { *self.0.as_ptr() = Some(value) };
+        // SAFETY: the slot is alive, and its owner does not touch the value, until this reply is dropped (by the
+        // contract of `lend` and the guard's `Drop`).
+        unsafe { *self.0.as_ref().value.get() = Some(value) };
     }
 }
 
-impl GkNoUnwind {
-    pub(crate) fn done(self) {
-        std::mem::forget(self);
-    }
-}
-
-impl Drop for GkNoUnwind {
+impl<T> Drop for GkStackReply<T> {
     fn drop(&mut self) {
-        // The panic that leaves the wait has been printed by the panic hook; nobody is left to answer.
-        std::process::abort();
+        // SAFETY: as in `put`. `Release`: the owner, which looks with `Acquire`, sees the value. After the store the
+        // slot may be gone: nothing touches it again.
+        unsafe { (*self.0.as_ptr()).left.store(true, Ordering::Release) };
     }
 }
 
