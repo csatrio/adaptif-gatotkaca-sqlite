@@ -41,67 +41,41 @@ adaptif-gatotkaca-arc = "0.1.0"
 adaptif-gatotkaca-threadpool-interface = "0.1.0"
 adaptif-gatotkaca-utils = "0.20.0"
 # Not pinned on purpose: always the latest rusqlite. (crates.io refuses "*", so this is a floor with no ceiling.)
-rusqlite = { version = ">=0.44", features = ["bundled", "fallible_uint"] }
+# Without its defaults: `cache` is what the crate uses of them. The rest is behind the features below.
+rusqlite = { version = ">=0.44", default-features = false, features = ["cache", "fallible_uint"] }
 simdutf8 = "0.1.5"
 
-# Each forwards rusqlite's feature of the same name; the methods it adds to `GkSqliteDb` (functions, collations,
-# hooks, backup, blob, ...) are behind it too. A feature also turns on the crate features rusqlite's turns on (`window`
-# brings `functions`), so the methods match. `modern-full` is all of them.
-# Left out on purpose, with what they bring in (docs/QA.md, Q18): `csvtab` (csv), `serde_json`, `preupdate_hook` and
-# `session` (bindgen), and rusqlite's own `modern-full`, which has the first two.
+# `bundled`: SQLite is compiled in. Without it, the system's is linked.
+# The others are the rusqlite features this crate has code for: each turns on rusqlite's of the same name and the methods it
+# adds to `GkSqliteDb`, and none brings a package in. `modern-full` is all of them. One without code here has no feature
+# (docs/QA.md, Q18): an application turns it on in a `rusqlite` dependency of its own.
 [features]
-default = []
-array = ["vtab", "pointer", "rusqlite/array"]
+default = ["bundled"]
+bundled = ["rusqlite/bundled"]
 backup = ["rusqlite/backup"]
 blob = ["rusqlite/blob"]
-chrono = ["rusqlite/chrono"]
 collation = ["rusqlite/collation"]
-column_decltype = ["rusqlite/column_decltype"]
-column_metadata = ["rusqlite/column_metadata"]
 extra_check = ["rusqlite/extra_check"]
 functions = ["rusqlite/functions"]
-hooks = ["wal", "rusqlite/hooks"]
+hooks = ["rusqlite/hooks"]
 i128_blob = ["rusqlite/i128_blob"]
-jiff = ["rusqlite/jiff"]
 limits = ["rusqlite/limits"]
 load_extension = ["rusqlite/load_extension"]
-modern_sqlite = ["rusqlite/modern_sqlite"]
-pointer = ["rusqlite/pointer"]
 serialize = ["rusqlite/serialize"]
-series = ["vtab", "rusqlite/series"]
-time = ["rusqlite/time"]
 trace = ["rusqlite/trace"]
-unlock_notify = ["rusqlite/unlock_notify"]
-url = ["rusqlite/url"]
-uuid = ["rusqlite/uuid"]
-vtab = ["rusqlite/vtab"]
-wal = ["rusqlite/wal"]
 window = ["functions", "rusqlite/window"]
 modern-full = [
-    "array",
     "backup",
     "blob",
-    "modern_sqlite",
-    "chrono",
     "collation",
-    "column_metadata",
-    "column_decltype",
     "extra_check",
     "functions",
     "hooks",
     "i128_blob",
-    "jiff",
     "limits",
     "load_extension",
     "serialize",
-    "series",
-    "time",
     "trace",
-    "unlock_notify",
-    "url",
-    "uuid",
-    "vtab",
-    "wal",
     "window",
 ]
 

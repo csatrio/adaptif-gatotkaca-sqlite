@@ -59,7 +59,7 @@ Add `adaptif-gatotkaca-sqlite` to your `Cargo.toml`:
 adaptif-gatotkaca-sqlite = "0.8"
 ```
 
-SQLite is bundled (`rusqlite` with the `bundled` feature), so no system library is needed. The minimum Rust version is 1.93.
+SQLite is compiled in (the feature `bundled`, on by default), so no system library is needed. To link the system's SQLite instead, turn the default off: `default-features = false`. The minimum Rust version is 1.93.
 
 The `rusqlite` dependency has no upper bound (`>=0.44`): the crate builds against the latest release, which it re-exports as `adaptif_gatotkaca_sqlite::rusqlite`. A breaking `rusqlite` release can therefore break your build until this crate catches up; your `Cargo.lock` keeps the version you have until you update it. The re-export, and rusqlite's types in this crate's signatures (`ToSql`, `Row`, `rusqlite::Error`, ...), change with rusqlite: they are not part of this crate's compatibility promise, and its version does not change for them.
 
@@ -142,7 +142,7 @@ Parameters are anything that implements `GkParams`, as rusqlite's `Params`:
 
 A value (`GkParam`) is a number, `bool`, text, bytes, an `Option` of these, a `rusqlite::types::Value` or `ValueRef`, a reference to one of them, or `i128` with `i128_blob`. `u64` and `usize` fail above `i64::MAX` instead of storing a negative number. A value that does not convert is the error of the call (`ToSqlConversionFailure`). The macros return a `rusqlite::Result<GkSqliteParams>`, which every method takes as it is.
 
-Any other type with rusqlite's `ToSql`, such as those of the `chrono`, `uuid`, `time`, `url` and `jiff` features (turn the feature on in this crate, see [rusqlite's API](#rusqlites-api)), binds wrapped in `GkToSql`:
+Any other type with rusqlite's `ToSql`, such as those of rusqlite's `chrono`, `uuid`, `time`, `url` and `jiff` features (turn the feature on in a `rusqlite` dependency of your own, see [rusqlite's API](#rusqlites-api)), binds wrapped in `GkToSql`:
 
 ```rust
 db.execute("INSERT INTO events (id, at) VALUES (?1, ?2)", (GkToSql(id), GkToSql(created_at)))?;
@@ -280,7 +280,26 @@ A `rusqlite` program has one connection. Here there is a writer connection and a
 adaptif-gatotkaca-sqlite = { version = "0.8", features = ["functions", "hooks", "backup"] } # or "modern-full" for all
 ```
 
-rusqlite's `csvtab`, `serde_json`, `preupdate_hook` and `session` have no feature here, for the crates they bring in (`csv`, `serde_json`, `bindgen`). An application that needs one depends on the same `rusqlite` with that feature: Cargo turns it on for both. A `serde_json::Value` then binds wrapped in `GkToSql`, `csvtab` is loaded with `apply_to_connections`, and the last two are reached through `writer_connection`.
+Every one is off until you turn it on, and none brings another package in:
+
+| Feature | Adds |
+|---|---|
+| `bundled` (on by default) | SQLite compiled in; without it, the system's is linked |
+| `backup`, `blob`, `serialize` | backup and restore, blobs, serialization |
+| `functions`, `window`, `collation` | SQL functions, window functions, collations |
+| `hooks`, `trace` | hooks, the authorizer and the progress handler; tracing |
+| `limits`, `load_extension` | run-time limits; loadable extensions |
+| `i128_blob` | `i128` as a parameter |
+| `extra_check` | `execute` refuses a statement that returns columns |
+| `modern-full` | all of the above but `bundled` |
+
+rusqlite's other features (`chrono`, `time`, `jiff`, `uuid`, `url`, `serde_json`, `csvtab`, `vtab`, `series`, `array`, `column_metadata`, `preupdate_hook`, `session`, ...) need no code here, so they have no feature here. Turn one on in a `rusqlite` dependency of your own, of the same version: Cargo turns it on for both.
+
+```toml
+rusqlite = { version = "0.44", default-features = false, features = ["chrono"] }
+```
+
+A type such as `chrono::NaiveDate` or `serde_json::Value` then binds wrapped in `GkToSql`, a virtual table's module is loaded with `apply_to_connections`, and what needs the writer's connection is reached through `writer_connection`.
 
 Where each runs, since there are several connections:
 

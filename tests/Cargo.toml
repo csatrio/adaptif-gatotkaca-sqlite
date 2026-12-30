@@ -20,7 +20,7 @@ adaptif-gatotkaca-utils = "0.20.0"
 # that of `adaptif-gatotkaca-utils`, the same as the root manifest's.
 adaptif-gatotkaca-arc = "0.1.0"
 adaptif-gatotkaca-threadpool-interface = "0.1.0"
-rusqlite = { version = ">=0.44", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = ">=0.44", default-features = false, features = ["cache", "fallible_uint"] }
 simdutf8 = "0.1.5"
 # A folder that is removed when its test ends: std has none.
 tempfile = "3.27.0"
@@ -30,61 +30,37 @@ tempfile = "3.27.0"
 libc = "0.2.191"
 
 # The library's features, each passed on, so that a test is behind the same `#[cfg(feature = ..)]` as what it tests.
-# Keep them the same as the root manifest's.
+# Keep them the same as the root manifest's. (`bundled` is the library's default.) `pointer` is rusqlite's alone: a test
+# passes one as a parameter.
 [features]
 default = []
-array = ["vtab", "pointer", "adaptif-gatotkaca-sqlite/array"]
 backup = ["adaptif-gatotkaca-sqlite/backup"]
 blob = ["adaptif-gatotkaca-sqlite/blob"]
-chrono = ["adaptif-gatotkaca-sqlite/chrono"]
 collation = ["adaptif-gatotkaca-sqlite/collation"]
-column_decltype = ["adaptif-gatotkaca-sqlite/column_decltype"]
-column_metadata = ["adaptif-gatotkaca-sqlite/column_metadata"]
 extra_check = ["adaptif-gatotkaca-sqlite/extra_check"]
 functions = ["adaptif-gatotkaca-sqlite/functions"]
-hooks = ["wal", "adaptif-gatotkaca-sqlite/hooks"]
+hooks = ["adaptif-gatotkaca-sqlite/hooks"]
 i128_blob = ["adaptif-gatotkaca-sqlite/i128_blob"]
-jiff = ["adaptif-gatotkaca-sqlite/jiff"]
 limits = ["adaptif-gatotkaca-sqlite/limits"]
 load_extension = ["adaptif-gatotkaca-sqlite/load_extension"]
-modern_sqlite = ["adaptif-gatotkaca-sqlite/modern_sqlite"]
-pointer = ["adaptif-gatotkaca-sqlite/pointer"]
 serialize = ["adaptif-gatotkaca-sqlite/serialize"]
-series = ["vtab", "adaptif-gatotkaca-sqlite/series"]
-time = ["adaptif-gatotkaca-sqlite/time"]
 trace = ["adaptif-gatotkaca-sqlite/trace"]
-unlock_notify = ["adaptif-gatotkaca-sqlite/unlock_notify"]
-url = ["adaptif-gatotkaca-sqlite/url"]
-uuid = ["adaptif-gatotkaca-sqlite/uuid"]
-vtab = ["adaptif-gatotkaca-sqlite/vtab"]
-wal = ["adaptif-gatotkaca-sqlite/wal"]
 window = ["functions", "adaptif-gatotkaca-sqlite/window"]
+pointer = ["rusqlite/pointer"]
 modern-full = [
-    "array",
     "backup",
     "blob",
-    "modern_sqlite",
-    "chrono",
     "collation",
-    "column_metadata",
-    "column_decltype",
     "extra_check",
     "functions",
     "hooks",
     "i128_blob",
-    "jiff",
     "limits",
     "load_extension",
     "serialize",
-    "series",
-    "time",
     "trace",
-    "unlock_notify",
-    "url",
-    "uuid",
-    "vtab",
-    "wal",
     "window",
+    "pointer",
     "adaptif-gatotkaca-sqlite/modern-full",
 ]
 
