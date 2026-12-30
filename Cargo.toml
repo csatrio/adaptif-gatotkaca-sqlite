@@ -40,14 +40,11 @@ categories = ["database", "concurrency"]
 # `tests/` is a crate of its own, a member of the workspace.
 autotests = false
 # What goes to crates.io. A list of what to take, so that repo tooling and anything else lying in the tree stays out.
-include = ["/*.rs", "/helpers/*.rs", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
+include = ["/src/**/*.rs", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 # docs.rs documents every feature, so the methods behind the rusqlite features are on the page.
 [package.metadata.docs.rs]
 all-features = true
-
-[lib]
-path = "lib.rs"
 
 [dependencies]
 adaptif-gatotkaca-arc = { workspace = true }

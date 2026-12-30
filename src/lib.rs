@@ -1,35 +1,29 @@
-// Banned outside tests (AGENTS.md, "Code rules"). Here and not in `[lints]`, which cannot leave the tests out.
+// Banned outside tests (`src/AGENTS.md`, "Code rules"). Here and not in `[lints]`, which cannot leave the tests out.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 // ============================================================================
 // Import Definition
 // ============================================================================
 
-pub mod async_api;
-mod async_transaction;
-pub mod config;
-mod connection_api;
-mod contain;
-pub mod counter;
-mod erased;
+mod api;
 pub mod error;
 mod helpers;
-pub mod pragma;
-pub mod queue;
-pub mod read_pool;
-pub mod reader;
-mod refcount;
-pub mod reply;
-pub mod router;
-pub mod setup;
-mod spin;
-mod sqlscan;
-pub mod sqltext;
-mod sync_api;
-pub mod thread_options;
-mod transaction_api;
-mod u64map;
-pub mod writer;
+mod reading;
+mod settings;
+mod sql;
+mod writing;
+
+// The folders are private: a module's path, for users and inside the crate, is `writer`, not `writing::writer`.
+pub use api::async_api;
+use api::{async_transaction, sync_api, transaction_api};
+pub use helpers::u64map;
+use helpers::{constants, contain, erased, refcount};
+pub use reading::{read_pool, reader};
+pub use settings::{config, pragma, setup, thread_options};
+use sql::sqlscan;
+pub use sql::{counter, router, sqltext};
+use writing::spin;
+pub use writing::{queue, reply, writer};
 
 pub use adaptif_gatotkaca_arc::{GkArc, GkCount, Intrusive};
 pub use adaptif_gatotkaca_threadpool_interface::BlockingExecutor;
@@ -53,7 +47,6 @@ pub use transaction_api::{GkSavepoint, GkTransaction};
 pub use u64map::{FastU64Map, GkBuildU64Hasher, GkU64Hasher, SqliteFastU64Map};
 pub use writer::*;
 
-use helpers::constants;
 use helpers::text::GkDecimal;
 use queue::{GkWriterQueueConfig, GkWriterTx};
 use refcount::intrusive_refcount;

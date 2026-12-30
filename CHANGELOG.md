@@ -6,6 +6,12 @@
 - `adaptif-gatotkaca-utils` 0.20.0, which removed its `crossbeam-utils` dependency and root `crossbeam_utils` re-export. `crossbeam-utils` is no longer a dependency of this crate, and the `crossbeam_utils` re-export is gone. Use `adaptif_gatotkaca_sqlite::Backoff` (re-exported from `adaptif-gatotkaca-utils`, in its helper module) instead of `adaptif_gatotkaca_sqlite::crossbeam_utils::Backoff`.
 - `compact_str` and `smallvec` are no longer dependencies, and the `smallvec` and `counter::CompactString` re-exports are gone. `GkCompactStr` is now an alias of `String`. `GkSqliteValue::Blob` holds a `Vec<u8>`, `GkSqliteParams` its values in a `Vec<GkSqliteValue>` (the tuple field is public), `GkSqliteRowRecord::values` is a `Vec<GkSqliteValue>`, and `GkSqlText::Owned` holds a `String`. `GkSqliteMsg` is 96 bytes (was 248).
 
+### Changed
+- The sources are in `src/`, in a folder for each part. Every public path is the same (`adaptif_gatotkaca_sqlite::writer`, `::config`, ...). The target of a log record is the module's real path, which now has the folder in it (`adaptif_gatotkaca_sqlite::writing::writer`): filter by the crate's name, not by a module's.
+
+### Fixed
+- If the writer's state were ever missing when the writer thread takes it back, the thread panicked and died. It stops without a panic, and callers are told `WriterDead`.
+
 ## 0.8.0 - the thread pool is no longer a dependency
 
 ### Changed (breaking)
