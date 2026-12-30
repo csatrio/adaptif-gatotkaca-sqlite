@@ -11,7 +11,8 @@ publish = false
 autotests = false
 
 [dev-dependencies]
-adaptif-gatotkaca-sqlite = { path = ".." }
+# Without its default, so that `--no-default-features` links the system's SQLite here too.
+adaptif-gatotkaca-sqlite = { path = "..", default-features = false }
 # A real executor for `GkReadPool`: std has no thread pool.
 adaptif-gatotkaca-threadpool = "0.5.1"
 # `gk_forbid_blocking`, the task wrapper the crate must refuse to block in.
@@ -29,10 +30,11 @@ tempfile = "3.27.0"
 libc = "0.2.191"
 
 # The library's features, each passed on, so that a test is behind the same `#[cfg(feature = ..)]` as what it tests.
-# Keep them the same as the root manifest's. (`bundled` is the library's default.) `pointer` is rusqlite's alone: a test
+# Keep them the same as the root manifest's, `bundled` on by default among them. `pointer` is rusqlite's alone: a test
 # passes one as a parameter.
 [features]
-default = []
+default = ["bundled"]
+bundled = ["adaptif-gatotkaca-sqlite/bundled"]
 backup = ["adaptif-gatotkaca-sqlite/backup"]
 blob = ["adaptif-gatotkaca-sqlite/blob"]
 collation = ["adaptif-gatotkaca-sqlite/collation"]

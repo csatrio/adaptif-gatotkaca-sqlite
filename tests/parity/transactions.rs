@@ -127,6 +127,8 @@ fn words(error: std::io::Error) -> String {
 
 fn plain(dir: &TempDir) -> Connection {
     let conn = Connection::open(dir.path().join("plain.db")).unwrap();
+    // As the crate has them: the system's SQLite is mostly compiled with them off.
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
     conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
     conn.execute_batch(TABLES).unwrap();
     conn

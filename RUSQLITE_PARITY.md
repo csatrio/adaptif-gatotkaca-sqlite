@@ -90,6 +90,7 @@ Inside your own `BEGIN` the closure is rusqlite's `savepoint()`, and ends and fa
 | A dropped guard's failure is not heard of: `DropBehavior::Commit` refused, a savepoint that cannot be undone | The thread's next call returns it and does not run, and a `commit` rolls back | data |
 | `finish` of a guard that was to commit is `Ok` when the commit is refused, with the writes lost | It is the commit's error | data |
 | A guard with `DropBehavior::Commit` whose `commit()` failed commits again as it drops, and may succeed | It rolls back: what was said to have failed is not kept | data |
+| With a system's SQLite that is compiled with foreign keys off, they are off | On, as in the bundled one, unless the pragmas turn them off | data |
 
 ## Where the code misses the goals today
 

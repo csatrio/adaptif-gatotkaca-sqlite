@@ -34,7 +34,8 @@ pub struct GkSqlitePragmas {
     pub temp_store: Option<GkTempStore>,
     /// `locking_mode`.
     pub locking_mode: Option<GkLockingMode>,
-    /// `foreign_keys` enforcement.
+    /// `foreign_keys` enforcement. `None`: a connection of a database has them on, whatever the default of the SQLite that
+    /// is linked.
     pub foreign_keys: Option<bool>,
     /// `query_only`: refuse writes on this connection.
     pub query_only: Option<bool>,

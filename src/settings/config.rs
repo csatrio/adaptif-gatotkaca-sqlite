@@ -7,7 +7,7 @@ use crate::contracts::*;
 use crate::error;
 use crate::helpers::{contain::contain_message, refcount::intrusive_refcount};
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
-use rusqlite::Connection;
+use rusqlite::{Connection, config::DbConfig};
 use std::io;
 use std::{fmt, time::Duration};
 
@@ -166,6 +166,10 @@ impl GkConnectionInit for GkConnectionOptions {
         check_busy_timeout(self.busy_timeout)?;
         // First, so that a pragma which needs a lock waits as long as every later statement does.
         conn.busy_timeout(self.busy_timeout)
+            .map_err(GkSqliteError::from)?;
+        // On, as in the SQLite that rusqlite bundles: a system's is mostly compiled with them off, and would take rows
+        // that break a key without a word. Before the pragmas, which may turn them off.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)
             .map_err(GkSqliteError::from)?;
         self.pragmas.apply(conn)?;
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);

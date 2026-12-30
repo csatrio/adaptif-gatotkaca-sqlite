@@ -31,10 +31,18 @@ verify: check test
 export RUSTC_WRAPPER := `command -v sccache || true`
 export RUSTFLAGS := if os() == "macos" { "" } else if os_family() == "unix" { `command -v mold >/dev/null && echo "-C link-arg=-fuse-ld=mold" || true` } else { "" }
 
+# Which SQLite the recipes build with. `bundled` compiles it, as the published crate does by default. `system` links the
+# one installed, which spares its compile: `just sqlite=system test-quick`, or `export GK_SQLITE=system` for a shell. The
+# two have different features, so cargo keeps both builds, and changing between them rebuilds nothing.
+sqlite := env("GK_SQLITE", "bundled")
+no_features := if sqlite == "system" { "--no-default-features" } else if sqlite == "bundled" { "" } else { error("sqlite (or GK_SQLITE) is `bundled` or `system`") }
+# (`--all-features` has `bundled` among them.)
+all_features := if sqlite == "system" { "--no-default-features --features=modern-full" } else { "--all-features" }
+
 # A recipe that builds for another target starts each command with `env -u RUSTFLAGS`: mold is the host's linker.
 
 build-rust:
-    cargo build -q
+    cargo build -q {{ no_features }}
 
 fmt-rust:
     cargo fmt --all
@@ -59,7 +67,7 @@ check-modules:
 # a feature that needs another it does not turn on.
 check-rust:
     cargo fmt --all -- --check -l
-    for features in "" --all-features {{ each_feature }}; do cargo clippy -q --workspace --all-targets $features --message-format=short -- -D warnings; done
+    for features in "" "{{ all_features }}" {{ each_feature }}; do cargo clippy -q --workspace --all-targets {{ no_features }} ${features#--no-default-features } --message-format=short -- -D warnings; done
 
 # Every test run is watched. A check comes once a minute and prints a NAG line. It kills the run after
 # `stall_checks` checks in a row with no new progress, and at a total ceiling however much progress there is.
@@ -165,8 +173,9 @@ test-rust:
     {{ watch }}
     # The test crate, and the examples in the library's documentation. Without the features too: closures are held to
     # stricter rules without `hooks`.
-    for features in --all-features ""; do
-        name="${features:+-all}"
+    for features in "{{ all_features }}" "{{ no_features }}"; do
+        name=""
+        [[ "$features" != "{{ all_features }}" ]] || name="-all"
         cargo test -q --workspace $features --no-run
         watch "test$name" {{ full_deadline }} 0 cargo test -q --workspace $features
     done
@@ -180,16 +189,16 @@ test-quick:
     #!/usr/bin/env bash
     set -euo pipefail
     {{ watch }}
-    cargo test -q --workspace --all-features --no-run
-    watch test-quick {{ full_deadline }} 1 cargo test -q --workspace --all-features -- {{ long_tests }}
+    cargo test -q --workspace {{ all_features }} --no-run
+    watch test-quick {{ full_deadline }} 1 cargo test -q --workspace {{ all_features }} -- {{ long_tests }}
 
 # The tests a filter selects, watched: one big test while it is being written or debugged.
 test-watch *filter:
     #!/usr/bin/env bash
     set -euo pipefail
     {{ watch }}
-    cargo test -q --workspace --all-features --no-run
-    watch test-watch {{ full_deadline }} 1 cargo test -q --workspace --all-features {{ filter }}
+    cargo test -q --workspace {{ all_features }} --no-run
+    watch test-watch {{ full_deadline }} 1 cargo test -q --workspace {{ all_features }} {{ filter }}
 
 # Small miri tests. The build is outside the deadline.
 miri-fast *filter:

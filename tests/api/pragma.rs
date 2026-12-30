@@ -2,6 +2,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::fixtures::block_on;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
@@ -238,6 +239,37 @@ fn none_changes_nothing() {
     assert!(none.to_sql_statements().unwrap().is_empty());
     none.apply(&conn).unwrap();
     assert_eq!(before, snapshot());
+}
+
+/// Was a bug (rows that break a foreign key were accepted): with the system's SQLite, which is mostly compiled with
+/// foreign keys off. The bundled one has them on by itself.
+#[test]
+fn foreign_keys_are_on_whichever_sqlite_is_linked_unless_turned_off() {
+    for (pragmas, on) in [
+        (GkSqlitePragmas::none(), true),
+        (GkSqlitePragmas::writer_default(), true),
+        (GkSqlitePragmas::none().with_foreign_keys(false), false),
+    ] {
+        let dir = crate::fixtures::tempdir();
+        let config = GkSqliteConfig {
+            writer_pragmas: pragmas.clone(),
+            reader_pragmas: pragmas.with_query_only(true),
+            ..GkSqliteConfig::default()
+        };
+        let db = GkSqliteDb::open(dir.path().join("fk.db").to_str().unwrap(), config).unwrap();
+        db.execute_batch(
+            "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE child(parent_id REFERENCES parent(id));",
+        )
+        .unwrap();
+        assert_eq!(
+            db.execute("INSERT INTO child VALUES (7)", ()).is_err(),
+            on,
+            "an orphan"
+        );
+        let reader = block_on(db.read(|conn| Ok(int(conn, "foreign_keys")))).unwrap();
+        assert_eq!(reader, i64::from(on), "the reader's");
+    }
 }
 
 #[test]

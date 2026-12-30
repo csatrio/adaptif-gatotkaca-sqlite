@@ -59,9 +59,70 @@ Add `adaptif-gatotkaca-sqlite` to your `Cargo.toml`:
 adaptif-gatotkaca-sqlite = "0.8"
 ```
 
-SQLite is compiled in (the feature `bundled`, on by default), so no system library is needed. To link the system's SQLite instead, turn the default off: `default-features = false`. The minimum Rust version is 1.93.
+SQLite is compiled in (the feature `bundled`, on by default), so no system library is needed. To link the system's SQLite instead, which builds much faster, see [Linking the system's SQLite](#linking-the-systems-sqlite). The minimum Rust version is 1.93.
 
 The `rusqlite` dependency has no upper bound (`>=0.44`): the crate builds against the latest release, which it re-exports as `adaptif_gatotkaca_sqlite::rusqlite`. A breaking `rusqlite` release can therefore break your build until this crate catches up; your `Cargo.lock` keeps the version you have until you update it. The re-export, and rusqlite's types in this crate's signatures (`ToSql`, `Row`, `rusqlite::Error`, ...), change with rusqlite: they are not part of this crate's compatibility promise, and its version does not change for them.
+
+### Linking the system's SQLite
+
+Compiling SQLite is most of a clean build. Without the feature `bundled` the crate links the SQLite that is installed, and that part is gone. On Debian or Ubuntu:
+
+1. Install SQLite's library and header:
+
+   ```sh
+   sudo apt install libsqlite3-dev
+   ```
+
+2. Turn the default feature off in your `Cargo.toml`:
+
+   ```toml
+   [dependencies]
+   adaptif-gatotkaca-sqlite = { version = "0.8", default-features = false }
+   ```
+
+3. Use the crate as always. This `src/main.rs` prints the version it is linked to:
+
+   ```rust
+   use adaptif_gatotkaca_sqlite::contracts::*;
+   use adaptif_gatotkaca_sqlite::rusqlite;
+
+   fn main() -> std::io::Result<()> {
+       let db = GkSqliteDb::open("app.db", GkSqliteConfig::default())?;
+       db.execute_batch("CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, name TEXT)")?;
+       db.execute("INSERT INTO t(name) VALUES (?1)", ("Gatotkaca",))?;
+       let rows: i64 = db.query_row("SELECT count(*) FROM t", (), |r| r.get(0))?;
+       println!("SQLite {}, {rows} rows", rusqlite::version());
+       Ok(())
+   }
+   ```
+
+4. `cargo run`. On Ubuntu 24.04 it prints `SQLite 3.45.1, 1 rows`; with `bundled` it would be 3.55.0. `ldd target/debug/<your program>` lists `libsqlite3.so.0`. The machine the program runs on needs the library too (`libsqlite3-0`), but not the header.
+
+**What it saves**, for a clean build of that program:
+
+| | `bundled` | System's SQLite | |
+|---|---|---|---|
+| `cargo build` | 14 s | 5 s | 2.8x faster |
+| `cargo build --release` | 57 s | 5.3 s | 11x faster |
+| Either, with everything in `sccache` | 1 to 3 s | 1 to 3 s | the same |
+
+(Ryzen 5 4600G, Linux, the best of two to four runs, `sccache` off but for the last row. The machine was busy with other work, so take them as rough; the CPU time was 17 s against 8 s, and 64 s against about 20 s.) It is the first build that gains, and each one after `cargo clean`, on a CI machine or with a new compiler: SQLite is not compiled again after an edit of your code either way.
+
+On other systems, the second step is the same:
+
+| System | What to install |
+|---|---|
+| Fedora | `sqlite-devel` |
+| macOS | nothing: the system has one |
+| Windows (MSVC) | `vcpkg install sqlite3:x64-windows-static-md` (with `VCPKG_ROOT` set if it is not found), or a copy of your own: `SQLITE3_LIB_DIR` names the folder of `sqlite3.lib` |
+
+- **One dependency that turns on rusqlite's `bundled` turns it on for all**, and SQLite is compiled in again.
+- **Foreign keys are enforced either way.** Most systems' SQLite is compiled with them off, so the crate turns them on for each connection. `GkSqlitePragmas::with_foreign_keys(false)` turns them off.
+- **The version is the one installed, and nothing checks it.** rusqlite is written for 3.45.3 or later. The test suite also passes with the 3.45.1 of Ubuntu 24.04. SQLite before 3.51.3 can [corrupt a database in WAL mode](https://sqlite.org/wal.html#the_wal_reset_bug) when two connections write or checkpoint at the same moment, as another process on the same file may; some distributions have the fix in an older version.
+- **`join_wal_writes` saves nothing** with a version that writes a frame's header first, as 3.45.1 does.
+- Other compile-time options differ too, such as `SQLITE_ENABLE_STAT4` and the full-text modules: `PRAGMA compile_options` lists them.
+
+To work on this repository with it, `just sqlite=system test-quick`, or `export GK_SQLITE=system` for every recipe of a shell.
 
 ### Basic Usage
 
@@ -284,7 +345,7 @@ Every one is off until you turn it on, and none brings another package in:
 
 | Feature | Adds |
 |---|---|
-| `bundled` (on by default) | SQLite compiled in; without it, the system's is linked |
+| `bundled` (on by default) | SQLite compiled in; without it, the system's is linked: see [Linking the system's SQLite](#linking-the-systems-sqlite) |
 | `backup`, `blob`, `serialize` | backup and restore, blobs, serialization |
 | `functions`, `window`, `collation` | SQL functions, window functions, collations |
 | `hooks`, `trace` | hooks, the authorizer and the progress handler; tracing |
@@ -373,7 +434,7 @@ Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`. `open`
 | `autobatch` | `true` | Whether the writes of different callers may share one transaction. `false` gives every write a transaction of its own: no caller's failure decides another's outcome, at the cost of one commit per write. See [Batching](#batching-autobatch). `db.set_autobatch(bool)` changes it at run time. |
 | `join_wal_writes` | `false` | Writes each frame of the WAL with one call instead of two: about 5 % less time for a small write on a disk, 10 % in memory. See [Joined WAL writes](#joined-wal-writes-join_wal_writes). |
 | `writer_queue_size` | 1024 | The writer queue is `GkTreiberChannel` from `adaptif-gatotkaca-utils`: one sender per producing thread (created on its first write), FIFO per producer. The size is the slab **of each producing thread** (about 104 KiB, preallocated, at 1024 messages; `GkSqliteMsg` is 96 bytes; lower it for many producer threads). It is not a bound: a send never waits for the writer. A thread that has more messages queued grows by a chunk of the same size, and gives the chunks back at its first send or read once they are all taken (under steady load, after a number of calls). |
-| `writer_pragmas` | WAL, `synchronous=NORMAL` | `GkSqlitePragmas`: typed `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint`, `journal_size_limit`, `foreign_keys`, `locking_mode`, `query_only`, plus validated `extra` name/value pairs. Values are validated because `PRAGMA` text cannot bind parameters. |
+| `writer_pragmas` | WAL, `synchronous=NORMAL`, foreign keys on | `GkSqlitePragmas`: typed `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint`, `journal_size_limit`, `foreign_keys`, `locking_mode`, `query_only`, plus validated `extra` name/value pairs. Values are validated because `PRAGMA` text cannot bind parameters. |
 | `reader_pragmas` | `query_only` | `GkSqlitePragmas::reader_low_memory()` for small footprints. |
 | `reader_memory`, `writer_memory` | `GkMemorySizing::Auto` | The memory map and page cache: sized from the database file (mmap the file's size rounded up to a power of two MB, cache a quarter of it, at most `max_auto_cache_kib`, 64 MB by default), or 8 MB / 2 MB with no file; or a fixed `GkMemoryBudget`. Builder: `memory`, `reader_memory`, `writer_memory`. See [Memory](#memory-mmap-and-page-cache). |
 | `writer_thread` | prefix `sqlite-writer` (the thread is `sqlite-writer-0`) | `GkThreadOptions`: name prefix and stack size. |
@@ -425,7 +486,7 @@ SQLite writes a changed page to the WAL with two calls: the page, then the 24 by
 
 **What it gives up.** SQLite writes the header last, so that a process killed between the two calls leaves no new header before an old page. Killed inside the one call, it can leave that. The header holds a checksum of the page, which then fails, and the unfinished commit is discarded when the database is next opened; nothing that was committed before is touched. SQLite relies on the same checksum after a power loss, with or without this. It is off by default because it is one guard where SQLite has two.
 
-It does nothing without a WAL (another journal mode, a database in memory), for a URI that names a `vfs`, or once the program has given SQLite another default VFS.
+It saves nothing with an SQLite that writes the header first, as 3.45.1 does; the bundled one writes it last. It does nothing without a WAL (another journal mode, a database in memory), for a URI that names a `vfs`, or once the program has given SQLite another default VFS.
 
 ### Batching (`autobatch`)
 

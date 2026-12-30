@@ -125,6 +125,7 @@ implementation.
 | Tests but the two long ones; one test | `just test-quick`; `just test-watch <filter>` |
 | Format one `*.rs` or `*.sh` file; everything | `just format-file <file>`; `just fmt` |
 | Build | `just build` |
+| Any of them with the system's SQLite, which is not compiled | `just sqlite=system <recipe>`, or `export GK_SQLITE=system`. The gate before a commit is with `bundled`; run `test-quick` with both when a change depends on SQLite's version or options |
 | After changing dependencies or manifests (needs `jq`) | `scripts/standalone-check.sh` |
 
 Use the recipes, not bare `cargo`: the flags differ, and changing between them rebuilds everything (`docs/GOTCHAS.md`).

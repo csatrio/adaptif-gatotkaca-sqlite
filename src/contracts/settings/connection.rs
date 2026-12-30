@@ -79,6 +79,7 @@ pub trait GkConnectionCallback: Intrusive + Sized {
 
 /// Preparing a connection that was just opened.
 pub trait GkConnectionInit {
-    /// Runs the post-open initialisation shared by writer and reader connections.
+    /// Runs the post-open initialisation shared by writer and reader connections. It turns foreign keys on, whatever the
+    /// default of the SQLite that is linked, unless the pragmas turn them off.
     fn initialise(&self, conn: &Connection) -> io::Result<()>;
 }

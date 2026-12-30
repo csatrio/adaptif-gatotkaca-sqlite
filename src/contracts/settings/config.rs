@@ -87,7 +87,8 @@ pub struct GkSqliteConfig {
     /// covers the page, then fails, and the unfinished commit is discarded when the database is next opened. After a
     /// power loss that checksum is what SQLite relies on either way.
     ///
-    /// It does nothing where there is no WAL (a rollback journal, a database in memory), for a path whose URI names a
+    /// It saves nothing with an SQLite that writes the header first, as 3.45.1 does (the bundled one does not), and it does
+    /// nothing where there is no WAL (a rollback journal, a database in memory), for a path whose URI names a
     /// `vfs`, or once the program has given SQLite another default VFS than when it was first used.
     pub join_wal_writes: bool,
 }

@@ -104,7 +104,7 @@ fn settings_reach_the_writer_connection() {
     let db = &scratch.db;
     db.execute_batch(PARENT_AND_CHILD).unwrap();
 
-    // Bundled SQLite enforces foreign keys; turning that off has to be heard.
+    // Foreign keys are enforced from the start; turning that off has to be heard.
     assert!(orphan(db).is_err());
     run(db, "PRAGMA foreign_keys=OFF");
     assert_eq!(int(db, "PRAGMA foreign_keys"), 0);
@@ -1002,5 +1002,8 @@ fn selecting_from_a_pragma_that_acts_goes_to_the_writer() {
         .query_map("SELECT * FROM pragma_optimize(0x10002)", (), |_| Ok(()))
         .unwrap();
     assert!(rows.is_empty());
-    assert!(int(db, "SELECT count(*) FROM sqlite_stat1") > 0);
+    // (0x10000, "whether or not they were queried", is of SQLite 3.46; the system's may be older and analyses none.)
+    if rusqlite::version_number() >= 3_046_000 {
+        assert!(int(db, "SELECT count(*) FROM sqlite_stat1") > 0);
+    }
 }
