@@ -35,7 +35,7 @@
 - `PANIC_TRANSACTION_BODY`, `PANIC_CONNECTION_CLOSURE`, `PANIC_CONNECTION_HOOK`, `PANIC_REGISTRATION`, `PANIC_POOLED_READ` and `PANIC_WRITER_START` have the panic's message as their cause.
 - `foldhash` is no longer a direct dependency: the part the crate uses is in `src/helpers/foldhash/`, under its Zlib license, so the crate's license is `(MIT OR Apache-2.0) AND MIT AND Zlib`, with the next entry. It hashes as before. rusqlite still brings the `foldhash` crate in, through `hashlink`.
 - `memchr` is no longer a dependency: the part the crate uses is in `src/helpers/memchr/`, under its MIT license. It finds what it found before. No feature brings the `memchr` crate in either.
-- `simdutf8` is no longer a dependency: the part the crate uses is in `src/helpers/simdutf8/`, under its MIT license. It judges text as before.
+- `simdutf8` is no longer a dependency: the part the crate uses is in `src/helpers/simdutf8/`, under its MIT license. It judges text as before, with one fix of the original that no release has yet: undefined behaviour in the address it prefetches (AVX2).
 - The sources are in `src/`, in a folder for each part.
 
 ### Fixed

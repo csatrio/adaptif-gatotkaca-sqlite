@@ -3,7 +3,8 @@
 // From simdutf8 0.1.5, `src/implementation/algorithm.rs` (https://github.com/rusticstuff/simdutf8), by Hans Kratz.
 // MIT license: see `LICENSE` in this folder.
 // ALTERED from the original: only what `validate_utf8_basic` needs is kept, paths and visibility are this
-// crate's, and a macro is there only on a target that uses it.
+// crate's, and a macro is there only on a target that uses it. The address to prefetch is made with `wrapping_add`, as the
+// original does since its commit 1890235e: 0.1.5 has undefined behaviour there.
 
 /// Macros requires newtypes in scope:
 /// `SimdU8Value` - implementation of SIMD primitives
@@ -236,7 +237,7 @@ macro_rules! algorithm_simd {
 
             while idx < iter_lim {
                 if PREFETCH {
-                    simd_prefetch(input.as_ptr().add(idx + SIMD_CHUNK_SIZE * 2));
+                    simd_prefetch(input.as_ptr().wrapping_add(idx + SIMD_CHUNK_SIZE * 2));
                 }
                 let input = SimdInput::new(input.get_unchecked(idx as usize..));
                 algorithm.check_utf8(input);

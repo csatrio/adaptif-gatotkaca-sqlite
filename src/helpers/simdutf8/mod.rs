@@ -5,6 +5,8 @@
 //! `basic::from_utf8`, on x86_64 (AVX2, SSE4.2), aarch64 (NEON) and without vectors, and leaves out the rest. The code that is
 //! kept is the original's, word for word; the head of each file says what is left out or moved.
 //!
+//! One fix is newer than 0.1.5: `algorithm.rs` says which.
+//!
 //! `basic.rs` is what the crate calls. `x86_64.rs` and `aarch64.rs` choose the code for the CPU.
 
 // Kept word for word (owner), the original has neither `unsafe` blocks in its unsafe functions nor fewer arguments.
