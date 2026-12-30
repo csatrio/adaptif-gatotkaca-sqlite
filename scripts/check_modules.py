@@ -10,8 +10,8 @@ Four rules (src/AGENTS.md, "Code rules"):
 
 1. No cycle: following imports from a file never leads back to it. A name counts as imported from the file that defines
    it, however many re-exports lie in between.
-2. `helpers/` is at the bottom: it imports only itself and `contracts/helpers/`, which holds its types. `contracts/`
-   imports nothing of it but its macros, which are written out where they are used.
+2. `helpers/` is at the bottom: it imports only itself, `contracts/helpers/`, which holds its types, and
+   `contracts/constants.rs`, which imports nothing. `contracts/` imports nothing of it but its macros, which are written out where they are used.
 3. Every helper is in `helpers/`: a free function elsewhere that uses no type and no state of the crate, only helpers,
    constants and other such functions, is one.
 4. Every type that crosses a boundary is in `contracts/`: one that is `pub`, and one of the crate's own that more than one
@@ -32,6 +32,8 @@ from pathlib import Path
 
 BOTTOM = "helpers"
 INTERFACE = "contracts"
+# What helpers may import of the contracts: their own types, and the constant strings.
+BELOW = {(INTERFACE, BOTTOM), (INTERFACE, "constants")}
 # Types of the crate's own that parts share and that stay beside their code: `unsafe` code there relies on their fields,
 # which only stay private in the file that defines them (src/contracts/AGENTS.md).
 KEPT = {"GkSetupList", "GkSlotRegistry", "GkStackReply", "GkThreadSlot"}
@@ -302,7 +304,7 @@ def stray_helpers(crate):
             needs[name] = {
                 (path, used)
                 for path, used, _ in crate.uses(module, text, match.end())
-                if path[:1] != (BOTTOM,) and path[:2] != (INTERFACE, BOTTOM) and (path, used) != (module.path, name)
+                if path[:1] != (BOTTOM,) and path[:2] not in BELOW and (path, used) != (module.path, name)
             }
             if kind == "fn":
                 functions[name] = module.line(match.start())
@@ -361,9 +363,9 @@ def main():
     graph = crate.edges()
 
     def ruled(source, target, name):
-        """Leaves out what rule 2 allows: the helpers' own types, and their macros."""
+        """Leaves out what rule 2 allows: the helpers' own types, the constants, and the helpers' macros."""
         if in_folder(source, BOTTOM):
-            return target.path[:2] != (INTERFACE, BOTTOM)
+            return target.path[:2] not in BELOW
         return not (in_folder(target, BOTTOM) and name in target.macros)
 
     below = crate.edges(ruled)

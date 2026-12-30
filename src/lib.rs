@@ -28,7 +28,6 @@ pub use contracts::*;
 pub use rusqlite;
 
 use helpers::{
-    constants,
     path::{database_file_len, gives_each_connection_its_own, resolved_once},
     refcount::intrusive_refcount,
 };

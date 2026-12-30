@@ -4,7 +4,8 @@
 // Import Definition
 // ============================================================================
 
-use crate::helpers::{constants, sqlscan::push_quoted_identifier, text::push_int};
+use crate::contracts::constants;
+use crate::helpers::{sqlscan::push_quoted_identifier, text::push_int};
 use rusqlite::TransactionBehavior;
 
 // ============================================================================

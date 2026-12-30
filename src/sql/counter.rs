@@ -2,11 +2,11 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::constants;
 use crate::contracts::*;
 use crate::error;
 use crate::helpers::refcount::intrusive_refcount;
 use crate::helpers::{
-    constants,
     sqlscan::push_quoted,
     text::{push_hex, push_int, push_real, utf8},
 };

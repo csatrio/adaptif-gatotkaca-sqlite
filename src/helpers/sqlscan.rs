@@ -8,7 +8,7 @@
 // Import Definition
 // ============================================================================
 
-use crate::helpers::constants;
+use crate::contracts::constants;
 use memchr::{
     memchr,
     memmem::{self, Finder},

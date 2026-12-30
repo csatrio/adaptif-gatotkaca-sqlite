@@ -12,11 +12,11 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::constants;
 use crate::contracts::*;
 use crate::error;
 #[cfg(any(feature = "backup", feature = "blob", feature = "serialize"))]
 use crate::helpers::connection::has_schema;
-use crate::helpers::constants;
 #[cfg(feature = "collation")]
 use crate::helpers::sql::collation_key;
 #[cfg(any(feature = "backup", feature = "serialize"))]

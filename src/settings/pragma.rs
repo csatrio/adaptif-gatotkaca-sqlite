@@ -2,10 +2,10 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::constants;
 use crate::contracts::*;
 use crate::error;
 use crate::helpers::connection::is_known_pragma;
-use crate::helpers::constants;
 use crate::helpers::sqlscan::{valid_pragma_name, valid_pragma_text};
 use rusqlite::Connection;
 use std::fmt;

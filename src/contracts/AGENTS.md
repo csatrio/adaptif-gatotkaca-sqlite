@@ -17,6 +17,9 @@ that defines them, and one crate is published.
     at its root. One that a single part uses stays in that part.
 - **A constant that is part of a type**: a number a field takes (`CTL_*`), a limit or a default of one. A type's
   associated constants (`GkPanicError::WRITER`) stay in its `impl`.
+- **Every constant string that is not an error message**, once, in `constants.rs`: SQL, keywords, pragma names, keys. They
+  are the crate's own, not users' (`pub(crate)`), and used as `constants::NAME`. The file imports nothing, so that
+  `src/helpers/` may use it. The rule for a new one is in `src/AGENTS.md`, "Code rules".
 - **The exceptions are the list `KEPT` in `scripts/check_modules.py`**: `GkThreadSlot`, `GkSlotRegistry`, `GkSetupList`
   and `GkStackReply`. `unsafe` code relies on their fields, and only a field private to the file that defines it is safe
   from the rest of the crate. (An agent's choice, not the owner's; add to it only for that reason, and say so.)
@@ -41,6 +44,7 @@ folders are private modules, so that a name has one path, `contracts::Name`; the
 
 | Folder | File | Holds |
 |---|---|---|
+| | `constants.rs` | every constant string that is not an error message |
 | `api/` | `database.rs` | `GkSqliteDb`, and opening it |
 | | `statements.rs`, `connection.rs` | running statements; the state and the settings of the connections |
 | | `transactions.rs` | transactions, savepoints and sessions, with the guards |
@@ -55,7 +59,7 @@ folders are private modules, so that a name has one path, `contracts::Name`; the
 | | `classification.rs` | what its text says of it |
 | `writing/` | `message.rs`, `caller.rs`, `reply.rs` | what the writer is sent, by whom, and how it answers |
 | | `queue.rs`, `handle.rs` | its queue; its thread |
-| `helpers/` | `decimal.rs`, `maps.rs` | the types of `src/helpers/`, the only ones it may import |
+| `helpers/` | `decimal.rs`, `maps.rs` | the types of `src/helpers/`, the only ones it may import, besides `constants.rs` |
 
 ## Writing one
 
@@ -79,4 +83,4 @@ folders are private modules, so that a name has one path, `contracts::Name`; the
 ## Checks
 
 `just check-contracts check-modules` while working, and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features`
-after changing a link; `just verify` before the work is done.
+after changing a link; `just verify-quick` before the work is done.

@@ -2,8 +2,8 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::constants;
 use crate::contracts::*;
-use crate::helpers::constants;
 use crate::helpers::text::write_all;
 use std::fmt;
 

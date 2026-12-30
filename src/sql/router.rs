@@ -2,8 +2,8 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::constants;
 use crate::contracts::*;
-use crate::helpers::constants;
 use crate::helpers::sqlscan::{
     calls_function, explains_a_pragma, skip_blank, split_name, split_word, sql_words,
 };

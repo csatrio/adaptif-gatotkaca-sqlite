@@ -837,7 +837,7 @@ The benchmarks are ignored tests, each a target of its own: `cargo test --releas
 | `sqlite_bench_write_path` | `tests/bench/write_path.rs` | write-path measurement |
 | `sqlite_bench_read_pool` | `tests/bench/read_pool.rs` | reads through a `GkReadPool` (`query_row_on`), one at a time and pipelined, beside reads on the calling thread and plain rusqlite |
 
-Run all of it with `just verify`: the gate that also runs the format check, clippy and the shell lint (see the `Justfile`). `just test` runs the tests alone, `just test-quick` all but the two that take 10 s each (all features only), and `just test-watch <filter>` those a filter selects. A bare `cargo test` runs only the unit and documentation tests; `cargo test --workspace` runs all. On Linux the tests' databases are in memory (`/dev/shm`); `TMPDIR=/tmp just test` runs them on the disk.
+Run all of it with `just verify`: the full gate, which also runs the format check, clippy and the shell lint (see the `Justfile`); `just verify-quick` is the same with the tests of `just test-quick`. `just test` runs the tests alone, `just test-quick` all but the two that take 10 s each (all features only), and `just test-watch <filter>` those a filter selects. A bare `cargo test` runs only the unit and documentation tests; `cargo test --workspace` runs all. On Linux the tests' databases are in memory (`/dev/shm`); `TMPDIR=/tmp just test` runs them on the disk.
 
 `scripts/standalone-check.sh` copies this repo alone to a scratch directory (no sibling, no `../adaptif-gatotkaca`) and checks it there:
 

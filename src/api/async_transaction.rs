@@ -18,9 +18,9 @@
 // ============================================================================
 
 use crate::async_api::statement_args;
+use crate::contracts::constants;
 use crate::contracts::*;
 use crate::error;
-use crate::helpers::constants;
 use crate::sync_api::inserted_rowid;
 use adaptif_gatotkaca_arc::GkArc;
 use adaptif_gatotkaca_utils::gk_allow_blocking;

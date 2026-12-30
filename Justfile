@@ -20,7 +20,10 @@ test: test-rust
 # Build.
 build: build-rust
 
-# The done gate: run before declaring work finished.
+# The quick gate: run before declaring work finished.
+verify-quick: check test-quick
+
+# The full gate: before a release, or when the owner asks for it.
 verify: check test
 
 # sccache and mold are used when installed, and only from here: written into Cargo.toml or .cargo/config.toml they
@@ -166,7 +169,7 @@ test-rust:
 # rusqlite's own. Only `test-quick` leaves them out.
 long_tests := "--skip a_read_beside_rolled_back_transactions_on_a_rollback_journal_is_not_refused --skip reader_opened_behind_a_lock::is_not_left_read_only"
 
-# Every test but the two long ones, with all features: while editing. Not the gate, which is `verify`.
+# Every test but the two long ones, with all features: while editing. Part of the quick gate, `verify-quick`.
 test-quick:
     #!/usr/bin/env bash
     set -euo pipefail

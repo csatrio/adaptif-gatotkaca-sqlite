@@ -13,10 +13,7 @@
 // Import Definition
 // ============================================================================
 
-use crate::{
-    contracts::{DECIMAL_LEN, GkDecimal},
-    helpers::constants,
-};
+use crate::contracts::{DECIMAL_LEN, GkDecimal, constants};
 use std::{
     fmt::{self, Write},
     str::Utf8Error,

@@ -5,9 +5,9 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::constants;
 use crate::contracts::*;
 use crate::error;
-use crate::helpers::constants;
 use crate::{helpers::contain::contain, reader, writer::records_from_conn};
 use rusqlite::{Connection, Row};
 use std::{

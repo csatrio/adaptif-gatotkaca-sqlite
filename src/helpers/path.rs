@@ -4,7 +4,7 @@
 // Import Definition
 // ============================================================================
 
-use crate::helpers::constants;
+use crate::contracts::constants;
 use std::borrow::Cow;
 
 // ============================================================================

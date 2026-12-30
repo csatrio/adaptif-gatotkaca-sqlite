@@ -4,7 +4,8 @@
 // Import Definition
 // ============================================================================
 
-use crate::helpers::{constants, sql::schema_sql};
+use crate::contracts::constants;
+use crate::helpers::sql::schema_sql;
 use rusqlite::Connection;
 
 // ============================================================================

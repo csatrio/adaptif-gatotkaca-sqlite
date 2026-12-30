@@ -2,10 +2,10 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::constants;
 use crate::contracts::*;
 use crate::error;
 use crate::helpers::connection::{breaks_a_deferred_key, changes_since, rolls_back};
-use crate::helpers::constants;
 use crate::helpers::refcount::intrusive_refcount;
 use crate::helpers::sql::{begin_sql, savepoint_sql};
 use crate::reader::{GkSlotRegistry, GkThreadSlot};

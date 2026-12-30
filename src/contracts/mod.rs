@@ -26,6 +26,7 @@
 #![deny(missing_docs)]
 
 mod api;
+pub(crate) mod constants;
 mod errors;
 mod helpers;
 mod reading;

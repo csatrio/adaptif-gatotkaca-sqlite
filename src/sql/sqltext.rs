@@ -2,8 +2,8 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::constants;
 use crate::contracts::*;
-use crate::helpers::constants;
 use crate::helpers::refcount::intrusive_refcount;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use std::{fmt, ops::Deref};

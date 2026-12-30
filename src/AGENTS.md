@@ -114,7 +114,7 @@ At the root:
   or the format of a `log` or `panic!` line, which has to be a literal where it is used. Where a type of rusqlite's or
   the standard library's demands an owned message (`SqliteFailure`'s `String`, `io::Error::new`), the text is still a
   constant of `error.rs`.
-- **Every other constant string is in `helpers/constants.rs`, once**, and is used as `constants::NAME`: SQL, keywords,
+- **Every other constant string is in `contracts/constants.rs`, once**, and is used as `constants::NAME`: SQL, keywords,
   pragma names, keys, names in `Debug` output. Look for it there before adding one. The exceptions are what has to be a
   literal (attributes, `cfg!`, format strings), the empty string, and tests. One used only behind a feature has that
   feature's `#[cfg]`.

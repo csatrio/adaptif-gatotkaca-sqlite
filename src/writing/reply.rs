@@ -8,10 +8,10 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::constants;
 use crate::contracts::*;
 use crate::error;
 use crate::helpers::blocking::{blocking_forbidden, with_waiter};
-use crate::helpers::constants;
 use crate::helpers::contain::contain;
 use crate::spin::wait_for_reply;
 use adaptif_gatotkaca_utils::{

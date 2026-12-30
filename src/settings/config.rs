@@ -2,9 +2,9 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::constants;
 use crate::contracts::*;
 use crate::error;
-use crate::helpers::constants;
 use crate::helpers::contain::contain;
 use adaptif_gatotkaca_arc::GkArc;
 use rusqlite::Connection;

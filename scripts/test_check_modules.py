@@ -66,6 +66,17 @@ class Check(unittest.TestCase):
             "helpers/ imports the rest", helpers__text="use crate::contracts::Row;\npub fn join(r: Row) {}\n", **types
         )
 
+    def test_helpers_may_use_the_constants_and_a_function_over_them_is_a_helper(self):
+        constants = {"contracts__mod": "pub(crate) mod constants;\n"}
+        constants |= {"contracts__constants": 'pub(crate) const NAME: &str = "";\n'}
+        use = "use crate::contracts::constants;\n"
+        self.check(helpers__text=use + "pub fn join(text: &str) { constants::NAME; }\n", **constants)
+        self.check(
+            "`name` is a helper",
+            part__a=use + "use crate::b::B;\nstruct A(B);\nfn name() -> &str { constants::NAME }\n",
+            **constants,
+        )
+
     def test_a_function_over_a_helpers_type_is_still_a_helper(self):
         self.check(
             "`digits` is a helper",

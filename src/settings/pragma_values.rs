@@ -4,8 +4,8 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::constants;
 use crate::contracts::*;
-use crate::helpers::constants;
 
 // ============================================================================
 // Values Definition

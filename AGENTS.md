@@ -107,14 +107,15 @@ ambiguity changes the implementation.
 
 ## Gate and commands
 
-- `just verify` is the done gate: format check, clippy with `-D warnings` (with no features, with all of them, and
-  with each feature that gates code on its own), the shell lint, and the tests (with all features, then with none).
-  Run it before you report work as finished, and report what it printed. Code behind a feature is built only with
-  it: gate tests of it with the same `#[cfg(feature = ..)]`. A feature turns on the crate features its rusqlite
-  feature turns on.
-- While editing: `just check` (format check, clippy, shell lint), `just test-quick` (all features, without the two tests
-  that take 10 s each; it is not the gate), `just test`, `just test-watch <filter>` for one test, `just fmt` to
-  format, `just build` to build.
+- `just verify-quick` is the done gate: format check, clippy with `-D warnings` (with no features, with all of them, and
+  with each feature that gates code on its own), the module and contract checks, the shell lint, and the tests with all
+  features but the two that take 10 s each. Run it once before you report work as finished, and report what it printed.
+- `just verify` is the full gate: the same with every test, with all features and then with none. Run it only when the owner
+  asks for it, or before preparing a release (owner). Say in the report that the full gate was not run.
+- Code behind a feature is built only with it: gate tests of it with the same `#[cfg(feature = ..)]`. A feature turns on
+  the crate features its rusqlite feature turns on.
+- While editing: `just check`, `just test-quick`, `just test-watch <filter>` for one test, `just fmt` to format,
+  `just build` to build.
 - Benchmarks are ignored tests: `cargo test --release -p adaptif-gatotkaca-sqlite-tests --test <name> --
   --ignored --nocapture` (names in README.md).
 - `scripts/standalone-check.sh` copies the repo alone to a scratch directory and checks it there (it needs `jq`). Run
@@ -125,7 +126,7 @@ ambiguity changes the implementation.
 ## Commits
 
 - Commit finished work without waiting to be asked (owner). Work with more than one phase gets a commit for each, made
-  once `just verify` passes on it; work that fails the gate is not committed. Pushing, merging to `main` and publishing
+  once `just verify-quick` passes on it; work that fails the gate is not committed. Pushing, merging to `main` and publishing
   still wait for the owner's word.
 - Never commit `skills/`. It is untracked on purpose and must stay that way, whatever `.gitignore` says and whatever
   `git status` or `git add -A` suggests. Don't stage it, don't force-add it, and don't mention it in a commit. Check

@@ -4,7 +4,6 @@
 pub(crate) mod blocking;
 pub(crate) mod channel;
 pub(crate) mod connection;
-pub(crate) mod constants;
 pub(crate) mod contain;
 pub(crate) mod erased;
 pub(crate) mod path;
