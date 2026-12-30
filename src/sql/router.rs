@@ -10,7 +10,7 @@ use crate::helpers::sqlscan::{
 };
 use rusqlite::{Batch, Connection, fallible_iterator::FallibleIterator};
 use std::io;
-use std::{cell::RefCell, collections::HashMap};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap};
 
 // ============================================================================
 // Routing Classification Functions
@@ -63,6 +63,14 @@ sql_words!(
         constants::ATTACH_LOWER,
         constants::TEMP,
         constants::TEMPORARY
+    ]
+);
+sql_words!(
+    ROW_WRITE_WORDS = [
+        constants::INSERT_LOWER,
+        constants::REPLACE_LOWER,
+        constants::UPDATE_LOWER,
+        constants::DELETE_LOWER
     ]
 );
 sql_words!(TEMPORARY_WORDS = [constants::TEMP, constants::TEMPORARY]);
@@ -169,7 +177,7 @@ pub(crate) fn transaction_verb(sql: &str) -> Option<GkTxnVerb> {
 
 /// The savepoint a `RELEASE` or `ROLLBACK TO` names, as SQLite reads it (`RELEASE [SAVEPOINT] name`,
 /// `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name`). `None` for any other statement, or with no name.
-pub(crate) fn savepoint_named(sql: &str) -> Option<&str> {
+pub(crate) fn savepoint_named(sql: &str) -> Option<Cow<'_, str>> {
     let (keyword, mut rest) = head(sql);
     if keyword == GkKeyword::Rollback {
         let (mut word, mut after) = split_word(skip_blank(rest, false));
@@ -183,17 +191,23 @@ pub(crate) fn savepoint_named(sql: &str) -> Option<&str> {
     } else if keyword != GkKeyword::Release {
         return None;
     }
-    let rest = skip_blank(rest, false);
-    // `SAVEPOINT` before the name is a word of the statement, unless it is the name itself (nothing follows it).
-    let (word, after) = split_word(rest);
-    let name = if word.eq_ignore_ascii_case(constants::SAVEPOINT)
-        && !split_name(skip_blank(after, false)).0.is_empty()
-    {
-        split_name(skip_blank(after, false)).0
-    } else {
-        split_name(rest).0
-    };
-    (!name.is_empty()).then_some(name)
+    let mut from = skip_blank(rest, false);
+    let (mut name, mut after) = split_name(from);
+    // `SAVEPOINT` with no quotes is a word of the statement, and the name comes after it.
+    if name.eq_ignore_ascii_case(constants::SAVEPOINT) && from.starts_with(name) {
+        from = skip_blank(after, false);
+        (name, after) = split_name(from);
+    }
+    // Nothing was read: no name. A quoted one may be empty.
+    if after.len() == from.len() {
+        return None;
+    }
+    // A quote inside a quoted name is written twice.
+    let quote = from.get(..1).filter(|q| matches!(*q, "\"" | "`" | "'"));
+    Some(match quote {
+        Some(quote) if name.contains(quote) => name.replace(&quote.repeat(2), quote).into(),
+        _ => name.into(),
+    })
 }
 
 /// Whether the statement is a `BEGIN` that takes no write lock yet: one that says neither `IMMEDIATE` nor `EXCLUSIVE`.
@@ -498,6 +512,12 @@ pub(crate) fn creates_private_schema(sql: &str) -> bool {
 /// [`creates_private_schema`] for a batch, judged by the words in it.
 pub(crate) fn batch_may_create_private_schema(sql: &str) -> bool {
     PRIVATE_SCHEMA_WORDS.in_text(sql)
+}
+
+/// Whether the statement, or batch, may write rows. For one a reader could not prepare, which does not settle it: a
+/// read-only connection refuses a write to a view that has an `INSTEAD OF` trigger, which the writer can run.
+pub(crate) fn may_write_rows(sql: &str) -> bool {
+    ROW_WRITE_WORDS.in_text(sql)
 }
 
 /// Returns the cached classification for `sql` on this thread, if it was classified before.

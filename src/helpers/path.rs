@@ -23,7 +23,15 @@ pub(crate) fn database_file_len(path: &str) -> std::io::Result<Option<u64>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(e),
     };
-    let wal = [file.as_str(), constants::WAL_FILE_SUFFIX].concat();
+    // SQLite keeps the WAL beside the file a symbolic link leads to. `Err`: there is no file, and so no link.
+    let beside = std::fs::canonicalize(&file)
+        .ok()
+        .and_then(|real| real.into_os_string().into_string().ok());
+    let wal = [
+        beside.as_deref().unwrap_or(&file),
+        constants::WAL_FILE_SUFFIX,
+    ]
+    .concat();
     Ok(Some(len_of(&file)?.saturating_add(len_of(&wal)?)))
 }
 
@@ -33,10 +41,7 @@ fn database_file(path: &str) -> Option<String> {
     match path.strip_prefix(constants::URI_FILE_PREFIX) {
         Some(uri) => {
             let (name, query) = split_uri(uri);
-            if is_memory_name(name)
-                || has_uri_param(query, constants::MODE, constants::MEMORY_LOWER, true)
-                || has_uri_param(query, constants::VFS, constants::MEMDB, false)
-            {
+            if is_in_memory(name, query) || has_uri_param(query, constants::VFS, constants::MEMDB) {
                 return None;
             }
             percent_decode(uri_file(name)?)
@@ -62,24 +67,23 @@ fn split_uri(uri: &str) -> (&str, &str) {
     uri.split_once('?').unwrap_or((uri, ""))
 }
 
-/// Whether a URI's query sets `key` to `value`, read as SQLite reads it: `%XX` escapes decoded in both, and of a key
-/// given twice the last one counts (`mode`, `cache`) or the first (`vfs`), as `last` says.
-fn has_uri_param(query: &str, key: &str, value: &str, last: bool) -> bool {
-    let mut values = query.split('&').filter_map(|param| {
+/// What a URI's query sets `key` to, read as SQLite reads it: `%XX` escapes decoded in both, and of a key given twice the
+/// last one counts. `Some(None)`: a value that is not UTF-8.
+fn uri_param(query: &str, key: &str) -> Option<Option<String>> {
+    query.split('&').rev().find_map(|param| {
         let (name, given) = param.split_once('=').unwrap_or((param, ""));
         (percent_decode(name).as_deref() == Some(key)).then(|| percent_decode(given))
-    });
-    let found = if last {
-        values.next_back()
-    } else {
-        values.next()
-    };
-    found.flatten().as_deref() == Some(value)
+    })
 }
 
-/// Whether a URI's name is `:memory:`, escapes decoded.
-fn is_memory_name(name: &str) -> bool {
+fn has_uri_param(query: &str, key: &str, value: &str) -> bool {
+    uri_param(query, key).flatten().as_deref() == Some(value)
+}
+
+/// Whether a URI asks for a database in memory: by its name, `:memory:` with its escapes decoded, or by its `mode`.
+fn is_in_memory(name: &str, query: &str) -> bool {
     percent_decode(name).as_deref() == Some(constants::MEMORY_PATH)
+        || has_uri_param(query, constants::MODE, constants::MEMORY_LOWER)
 }
 
 /// A URI's name with its `%XX` escapes decoded, as SQLite decodes them. `None` when it is not UTF-8 once decoded.
@@ -106,25 +110,29 @@ fn percent_decode(name: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Whether SQLite opens `path` as a database private to each connection: the empty path, a URI that names no file
-/// (`file:`, a temporary database), an in-memory URI without a shared cache, or a `memdb` name that does not start with
-/// `/` (only those are shared between connections).
+/// Whether SQLite opens `path` as a database private to each connection: the empty path, a URI without a name (`file:`, a
+/// temporary database, in a shared cache too), or a database in memory that is in no shared cache, unless it is one the
+/// `memdb` VFS shares, whose names start with a slash of either kind and go on after it.
 pub(crate) fn gives_each_connection_its_own(path: &str) -> bool {
     let Some(uri) = path.strip_prefix(constants::URI_FILE_PREFIX) else {
         return path.is_empty();
     };
     let (name, query) = split_uri(uri);
-    // BRANCH: the memdb VFS shares a database only under a name that starts with `/`
-    if has_uri_param(query, constants::VFS, constants::MEMDB, false) {
-        return !percent_decode(name).is_some_and(|name| name.starts_with('/'));
+    // An authority SQLite refuses, or a name that is not UTF-8: a name all the same.
+    let decoded = uri_file(name).and_then(percent_decode);
+    // BRANCH: no name: SQLite gives each connection a temporary database, whatever the query asks for
+    if decoded.as_deref() == Some("") {
+        return true;
     }
-    // BRANCH: in memory: one database only through a shared cache
-    if is_memory_name(name) || has_uri_param(query, constants::MODE, constants::MEMORY_LOWER, true)
-    {
-        return !has_uri_param(query, constants::CACHE, constants::SHARED, true);
+    if has_uri_param(query, constants::CACHE, constants::SHARED) {
+        return false;
     }
-    // No file named: SQLite gives each connection a temporary database.
-    uri_file(name).is_some_and(str::is_empty)
+    // BRANCH: in memory, whatever the VFS: one database only through a shared cache
+    if is_in_memory(name, query) {
+        return true;
+    }
+    has_uri_param(query, constants::VFS, constants::MEMDB)
+        && !decoded.is_some_and(|name| name.len() > 1 && name.starts_with(['/', '\\']))
 }
 
 /// `path` with a relative file name made absolute, against the directory the process is in now. Every reader opens the
@@ -139,13 +147,8 @@ pub(crate) fn resolved_once(path: &str) -> Box<str> {
             .unwrap_or_else(|| path.into());
     };
     let (name, query) = split_uri(uri);
-    // The VFS named, if one is: the first `vfs`, as SQLite takes it. Those of SQLite's own that name files as the
-    // default one does are resolved too.
-    let vfs = query.split('&').find_map(|param| {
-        let (key, value) = param.split_once('=').unwrap_or((param, ""));
-        (percent_decode(key).as_deref() == Some(constants::VFS)).then(|| percent_decode(value))
-    });
-    let names_files = match &vfs {
+    // The VFS named, if one is. Those of SQLite's own that name files as the default one does are resolved too.
+    let names_files = match &uri_param(query, constants::VFS) {
         None => true,
         Some(Some(vfs)) => {
             matches!(
@@ -158,11 +161,12 @@ pub(crate) fn resolved_once(path: &str) -> Box<str> {
         }
         Some(None) => false,
     };
-    let in_memory = is_memory_name(name)
-        || has_uri_param(query, constants::MODE, constants::MEMORY_LOWER, true);
     // BRANCH: absolute already (an authority is followed by one; a leading `/` may be written `%2F`), in memory, or
     // not ours to read
-    if !names_files || in_memory || percent_decode(name).is_none_or(|name| name.starts_with('/')) {
+    if !names_files
+        || is_in_memory(name, query)
+        || percent_decode(name).is_none_or(|name| name.starts_with('/'))
+    {
         return path.into();
     }
     let Some(directory) = std::env::current_dir()

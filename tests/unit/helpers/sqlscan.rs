@@ -19,6 +19,8 @@ sql_words!(TEST_WORDS = ["temp", "temporary", "journal_mode"]);
 fn blanks_and_comments_are_skipped() {
     assert_eq!(skip_blank(" ;\t-- a\n/* b */ ;SELECT", true), "SELECT");
     assert_eq!(skip_blank(";SELECT", false), ";SELECT");
+    // A vertical tab is one of SQLite's blanks, though not one of `is_ascii_whitespace`.
+    assert_eq!(skip_blank(" \x0b\x0c\u{FEFF}SELECT", false), "SELECT");
     assert_eq!(skip_blank("-- only a comment", true), "");
     assert_eq!(skip_blank("/* unclosed", true), "");
     assert_eq!(skip_blank("/* é */ é", true), "é");
@@ -32,6 +34,10 @@ fn words_and_names_split_where_they_end() {
     assert_eq!(split_name("\"main\".x"), ("main", ".x"));
     assert_eq!(split_name("[a b] c"), ("a b", " c"));
     assert_eq!(split_name("\"open"), ("", "\"open"));
+    assert_eq!(split_name("né$1.x"), ("né$1", ".x"));
+    assert_eq!(split_name("\"a\"\"b\".x"), ("a\"\"b", ".x"));
+    assert_eq!(split_name("\"open\"\""), ("", "\"open\"\""));
+    assert_eq!(split_name("[a]]"), ("a", "]"));
 }
 
 #[test]

@@ -474,3 +474,65 @@ fn test_13_non_autocommit_full_pipeline_verification() {
     assert_eq!(rows[0].0, "key_0");
     assert_eq!(rows[49].1, 49);
 }
+
+/// SQLite takes a vertical tab for a blank after another one: the `BEGIN` behind it was not seen for one, and refused.
+#[test]
+fn a_transaction_begins_after_any_blank() {
+    let (_dir, path) = temp_db_path();
+    let db = GkSqliteDb::open(&path, GkSqliteConfig::default()).unwrap();
+    db.execute("CREATE TABLE t(a)", ()).unwrap();
+    db.execute(" \x0bBEGIN", ()).unwrap();
+    assert!(db.in_transaction());
+    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    db.execute(" \x0bROLLBACK", ()).unwrap();
+    assert_eq!(crate::fixtures::int(&db, "SELECT count(*) FROM t"), 0);
+}
+
+/// A setting that SQLite refuses inside a transaction is run outside one, however the database it is for is named.
+#[test]
+fn a_setting_of_an_attached_database_is_made_whatever_its_name() {
+    let (dir, path) = temp_db_path();
+    let db = GkSqliteDb::open(&path, GkSqliteConfig::default()).unwrap();
+    for (i, name) in ["b", "é", "a$b", "\"x\"\"y\""].iter().enumerate() {
+        let file = dir.path().join(format!("{i}.db"));
+        db.execute(&format!("ATTACH '{}' AS {name}", file.display()), ())
+            .unwrap();
+        db.execute_batch(&format!("PRAGMA {name}.synchronous = OFF"))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            crate::fixtures::int(&db, &format!("PRAGMA {name}.synchronous")),
+            0
+        );
+    }
+}
+
+/// A read-only connection cannot prepare a write to a view with an `INSTEAD OF` trigger, so the reader's refusal is not the
+/// statement's: rusqlite's one connection runs it.
+#[test]
+fn a_view_is_written_through_its_triggers() {
+    let (_dir, path) = temp_db_path();
+    let db = GkSqliteDb::open(&path, GkSqliteConfig::default()).unwrap();
+    db.execute_batch(
+        "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t;
+         CREATE TRIGGER i INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES (new.a); END;
+         CREATE TRIGGER u INSTEAD OF UPDATE ON v BEGIN UPDATE t SET a = new.a WHERE a = old.a; END;
+         CREATE TRIGGER d INSTEAD OF DELETE ON v BEGIN DELETE FROM t WHERE a = old.a; END;",
+    )
+    .unwrap();
+    db.execute("INSERT INTO v VALUES (?1)", (1,)).unwrap();
+    db.execute_batch("INSERT INTO v VALUES (2); INSERT INTO v VALUES (3)")
+        .unwrap();
+    block_on(db.execute_async("INSERT INTO v VALUES (?1)", (4,))).unwrap();
+    let returned: i64 = db
+        .query_row("INSERT INTO v VALUES (5) RETURNING a", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(returned, 5);
+    db.execute("UPDATE v SET a = 10 WHERE a = 1", ()).unwrap();
+    db.execute("WITH w(x) AS (SELECT 2) DELETE FROM v WHERE a IN w", ())
+        .unwrap();
+    let left = crate::fixtures::ints(&db, "SELECT a FROM t ORDER BY a");
+    assert_eq!(left, [3, 4, 5, 10]);
+    // What the writer cannot run either is still refused, with SQLite's words.
+    let refused = db.execute("INSERT INTO nowhere VALUES (1)", ());
+    assert_eq!(refused.unwrap_err().to_string(), "no such table: nowhere");
+}

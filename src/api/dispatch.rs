@@ -190,7 +190,7 @@ impl GkSqliteDb {
             return Ok(false);
         }
         // The text and the cache are settled above: ask SQLite straight away.
-        self.on_reader_or_writer(had, |conn| router::ask_sqlite(conn, sql))
+        self.on_reader_or_writer(sql, had, |conn| router::ask_sqlite(conn, sql))
     }
 
     /// Leaving WAL needs every other connection closed, and this thread's reader is the one that can be.
@@ -201,9 +201,11 @@ impl GkSqliteDb {
     }
 
     /// Asks this thread's reader whether SQL is read-only. When it cannot prepare it but the writer connection has
-    /// attached databases or temporary objects, the SQL goes to the writer, which can tell.
+    /// attached databases or temporary objects, or the SQL may write, it goes to the writer, which can tell.
+    /// A reader that could not be had has refused no statement: its error stays.
     fn on_reader_or_writer(
         &self,
+        sql: &str,
         had: &mut bool,
         classify: impl FnOnce(&rusqlite::Connection) -> Result<bool, GkSqliteError>,
     ) -> Result<bool, GkSqliteError> {
@@ -214,7 +216,13 @@ impl GkSqliteDb {
         });
         *had = asked;
         match answer {
-            Err(e) if e.sqlite_error().is_some() && self.writer.has_private_schema() => Ok(false),
+            Err(e)
+                if e.sqlite_error().is_some()
+                    && (self.writer.has_private_schema()
+                        || (asked && router::may_write_rows(sql))) =>
+            {
+                Ok(false)
+            }
             // BRANCH: the thread is exiting and its reader is gone (a thread-local destructor): the writer runs the
             // statement, whatever it is, instead of a write being refused for want of a reader to ask
             Err(e) if e.error_code() == GkSqliteErrorCode::PANIC_THREAD_EXITING => Ok(false),
@@ -246,7 +254,7 @@ impl GkSqliteDb {
     pub(crate) fn classify_batch(&self, sql: &str) -> Result<Option<bool>, GkSqliteError> {
         let private_schema = self.writer.has_private_schema();
         let mut had = true;
-        let classified = self.on_reader_or_writer(&mut had, |conn| {
+        let classified = self.on_reader_or_writer(sql, &mut had, |conn| {
             if private_schema {
                 router::ask_sqlite_about_batch(conn, sql)
             } else {

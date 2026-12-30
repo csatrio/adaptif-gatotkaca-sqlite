@@ -186,15 +186,16 @@ fn a_release_with_nothing_open_is_answered_at_once() {
     let started = Instant::now();
     thread::scope(|s| {
         s.spawn(|| {
-            for sql in [
-                "RELEASE x",
-                "release savepoint \"x y\"",
-                "ROLLBACK TO x",
-                "ROLLBACK TRANSACTION TO SAVEPOINT x",
+            for (sql, name) in [
+                ("RELEASE x", "x"),
+                ("release savepoint \"x y\"", "x y"),
+                ("ROLLBACK TO x", "x"),
+                ("ROLLBACK TRANSACTION TO SAVEPOINT x", "x"),
+                ("RELEASE savepoint_1", "savepoint_1"),
+                ("RELEASE é", "é"),
             ] {
-                let answer = db.execute(sql, ()).map(drop);
-                let text = format!("{answer:?}");
-                assert!(text.contains("no such savepoint"), "{sql}: {text}");
+                let text = db.execute(sql, ()).unwrap_err().to_string();
+                assert_eq!(text, format!("no such savepoint: {name}"), "{sql}");
             }
         });
     });
@@ -272,7 +273,7 @@ fn a_function_registered_for_two_encodings_answers_alike_everywhere() {
         (on_writer, on_old_reader, on_new_reader),
         (expected, expected, expected)
     );
-    // Removed, it is gone for every encoding, everywhere.
+    // The UTF-8 one removed, it is gone everywhere: what is left of that one hides the other, in a UTF-8 database.
     db.remove_function("enc_f", 0).unwrap();
     assert!(
         db.query_row("SELECT enc_f()", (), |r| r.get::<_, i64>(0))
@@ -287,4 +288,84 @@ fn a_function_registered_for_two_encodings_answers_alike_everywhere() {
         .unwrap()
     });
     assert!(gone_on_a_new_reader);
+}
+
+/// SQLite removes the UTF-8 implementation of a function and no other, and nothing when there is none. The readers, open
+/// before or after, answer as a rusqlite connection that went through the same, in a database of either encoding.
+#[cfg(feature = "functions")]
+#[test]
+fn a_removed_function_leaves_the_readers_as_the_writer() {
+    use rusqlite::functions::FunctionFlags as Flags;
+    let any = Flags::from_bits_retain(rusqlite::ffi::SQLITE_ANY);
+    let (utf8, utf16) = (Flags::SQLITE_UTF8, Flags::SQLITE_UTF16LE);
+    // Each step: a registration of `f` for so many arguments, or its removal (`None`).
+    type Steps<'a> = &'a [(i32, Option<Flags>)];
+    let cases: [Steps<'_>; 6] = [
+        &[(1, Some(utf16)), (1, None)],
+        &[(1, Some(any)), (1, None)],
+        &[(-1, Some(utf8)), (1, Some(utf8)), (1, None), (1, None)],
+        &[(1, Some(any)), (1, None), (1, Some(any))],
+        &[(1, Some(any)), (1, None), (1, Some(utf8)), (1, None)],
+        &[(-1, Some(utf8)), (1, Some(utf16)), (1, None)],
+    ];
+    for encoding in ["UTF-8", "UTF-16le"] {
+        for steps in cases {
+            let dir = crate::fixtures::tempdir();
+            let path = dir.path().join("functions.db");
+            let plain = rusqlite::Connection::open(&path).unwrap();
+            plain
+                .execute_batch(&format!(
+                    "PRAGMA encoding = '{encoding}'; CREATE TABLE t(a)"
+                ))
+                .unwrap();
+            let db = GkSqliteDb::open(path.to_str().unwrap(), GkSqliteConfig::default()).unwrap();
+            for (i, (n_arg, flags)) in steps.iter().enumerate() {
+                let answer = i as i64;
+                if let Some(flags) = *flags {
+                    plain
+                        .create_scalar_function("f", *n_arg, flags, move |_| Ok(answer))
+                        .unwrap();
+                    db.create_scalar_function("f", *n_arg, flags, move |_| Ok(answer))
+                        .unwrap();
+                } else {
+                    plain.remove_function("f", *n_arg).unwrap();
+                    db.remove_function("f", *n_arg).unwrap();
+                }
+                let wanted = plain
+                    .query_row("SELECT f(7)", [], |r| r.get::<_, i64>(0))
+                    .ok();
+                // A new text each time: a statement prepared earlier keeps the implementation it was prepared with.
+                let sql = format!("SELECT f(7) -- {i}");
+                let ask = || db.query_row(&sql, (), |r| r.get::<_, i64>(0)).ok();
+                let new = thread::scope(|s| s.spawn(ask).join().unwrap());
+                assert_eq!(
+                    (ask(), new),
+                    (wanted, wanted),
+                    "{encoding}, {steps:?} at {i}"
+                );
+            }
+        }
+    }
+}
+
+/// Removing one of SQLite's own functions hides it, on every connection, until it is registered again.
+#[cfg(feature = "functions")]
+#[test]
+fn a_built_in_function_is_removed_everywhere() {
+    use rusqlite::functions::FunctionFlags;
+    let (_dir, db) = open_with(GkSqliteConfig::default());
+    let ask = |sql: &str| {
+        let here = db.query_row(sql, (), |r| r.get::<_, i64>(0)).ok();
+        let new = thread::scope(|s| {
+            s.spawn(|| db.query_row(sql, (), |r| r.get::<_, i64>(0)).ok())
+                .join()
+                .unwrap()
+        });
+        (here, new)
+    };
+    db.remove_function("abs", 1).unwrap();
+    assert_eq!(ask("SELECT abs(-3)"), (None, None));
+    db.create_scalar_function("abs", 1, FunctionFlags::SQLITE_UTF8, |_| Ok(5i64))
+        .unwrap();
+    assert_eq!(ask("SELECT abs(-3) -- again"), (Some(5), Some(5)));
 }

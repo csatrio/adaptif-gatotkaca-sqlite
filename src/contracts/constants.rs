@@ -9,8 +9,8 @@
 // time.
 pub(crate) const SQL_CACHE_SIZE: &str = "PRAGMA cache_size";
 #[cfg(feature = "functions")]
-pub(crate) const SQL_FUNCTION_EXISTS: &str = "SELECT 1 FROM pragma_function_list WHERE name = ?1 COLLATE NOCASE AND narg = ?2 \
-                         AND builtin = 0";
+pub(crate) const SQL_FUNCTION_IS_BUILT_IN: &str = "SELECT min(builtin) FROM pragma_function_list \
+     WHERE name = ?1 COLLATE NOCASE AND narg = ?2 AND enc = 'utf8'";
 pub(crate) const SQL_READ_BACK: &str = "SELECT ?1, subtype(?1)";
 pub(crate) const SQL_PRAGMA_EXISTS: &str =
     "SELECT 1 FROM pragma_pragma_list WHERE name = lower(?1)";
@@ -118,6 +118,10 @@ pub(crate) const VACUUM_LOWER: &str = "vacuum";
 pub(crate) const CREATE_LOWER: &str = "create";
 pub(crate) const DROP_LOWER: &str = "drop";
 pub(crate) const REINDEX_LOWER: &str = "reindex";
+pub(crate) const INSERT_LOWER: &str = "insert";
+pub(crate) const REPLACE_LOWER: &str = "replace";
+pub(crate) const UPDATE_LOWER: &str = "update";
+pub(crate) const DELETE_LOWER: &str = "delete";
 pub(crate) const EXCLUSIVE_LOWER: &str = "exclusive";
 pub(crate) const TEMPORARY: &str = "temporary";
 pub(crate) const CHANGES: &str = "changes";
@@ -252,6 +256,8 @@ pub(crate) const ENCODING_UTF16BE: &str = "utf16be";
 pub(crate) const ENCODING_ANY: &str = "any";
 #[cfg(feature = "functions")]
 pub(crate) const ENCODING_REMOVED: &str = "removed";
+#[cfg(feature = "functions")]
+pub(crate) const ENCODING_BUILT_IN_REMOVED: &str = "built-in removed";
 #[cfg(feature = "collation")]
 pub(crate) const KEY_COLLATION_PREFIX: &str = "collation:";
 pub(crate) const KEY_USER_PREFIX: &str = "user:";

@@ -20,7 +20,7 @@ use std::{cell::RefCell, thread::LocalKey};
 // ============================================================================
 
 /// Bytes that make up an SQL word: ASCII letters, digits and `_`. Any other byte, those of a multi-byte character
-/// included, ends one.
+/// included, ends one: no keyword has them. A name may ([`is_name_byte`]).
 const WORD_BYTES: [bool; 256] = {
     let mut table = [false; 256];
     let mut byte = 0;
@@ -37,6 +37,19 @@ fn is_word_byte(byte: u8) -> bool {
     WORD_BYTES[usize::from(byte)]
 }
 
+/// Bytes SQLite takes for part of a bare name: those of a word, `$`, and every byte of a multi-byte character.
+#[inline(always)]
+fn is_name_byte(byte: u8) -> bool {
+    is_word_byte(byte) || byte == b'$' || !byte.is_ascii()
+}
+
+/// SQLite's blanks. A vertical tab is one only after another blank; a statement that starts with one is refused wherever
+/// it runs, so it is taken for one everywhere.
+#[inline(always)]
+fn is_blank(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || byte == b'\x0b'
+}
+
 // ============================================================================
 // Statement Start Definition
 // ============================================================================
@@ -48,7 +61,7 @@ pub(crate) fn skip_blank(sql: &str, semicolons: bool) -> &str {
     let mut at = 0;
     loop {
         while let Some(&b) = bytes.get(at)
-            && (b.is_ascii_whitespace() || (semicolons && b == b';'))
+            && (is_blank(b) || (semicolons && b == b';'))
         {
             at += 1;
         }
@@ -81,8 +94,8 @@ pub(crate) fn split_word(sql: &str) -> (&str, &str) {
     sql.split_at(end)
 }
 
-/// One identifier, bare or quoted (`"`, `` ` ``, `'` or `[...]`), and what follows it. An unclosed quote gives an empty
-/// name and the whole text.
+/// One identifier, bare or quoted (`"`, `` ` ``, `'` or `[...]`), and what follows it. A quote doubled inside the name stays
+/// doubled in it. An unclosed quote gives an empty name and the whole text.
 pub(crate) fn split_name(sql: &str) -> (&str, &str) {
     let close = match sql.as_bytes().first() {
         Some(b'"') => b'"',
@@ -92,16 +105,24 @@ pub(crate) fn split_name(sql: &str) -> (&str, &str) {
         _ => {
             let end = sql
                 .bytes()
-                .position(|b| !is_word_byte(b))
+                .position(|b| !is_name_byte(b))
                 .unwrap_or(sql.len());
             return sql.split_at(end);
         }
     };
-    match memchr(close, &sql.as_bytes()[1..]) {
+    let bytes = sql.as_bytes();
+    let mut from = 1;
+    while let Some(found) = memchr(close, &bytes[from..]) {
+        let end = from + found;
+        // BRANCH: a doubled quote is one inside the name; a bracket has no such form
+        if close != b']' && bytes.get(end + 1) == Some(&close) {
+            from = end + 2;
+            continue;
+        }
         // The quotes are ASCII, so both cuts are on character boundaries.
-        Some(end) => (&sql[1..1 + end], &sql[2 + end..]),
-        None => ("", sql),
+        return (&sql[1..end], &sql[end + 1..]);
     }
+    ("", sql)
 }
 
 // ============================================================================

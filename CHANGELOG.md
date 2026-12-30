@@ -38,6 +38,14 @@
 - The sources are in `src/`, in a folder for each part.
 
 ### Fixed
+- A write to a view with an `INSTEAD OF` trigger was refused (`cannot modify v because it is a view`): the thread's reader, a read-only connection, cannot prepare one, and its refusal was taken for the statement's. The writer decides.
+- `open` accepted some databases in memory that SQLite gives to each connection apart: a URI with no name in a shared cache (`file:?mode=memory&cache=shared`), and the `memdb` name `/`. Writes went to one database and reads to another, empty one. It refuses them, as the others.
+- Of a `vfs` given twice in a URI the first was looked at; SQLite takes the last. A `memdb` name that starts with `\` is shared, and is no longer refused.
+- `remove_function` of a function registered for UTF-16 only removed it on the readers and not on the writer; SQLite removes the UTF-8 implementation and no other. Removing a function twice undid on a new reader what the first removal hides. The readers follow the writer.
+- `PRAGMA name.synchronous = ..` and the other settings SQLite refuses in a transaction failed in `execute_batch` for an attached database whose name has a letter that is not ASCII, a `$` or a doubled quote.
+- `no such savepoint` named the wrong one for a name that starts with `savepoint` (`savepoint_1` was `_1`), or has a `$`, a doubled quote or a letter that is not ASCII; for some of those the answer waited for another thread's transaction.
+- A statement behind a vertical tab was not recognised, so that a `BEGIN` there was refused with `NOT_AUTOCOMMIT`.
+- The WAL of a database opened through a symbolic link was not counted when its memory was sized.
 - A read right after `open` could fail with `no such table` when `on_connection_open` had given the writer a temporary table or an attached database: `open` returned before the writer had noted it.
 - A write from a thread-local destructor, after a `BEGIN` there that was answered with an error, was refused with `TRANSACTION_ABORTED` when other threads kept the writer busy. It runs, as it did when they did not.
 - A panic in a caller's wait for a `transaction` or `writer_connection` closure ended the process. It unwinds like any other, once the writer is done with the closure.
@@ -105,7 +113,7 @@
 - `RELEASE x` or `ROLLBACK TO x` from a thread that holds nothing waited behind another thread's transaction and ended in `Timeout`. It is `no such savepoint: x` at once, as `COMMIT` and `ROLLBACK` with nothing open already were.
 - `execute` or `execute_batch` of a statement that only reads, sent from a row callback (where the thread's reader cannot be asked what the statement is), was taken for the thread's last write: `last_insert_rowid()` became another thread's rowid and `changes()` 0, and `execute("PRAGMA table_info(t)")` was `Ok`. It is answered as outside a callback.
 - With rusqlite's `extra_check`, `execute` of a query with the wrong number of parameters said `ExecuteReturnedResults` on the writer; it says the parameter count, as on a reader.
-- A function registered for two text encodings (`SQLITE_UTF8`, then `SQLITE_UTF16LE`) was the later one alone on the readers, which then answered with another implementation than the writer. Each encoding is listed for the readers, in the writer's order; a registration for `SQLITE_ANY` and a removal take the place of all of them.
+- A function registered for two text encodings (`SQLITE_UTF8`, then `SQLITE_UTF16LE`) was the later one alone on the readers, which then answered with another implementation than the writer. Each encoding is listed for the readers, in the writer's order; a registration for `SQLITE_ANY` takes the place of all of them.
 
 ### Changed
 - `execute` of a statement that only reads and returns rows (`SELECT`) is `ExecuteReturnedResults` on the writer too (inside a transaction, a session or an async transaction), as it already was on a reader, and as rusqlite's is. A write with `RETURNING`, and a `PRAGMA` that answers with a row, run as before.

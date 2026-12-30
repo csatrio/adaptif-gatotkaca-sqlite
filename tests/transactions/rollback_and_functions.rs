@@ -186,8 +186,8 @@ fn an_interrupt_that_lands_on_the_writers_rollback_leaves_no_transaction_behind(
 /// happens: `function_key` now keys a function's registrations by text encoding too, but a
 /// keyed registration replaces the older one of its key IN PLACE in the setup list, so a reader that replays the
 /// list applies the registrations in another order than the writer ran them. SQLite does not keep the encodings
-/// apart as the key assumes: `remove_function` (keyed as UTF-8) makes the function unusable whatever other encoding
-/// is registered, and a registration for "any" encoding replaces the UTF-8 one.
+/// apart as the key assumes: `remove_function` of the UTF-8 one makes the function unusable in a UTF-8 database whatever other
+/// encoding is registered, and a registration for "any" encoding replaces the UTF-8 one.
 ///
 /// Here: `h` is registered for UTF-8, then for UTF-16LE, then removed. On the writer, as on rusqlite (checked
 /// below), `h()` is gone. The list is `[utf8: remove, utf16le: h]`: a reader applies the removal first (a no-op),

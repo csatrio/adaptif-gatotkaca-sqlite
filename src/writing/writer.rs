@@ -1048,7 +1048,7 @@ impl GkWriter {
         {
             let gone = GkSqliteError::from(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-                Some([error::NO_SUCH_SAVEPOINT_PREFIX, name].concat()),
+                Some([error::NO_SUCH_SAVEPOINT_PREFIX, &name].concat()),
             ));
             if let Some(job) = self.admit(caller, job) {
                 job.fail(caller, gone, &self.errors);

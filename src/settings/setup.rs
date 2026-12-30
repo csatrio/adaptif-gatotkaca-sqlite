@@ -137,7 +137,7 @@ impl GkSetupList {
 
     /// Adds a registration for the readers: each applies it before its next use. With a key, the registration of the
     /// same key before it is unlinked, and freed once no reader walks the list. So are those of the keys `over`: what
-    /// it sets undoes or covers what they set (removing a function removes it for every text encoding). The new one
+    /// it sets undoes or covers what they set (a function registered for every text encoding covers those for one). The new one
     /// stands where the oldest of them stood.
     ///
     /// # Safety

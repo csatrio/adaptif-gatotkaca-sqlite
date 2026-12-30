@@ -80,17 +80,6 @@ pub(crate) fn function_key(name: &str, n_arg: std::ffi::c_int, encoding: &str) -
     key
 }
 
-/// The encodings a function is registered for, as [`function_key`] names them; `"any"` is SQLite's `SQLITE_ANY`, which
-/// registers it for all three, and `"removed"` the removal, which removes it for all.
-#[cfg(feature = "functions")]
-pub(crate) const FUNCTION_ENCODINGS: [&str; 5] = [
-    constants::ENCODING_UTF8,
-    constants::ENCODING_UTF16LE,
-    constants::ENCODING_UTF16BE,
-    constants::ENCODING_ANY,
-    constants::ENCODING_REMOVED,
-];
-
 /// The key of a function registered with `flags`, and the keys of the registrations it takes the place of. The
 /// encoding is read as SQLite reads it: `SQLITE_UTF16` is the machine's own byte order, and none at all is UTF-8.
 #[cfg(feature = "functions")]
@@ -99,6 +88,14 @@ pub(crate) fn function_keys(
     n_arg: std::ffi::c_int,
     flags: rusqlite::functions::FunctionFlags,
 ) -> (String, Vec<String>) {
+    /// What `SQLITE_ANY` covers: it registers a function for all three encodings, and what was removed is there again.
+    const COVERED: [&str; 5] = [
+        constants::ENCODING_UTF8,
+        constants::ENCODING_UTF16LE,
+        constants::ENCODING_UTF16BE,
+        constants::ENCODING_REMOVED,
+        constants::ENCODING_BUILT_IN_REMOVED,
+    ];
     /// `SQLITE_UTF8`, `SQLITE_UTF16LE`, `SQLITE_UTF16BE`, `SQLITE_UTF16` and `SQLITE_ANY`.
     const ENCODING: std::ffi::c_int = 0x07;
     let encoding = match flags.bits() & ENCODING {
@@ -111,10 +108,10 @@ pub(crate) fn function_keys(
         rusqlite::ffi::SQLITE_ANY => constants::ENCODING_ANY,
         _ => constants::ENCODING_UTF8,
     };
-    // One for every encoding covers the three that came before it; one for a single encoding covers only its own
+    // One for every encoding covers all that came before it; one for a single encoding covers only its own
     // earlier self, and is listed after (and applied over) an earlier one for all.
     let over = if encoding == constants::ENCODING_ANY {
-        FUNCTION_ENCODINGS[..3]
+        COVERED
             .iter()
             .map(|other| function_key(name, n_arg, other))
             .collect()

@@ -131,7 +131,8 @@ fn a_begin_from_a_thread_local_destructor_is_refused_and_the_write_after_it_runs
 }
 
 /// `open` refuses a path that gives every connection a database of its own, however the URI spells it: SQLite
-/// decodes `%XX` in the name, the keys and the values, and takes the last of a repeated `mode` or `cache`.
+/// decodes `%XX` in the name, the keys and the values, and takes the last of a repeated key. A database
+/// with no name is private in a shared cache too.
 #[test]
 fn a_private_database_is_refused_however_its_uri_is_spelt() {
     let mut config = GkSqliteConfig::default();
@@ -143,6 +144,9 @@ fn a_private_database_is_refused_however_its_uri_is_spelt() {
         "file:hunt_b?%6Dode=memory",
         "file:hunt_c?vfs=%6Demdb",
         "file:hunt_d?mode=memory&cache=shared&cache=private",
+        "file:?mode=memory&cache=shared",
+        "file:/?vfs=memdb",
+        "file:hunt_e?vfs=unix&vfs=memdb",
     ] {
         let Ok(db) = GkSqliteDb::open(path, config.clone()) else {
             continue;

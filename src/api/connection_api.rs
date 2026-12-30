@@ -22,7 +22,7 @@ use crate::helpers::sql::collation_key;
 #[cfg(any(feature = "backup", feature = "serialize"))]
 use crate::helpers::sql::schema_sql;
 #[cfg(feature = "functions")]
-use crate::helpers::sql::{FUNCTION_ENCODINGS, function_key, function_keys};
+use crate::helpers::sql::{function_key, function_keys};
 use crate::helpers::{blocking::refuse_if_blocking_forbidden, connection::refresh_schema};
 use crate::{
     config::check_busy_timeout, helpers::sqlscan::push_identifier, reader, reply::GkStackSlot,
@@ -620,39 +620,50 @@ impl GkSqlFunctions for GkSqliteDb {
 
     fn remove_function(&self, name: &str, n_arg: std::ffi::c_int) -> io::Result<()> {
         let name = name.to_owned();
-        // Whether the writer had the function when it was removed: 0 not yet known, 1 it had, 2 it had not.
-        let had = std::sync::atomic::AtomicU8::new(0);
-        // The removal is for every encoding: it takes the place of each registration of the function.
-        let over = FUNCTION_ENCODINGS[..4]
-            .iter()
-            .map(|encoding| function_key(&name, n_arg, encoding))
-            .collect();
-        Ok(self.apply_keyed_over(
-            function_key(&name, n_arg, constants::ENCODING_REMOVED),
-            over,
-            move |conn, role| {
-                use std::sync::atomic::Ordering;
-                // BRANCH: the writer, which applies it first: it says what there was to remove
-                if role == GkConnectionRole::Writer {
-                    let there = conn
-                        .prepare_cached(constants::SQL_FUNCTION_EXISTS)?
-                        .exists((name.as_str(), n_arg))?;
-                    had.store(if there { 1 } else { 2 }, Ordering::Release);
-                } else if had.load(Ordering::Acquire) == 1 {
-                    // A function that was there and is removed still hides one of the same name that takes any number
-                    // of arguments; one that was never there does not. A reader may come to the removal without the
-                    // registration it replaced in the list: registered first, the removal leaves it as it left the
-                    // writer.
-                    conn.create_scalar_function(
-                        name.as_str(),
-                        n_arg,
-                        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-                        |_| Ok(rusqlite::types::Null),
-                    )?;
-                }
-                conn.remove_function(name.as_str(), n_arg)
-            },
-        )?)
+        // rusqlite removes the UTF-8 implementation, and SQLite leaves those for other encodings.
+        let utf8 = function_key(&name, n_arg, constants::ENCODING_UTF8);
+        let removed = function_key(&name, n_arg, constants::ENCODING_REMOVED);
+        let built_in_removed = function_key(&name, n_arg, constants::ENCODING_BUILT_IN_REMOVED);
+        let list = self.setup.clone();
+        Ok(self.writer_setting(move |conn| {
+            let built_in: Option<bool> = conn
+                .prepare_cached(constants::SQL_FUNCTION_IS_BUILT_IN)?
+                .query_row((name.as_str(), n_arg), |row| row.get(0))?;
+            conn.remove_function(name.as_str(), n_arg)?;
+            let (key, over, setup) = match built_in {
+                // BRANCH: there was nothing to remove, and nothing changed
+                None => return Ok(()),
+                // BRANCH: SQLite's own, which the removal hides, unless one of the application's is in front of it: a
+                // reader that went through the same finds out by doing the same. Under a key of its own: it does not
+                // undo what an earlier removal of the application's function did.
+                Some(true) => (
+                    built_in_removed,
+                    Vec::new(),
+                    GkConnectionSetup::new(move |conn, _| {
+                        conn.remove_function(name.as_str(), n_arg)
+                    }),
+                ),
+                // BRANCH: the application's. Removed, it still hides one of the same name that takes any number of
+                // arguments, or is for another encoding. A reader may come to the removal without the registration it
+                // replaced in the list: registered first, the removal leaves it as it left the writer.
+                Some(false) => (
+                    removed,
+                    vec![utf8],
+                    GkConnectionSetup::new(move |conn, _| {
+                        conn.create_scalar_function(
+                            name.as_str(),
+                            n_arg,
+                            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                            |_| Ok(rusqlite::types::Null),
+                        )?;
+                        conn.remove_function(name.as_str(), n_arg)
+                    }),
+                ),
+            };
+            // SAFETY: a setting runs on the writer thread, the one thread that changes the list.
+            unsafe { list.push_over(Some(key), &over, setup) };
+            Ok(())
+        })?)
     }
 }
 
