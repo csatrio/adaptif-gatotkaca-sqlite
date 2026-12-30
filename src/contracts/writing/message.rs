@@ -6,8 +6,8 @@
 
 use crate::GkCount;
 use crate::contracts::{
-    GkCallerId, GkCompactStr, GkReplySender, GkSqlText, GkSqliteError, GkSqliteParams,
-    GkSqliteRows, GkSqliteWriteOutcome,
+    GkCallerId, GkReplySender, GkSqlText, GkSqliteError, GkSqliteParams, GkSqliteRows,
+    GkSqliteWriteOutcome,
 };
 use crate::writer::GkInternal;
 use rusqlite::{Connection, TransactionBehavior};
@@ -84,11 +84,11 @@ pub enum GkSqliteReadCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GkSavepointAction {
     /// Opens it.
-    Savepoint(GkCompactStr),
+    Savepoint(String),
     /// Undoes what was done since it was opened; it stays open.
-    RollbackTo(GkCompactStr),
+    RollbackTo(String),
     /// Ends it and keeps what was done since.
-    Release(GkCompactStr),
+    Release(String),
 }
 
 /// A message to the writer thread, sent through its queue ([`GkWriterTx`](crate::GkWriterTx)).

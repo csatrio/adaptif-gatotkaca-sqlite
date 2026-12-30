@@ -22,6 +22,7 @@ use crate::helpers::refcount::intrusive_refcount;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::Connection;
 use std::{
+    borrow::Cow,
     cell::UnsafeCell,
     ptr,
     sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering},
@@ -57,7 +58,7 @@ impl GkConnectionSetup {
 /// One registration for the readers, and the ones made before it.
 struct GkSetupNode {
     /// What it sets, when a later registration of the same key replaces it; `None`: kept for good.
-    key: Option<GkCompactStr>,
+    key: Option<Cow<'static, str>>,
     setup: GkArc<GkConnectionSetup>,
     /// The one made before it that is still in the list, or null.
     older: AtomicPtr<GkSetupNode>,
@@ -144,14 +145,14 @@ impl GkSetupList {
     /// Called on the writer thread only (from a job), so that one thread at a time changes the links and `retired`.
     pub(crate) unsafe fn push_over(
         &self,
-        key: Option<GkCompactStr>,
-        over: &[GkCompactStr],
+        key: Option<Cow<'static, str>>,
+        over: &[String],
         setup: GkArc<GkConnectionSetup>,
     ) {
         // SAFETY: the caller's contract: this thread alone touches `retired`.
         let retired = unsafe { &mut *self.retired.get() };
         let replaces = |node: &GkSetupNode| match (&node.key, &key) {
-            (Some(theirs), Some(ours)) => theirs == ours || over.contains(theirs),
+            (Some(theirs), Some(ours)) => theirs == ours || over.iter().any(|key| key == theirs),
             _ => false,
         };
         // BRANCH: with a key. Every one it replaces but the oldest is unlinked first, the newest first: a reader

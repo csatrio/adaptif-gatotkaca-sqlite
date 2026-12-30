@@ -29,6 +29,7 @@ use crate::{
 };
 use adaptif_gatotkaca_arc::GkArc;
 use rusqlite::{Connection, InterruptHandle, Row, config::DbConfig};
+use std::borrow::Cow;
 use std::io;
 use std::time::Duration;
 
@@ -108,33 +109,19 @@ impl GkSqliteDb {
     }
 
     /// A registration of the crate's own, which replaces the one before it of the same `key`.
-    fn apply_keyed<F>(&self, key: GkCompactStr, f: F) -> Result<(), GkSqliteError>
+    fn apply_keyed<F>(&self, key: impl Into<Cow<'static, str>>, f: F) -> Result<(), GkSqliteError>
     where
         F: Fn(&mut Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
     {
-        self.register(Some(key), Vec::new(), GkConnectionSetup::new(f))
-    }
-
-    /// [`apply_keyed`](Self::apply_keyed) of a registration that also takes the place of those of the keys `over`.
-    #[cfg(feature = "functions")]
-    fn apply_keyed_over<F>(
-        &self,
-        key: GkCompactStr,
-        over: Vec<GkCompactStr>,
-        f: F,
-    ) -> Result<(), GkSqliteError>
-    where
-        F: Fn(&mut Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
-    {
-        self.register(Some(key), over, GkConnectionSetup::new(f))
+        self.register(Some(key.into()), Vec::new(), GkConnectionSetup::new(f))
     }
 
     /// Applies a registration on the writer and lists it for the readers, both on the writer thread, so that the
     /// readers apply registrations in the order the writer did.
     fn register(
         &self,
-        key: Option<GkCompactStr>,
-        over: Vec<GkCompactStr>,
+        key: Option<Cow<'static, str>>,
+        over: Vec<String>,
         setup: GkArc<GkConnectionSetup>,
     ) -> Result<(), GkSqliteError> {
         let list = self.setup.clone();
@@ -479,9 +466,8 @@ impl GkConnectionSettings for GkSqliteDb {
     fn set_reader_memory(&self, budget: crate::GkMemoryBudget) -> io::Result<()> {
         budget.validate()?;
         let pragmas = budget.pragmas();
-        Ok(self.apply_keyed(
-            constants::KEY_READER_MEMORY.to_owned(),
-            move |conn, role| {
+        Ok(
+            self.apply_keyed(constants::KEY_READER_MEMORY, move |conn, role| {
                 if role == GkConnectionRole::Reader {
                     apply_memory(&pragmas, conn)?;
                 } else {
@@ -490,8 +476,8 @@ impl GkConnectionSettings for GkSqliteDb {
                     conn.query_row(constants::SQL_CACHE_SIZE, [], |_| Ok(()))?;
                 }
                 Ok(())
-            },
-        )?)
+            })?,
+        )
     }
 
     fn set_writer_memory(&self, budget: crate::GkMemoryBudget) -> io::Result<()> {
@@ -513,32 +499,28 @@ impl GkConnectionSettings for GkSqliteDb {
     fn busy_timeout(&self, timeout: Duration) -> io::Result<()> {
         check_busy_timeout(timeout)?;
         let flags = self.writer.flags().clone();
-        Ok(
-            self.apply_keyed(constants::KEY_BUSY.to_owned(), move |conn, role| {
-                conn.busy_timeout(timeout)?;
-                // BRANCH: on the writer, which also bounds how long queued work waits
-                if role == GkConnectionRole::Writer {
-                    flags.set_busy_timeout(timeout);
-                }
-                Ok(())
-            })?,
-        )
+        Ok(self.apply_keyed(constants::KEY_BUSY, move |conn, role| {
+            conn.busy_timeout(timeout)?;
+            // BRANCH: on the writer, which also bounds how long queued work waits
+            if role == GkConnectionRole::Writer {
+                flags.set_busy_timeout(timeout);
+            }
+            Ok(())
+        })?)
     }
 
     fn busy_handler<F>(&self, handler: Option<F>) -> io::Result<()>
     where
         F: FnMut(i32) -> bool + Clone + Send + Sync + 'static,
     {
-        Ok(
-            self.apply_keyed(constants::KEY_BUSY.to_owned(), move |conn, _| {
-                conn.busy_handler(handler.clone())
-            })?,
-        )
+        Ok(self.apply_keyed(constants::KEY_BUSY, move |conn, _| {
+            conn.busy_handler(handler.clone())
+        })?)
     }
 
     fn set_prepared_statement_cache_capacity(&self, capacity: usize) -> io::Result<()> {
         Ok(
-            self.apply_keyed(constants::KEY_CACHE_CAPACITY.to_owned(), move |conn, _| {
+            self.apply_keyed(constants::KEY_CACHE_CAPACITY, move |conn, _| {
                 conn.set_prepared_statement_cache_capacity(capacity);
                 Ok(())
             })?,
@@ -546,12 +528,10 @@ impl GkConnectionSettings for GkSqliteDb {
     }
 
     fn flush_prepared_statement_cache(&self) -> io::Result<()> {
-        Ok(
-            self.apply_keyed(constants::KEY_CACHE_FLUSH.to_owned(), |conn, _| {
-                conn.flush_prepared_statement_cache();
-                Ok(())
-            })?,
-        )
+        Ok(self.apply_keyed(constants::KEY_CACHE_FLUSH, |conn, _| {
+            conn.flush_prepared_statement_cache();
+            Ok(())
+        })?)
     }
 
     fn db_config(&self, config: DbConfig) -> io::Result<bool> {
@@ -594,9 +574,10 @@ impl GkSqlFunctions for GkSqliteDb {
     {
         let name = name.to_owned();
         let (key, over) = function_keys(&name, n_arg, flags);
-        Ok(self.apply_keyed_over(key, over, move |conn, _| {
+        let setup = GkConnectionSetup::new(move |conn, _| {
             conn.create_scalar_function(name.as_str(), n_arg, flags, f.clone())
-        })?)
+        });
+        Ok(self.register(Some(key.into()), over, setup)?)
     }
 
     fn create_aggregate_function<A, D, T>(
@@ -613,9 +594,10 @@ impl GkSqlFunctions for GkSqliteDb {
     {
         let name = name.to_owned();
         let (key, over) = function_keys(&name, n_arg, flags);
-        Ok(self.apply_keyed_over(key, over, move |conn, _| {
+        let setup = GkConnectionSetup::new(move |conn, _| {
             conn.create_aggregate_function(name.as_str(), n_arg, flags, aggregate.clone())
-        })?)
+        });
+        Ok(self.register(Some(key.into()), over, setup)?)
     }
 
     fn remove_function(&self, name: &str, n_arg: std::ffi::c_int) -> io::Result<()> {
@@ -661,7 +643,7 @@ impl GkSqlFunctions for GkSqliteDb {
                 ),
             };
             // SAFETY: a setting runs on the writer thread, the one thread that changes the list.
-            unsafe { list.push_over(Some(key), &over, setup) };
+            unsafe { list.push_over(Some(key.into()), &over, setup) };
             Ok(())
         })?)
     }
@@ -683,9 +665,10 @@ impl GkWindowFunctions for GkSqliteDb {
     {
         let name = name.to_owned();
         let (key, over) = function_keys(&name, n_arg, flags);
-        Ok(self.apply_keyed_over(key, over, move |conn, _| {
+        let setup = GkConnectionSetup::new(move |conn, _| {
             conn.create_window_function(name.as_str(), n_arg, flags, aggregate.clone())
-        })?)
+        });
+        Ok(self.register(Some(key.into()), over, setup)?)
     }
 }
 
@@ -705,10 +688,11 @@ impl GkCollations for GkSqliteDb {
         &self,
         needed: fn(&Connection, &str) -> rusqlite::Result<()>,
     ) -> io::Result<()> {
-        Ok(self.apply_keyed(
-            constants::KEY_COLLATION_NEEDED.to_owned(),
-            move |conn, _| conn.collation_needed(needed),
-        )?)
+        Ok(
+            self.apply_keyed(constants::KEY_COLLATION_NEEDED, move |conn, _| {
+                conn.collation_needed(needed)
+            })?,
+        )
     }
 
     fn remove_collation(&self, name: &str) -> io::Result<()> {
@@ -781,11 +765,9 @@ impl GkTracing for GkSqliteDb {
     where
         F: FnMut(rusqlite::trace::TraceEvent<'_>) + Clone + Send + Sync + 'static,
     {
-        Ok(
-            self.apply_keyed(constants::KEY_TRACE.to_owned(), move |conn, _| {
-                conn.trace_v2(mask, trace.clone())
-            })?,
-        )
+        Ok(self.apply_keyed(constants::KEY_TRACE, move |conn, _| {
+            conn.trace_v2(mask, trace.clone())
+        })?)
     }
 }
 
@@ -841,15 +823,13 @@ impl GkHooks for GkSqliteDb {
     where
         F: FnMut() -> bool + Clone + Send + Sync + 'static,
     {
-        Ok(
-            self.apply_keyed(constants::KEY_PROGRESS.to_owned(), move |conn, _| {
-                // Not asked during the statements the writer issues for itself: see `runs_own_statement`.
-                let handler = handler
-                    .clone()
-                    .map(|mut handler| move || !crate::writer::runs_own_statement() && handler());
-                conn.progress_handler(num_ops, handler)
-            })?,
-        )
+        Ok(self.apply_keyed(constants::KEY_PROGRESS, move |conn, _| {
+            // Not asked during the statements the writer issues for itself: see `runs_own_statement`.
+            let handler = handler
+                .clone()
+                .map(|mut handler| move || !crate::writer::runs_own_statement() && handler());
+            conn.progress_handler(num_ops, handler)
+        })?)
     }
 
     fn authorizer<F>(&self, hook: Option<F>) -> io::Result<()>
@@ -860,11 +840,9 @@ impl GkHooks for GkSqliteDb {
             + Sync
             + 'static,
     {
-        Ok(
-            self.apply_keyed(constants::KEY_AUTHORIZER.to_owned(), move |conn, _| {
-                conn.authorizer(hook.clone())
-            })?,
-        )
+        Ok(self.apply_keyed(constants::KEY_AUTHORIZER, move |conn, _| {
+            conn.authorizer(hook.clone())
+        })?)
     }
 }
 

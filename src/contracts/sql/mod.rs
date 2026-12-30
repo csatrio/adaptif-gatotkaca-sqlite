@@ -14,5 +14,5 @@ pub use params::{
     GkIntoParams, GkParam, GkParamList, GkParams, GkParamsFromIter, GkSqliteParams, GkToSql,
 };
 pub use rows::{GkColumnNames, GkColumns, GkSqliteRowRecord, GkSqliteRows};
-pub use text::{GkCompactStr, GkSharedSql, GkSqlSource, GkSqlString, GkSqlText};
+pub use text::{GkSharedSql, GkSqlSource, GkSqlString, GkSqlText};
 pub use value::{GkFromToSql, GkSqliteValue};

@@ -10,9 +10,6 @@ use crate::{GkArc, GkCount, Intrusive};
 // Type Definition
 // ============================================================================
 
-/// Owned text: names, values and SQL.
-pub type GkCompactStr = String;
-
 /// Heap SQL text that counts its own owners, shared as `GkArc<GkSqlString>`.
 pub struct GkSqlString {
     pub(crate) text: Box<str>,
@@ -27,7 +24,7 @@ pub enum GkSqlText {
     /// Constant SQL: zero allocation.
     Static(&'static str),
     /// The SQL of one call, owned.
-    Owned(GkCompactStr),
+    Owned(String),
     /// Heap SQL, shared between its clones: two allocations (the text and the struct that counts its owners), then
     /// none per clone.
     Shared(GkArc<GkSqlString>),

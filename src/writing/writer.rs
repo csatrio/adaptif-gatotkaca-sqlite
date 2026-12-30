@@ -59,14 +59,11 @@ pub(crate) enum GkInternal {
     },
     /// Savepoints of a session whose guards were dropped unended: each is rolled back to and released, innermost
     /// first, before the message sent after this one. The first that fails stops the rest, as rusqlite's do.
-    SessionUnwind {
-        names: Vec<GkCompactStr>,
-        session_id: u64,
-    },
+    SessionUnwind { names: Vec<String>, session_id: u64 },
     /// The `commit` of an async savepoint guard: `RELEASE`, and when that fails, the undo the guard can no longer ask
     /// for. (A `RELEASE` sent through the session API is a plain one: `SessionSavepoint`.)
     GuardRelease {
-        name: GkCompactStr,
+        name: String,
         session_id: u64,
         reply: GkReplySender<Result<(), GkSqliteError>>,
     },
@@ -92,7 +89,7 @@ impl GkInternalMsg {
     /// rolled back to, since the guard is gone and cannot be asked again.
     pub(crate) fn guard_release(
         session_id: u64,
-        name: GkCompactStr,
+        name: String,
         reply: GkReplySender<Result<(), GkSqliteError>>,
     ) -> Self {
         Self(GkInternal::GuardRelease {
@@ -103,7 +100,7 @@ impl GkInternalMsg {
     }
 
     /// Undoes and releases the savepoints `names` (innermost first) of session `session_id`.
-    pub(crate) fn session_unwind(session_id: u64, names: Vec<GkCompactStr>) -> Self {
+    pub(crate) fn session_unwind(session_id: u64, names: Vec<String>) -> Self {
         Self(GkInternal::SessionUnwind { names, session_id })
     }
 }
@@ -1942,7 +1939,7 @@ impl GkWriter {
     /// Rolls back to and releases the savepoints `names` of session `id`, innermost first. Sent ahead of the next
     /// message of the session's guard, which has no way to wait for it in `Drop`. One that cannot be undone stays, as
     /// a dropped `Savepoint` leaves it.
-    fn unwind_session(&mut self, id: u64, names: &[GkCompactStr]) {
+    fn unwind_session(&mut self, id: u64, names: &[String]) {
         // BRANCH: the session is over: there is nothing left to undo
         if !self.holds_session(id) {
             return;

@@ -17,7 +17,7 @@ use std::{fmt, ops::Deref};
 intrusive_refcount!(GkColumnNames);
 
 impl GkColumns for GkColumnNames {
-    fn new(names: Box<[GkCompactStr]>) -> GkArc<Self> {
+    fn new(names: Box<[String]>) -> GkArc<Self> {
         Self {
             refs: GkCount::new(),
             names,
@@ -27,9 +27,9 @@ impl GkColumns for GkColumnNames {
 }
 
 impl Deref for GkColumnNames {
-    type Target = [GkCompactStr];
+    type Target = [String];
     #[inline]
-    fn deref(&self) -> &[GkCompactStr] {
+    fn deref(&self) -> &[String] {
         &self.names
     }
 }

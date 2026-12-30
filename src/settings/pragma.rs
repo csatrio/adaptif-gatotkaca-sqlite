@@ -223,7 +223,7 @@ impl GkPragmaSet for GkSqlitePragmas {
         self
     }
 
-    fn with_extra(mut self, name: impl Into<GkCompactStr>, value: GkPragmaValue) -> Self {
+    fn with_extra(mut self, name: impl Into<String>, value: GkPragmaValue) -> Self {
         self.extra.push((name.into(), value));
         self
     }

@@ -5,9 +5,9 @@
 use adaptif_gatotkaca_sqlite::Backoff;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    FastU64Map, GkArc, GkBuildU64Hasher, GkCompactStr, GkCount, GkSavepointAction, GkSqliteConfig,
-    GkSqliteDb, GkSqliteError, GkSqliteMsg, GkSqliteParams, GkSqliteReader, GkSqliteRowRecord,
-    GkSqliteValue, GkToSql, GkU64Hasher, SqliteFastU64Map, rusqlite,
+    FastU64Map, GkArc, GkBuildU64Hasher, GkCount, GkSavepointAction, GkSqliteConfig, GkSqliteDb,
+    GkSqliteError, GkSqliteMsg, GkSqliteParams, GkSqliteReader, GkSqliteRowRecord, GkSqliteValue,
+    GkToSql, GkU64Hasher, SqliteFastU64Map, rusqlite,
 };
 
 // The paths below are the ones the main repository's Python glue (src/ffi/python/{sqlite,security}) imports from this crate.
@@ -43,7 +43,6 @@ fn public_paths_used_by_the_python_glue_resolve() {
         std::any::type_name::<T>()
     }
     let names = [
-        name_of::<GkCompactStr>(),
         name_of::<GkSavepointAction>(),
         name_of::<GkSqliteConfig>(),
         name_of::<GkSqliteDb>(),

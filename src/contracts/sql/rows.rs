@@ -4,7 +4,7 @@
 // Import Definition
 // ============================================================================
 
-use crate::contracts::{GkCompactStr, GkSqliteValue, GkSqliteWriteOutcome};
+use crate::contracts::{GkSqliteValue, GkSqliteWriteOutcome};
 use crate::{GkArc, GkCount, Intrusive};
 
 // ============================================================================
@@ -13,7 +13,7 @@ use crate::{GkArc, GkCount, Intrusive};
 
 /// The column names of one result set, shared by its rows as `GkArc<GkColumnNames>`.
 pub struct GkColumnNames {
-    pub(crate) names: Box<[GkCompactStr]>,
+    pub(crate) names: Box<[String]>,
     pub(crate) refs: GkCount,
 }
 
@@ -43,5 +43,5 @@ pub struct GkSqliteRowRecord {
 /// Making the column names of a result set.
 pub trait GkColumns: Intrusive + Sized {
     /// Shares `names` between the rows of one result set.
-    fn new(names: Box<[GkCompactStr]>) -> GkArc<Self>;
+    fn new(names: Box<[String]>) -> GkArc<Self>;
 }

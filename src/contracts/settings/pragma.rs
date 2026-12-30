@@ -4,7 +4,6 @@
 // Import Definition
 // ============================================================================
 
-use crate::contracts::GkCompactStr;
 use rusqlite::Connection;
 use std::io;
 
@@ -18,7 +17,7 @@ use std::io;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GkSqlitePragmas {
     /// Escape hatch for pragmas without a typed field; applied last, in order.
-    pub extra: Vec<(GkCompactStr, GkPragmaValue)>,
+    pub extra: Vec<(String, GkPragmaValue)>,
     /// Page cache size in KiB, emitted as a negative `cache_size`. Valid: `1..=i32::MAX` (0 is rejected: it would mean 0 pages, not 0 KiB).
     pub cache_size_kib: Option<i64>,
     /// Memory-map size in bytes (`mmap_size`). Valid: `>= 0`, 0 disables mmap.
@@ -113,7 +112,7 @@ pub enum GkPragmaValue {
     /// A boolean, emitted as `1` / `0`.
     Bool(bool),
     /// Text of at most 64 characters from `[A-Za-z0-9_.-]`.
-    Text(GkCompactStr),
+    Text(String),
 }
 
 // ============================================================================
@@ -172,7 +171,7 @@ pub trait GkPragmaSet: Sized {
     fn with_query_only(self, v: bool) -> Self;
 
     /// Appends an extra pragma (validated by `validate` / `apply`).
-    fn with_extra(self, name: impl Into<GkCompactStr>, value: GkPragmaValue) -> Self;
+    fn with_extra(self, name: impl Into<String>, value: GkPragmaValue) -> Self;
 
     /// Checks every value. This is what keeps `PRAGMA` text injection-free, since pragma values cannot be bound:
     /// extra names must match `[A-Za-z_][A-Za-z0-9_]*` (max 64), extra text `[A-Za-z0-9_.-]+` (max 64), extras

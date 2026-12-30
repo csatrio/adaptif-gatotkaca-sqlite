@@ -4,7 +4,6 @@
 // Import Definition
 // ============================================================================
 
-use crate::contracts::GkCompactStr;
 use rusqlite::types::ToSql;
 
 // ============================================================================
@@ -21,7 +20,7 @@ pub enum GkSqliteValue {
     /// A 64-bit floating-point number.
     Real(f64),
     /// UTF-8 text.
-    Text(GkCompactStr),
+    Text(String),
     /// Bytes.
     Blob(Vec<u8>),
 }

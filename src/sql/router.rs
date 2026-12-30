@@ -21,7 +21,7 @@ thread_local! {
     /// alone, so one parse on this thread answers every later call without touching SQLite. Hashed with foldhash,
     /// several times as fast as the standard library's SipHash on SQL text (the keys are the application's own SQL,
     /// so SipHash's resistance to chosen keys buys nothing).
-    static READONLY_CACHE: RefCell<HashMap<GkCompactStr, bool, RandomState>> =
+    static READONLY_CACHE: RefCell<HashMap<String, bool, RandomState>> =
         RefCell::new(HashMap::with_hasher(RandomState::default()));
 }
 

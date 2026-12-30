@@ -4,7 +4,8 @@
 // Import Definition
 // ============================================================================
 
-use crate::contracts::{GkCompactStr, GkSqliteValue};
+use crate::contracts::GkSqliteValue;
+use std::borrow::Cow;
 
 // ============================================================================
 // Type Definition
@@ -17,7 +18,7 @@ use crate::contracts::{GkCompactStr, GkSqliteValue};
 pub struct GkSqliteParams(
     pub Vec<GkSqliteValue>,
     /// For named parameters, the name of each value. Empty for positional ones.
-    pub(crate) Box<[GkCompactStr]>,
+    pub(crate) Box<[Cow<'static, str>]>,
 );
 
 /// Binds anything rusqlite's `ToSql` covers, through [`GkSqliteValue::from_to_sql`](crate::GkFromToSql::from_to_sql): `(GkToSql(id), "name")`.
@@ -64,7 +65,10 @@ pub trait GkParamList: Sized {
 
     /// Parameters bound by name. A name carries its prefix, as in the SQL: `":id"`, `"@id"` or `"$id"`. A parameter
     /// of the statement that is not named here is bound to `NULL`; a name the statement lacks is an error.
-    fn named<N: Into<GkCompactStr>>(pairs: impl IntoIterator<Item = (N, GkSqliteValue)>) -> Self;
+    /// A name is a constant, which is not copied, or a `String`.
+    fn named<N: Into<Cow<'static, str>>>(
+        pairs: impl IntoIterator<Item = (N, GkSqliteValue)>,
+    ) -> Self;
 
     /// Adds a positional value. Named parameters are built all at once with [`named`](Self::named): a value added to
     /// them has no name, and binding them then fails.
@@ -79,7 +83,7 @@ pub trait GkParamList: Sized {
     /// Named parameters from converted values: what [`gk_named_params!`](crate::gk_named_params) builds.
     #[doc(hidden)]
     fn try_named<const N: usize>(
-        pairs: [(&str, rusqlite::Result<GkSqliteValue>); N],
+        pairs: [(&'static str, rusqlite::Result<GkSqliteValue>); N],
     ) -> rusqlite::Result<Self>;
 
     /// Positional parameters from converted values: what [`gk_params!`](crate::gk_params) builds.

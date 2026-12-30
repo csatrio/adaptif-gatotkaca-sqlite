@@ -8,7 +8,7 @@ use crate::GkArc;
 use crate::async_api::GkFutureState;
 use crate::async_transaction::{GkAsyncSession, GkBeginState};
 use crate::contracts::{
-    GkCompactStr, GkDbAsyncRead, GkParams, GkSqlText, GkSqliteDb, GkSqliteError, GkSqliteRowRecord,
+    GkDbAsyncRead, GkParams, GkSqlText, GkSqliteDb, GkSqliteError, GkSqliteRowRecord,
     GkSqliteWriteOutcome,
 };
 use rusqlite::{Connection, Row, TransactionBehavior};
@@ -49,7 +49,7 @@ pub struct GkAsyncTransaction {
 /// Dropped without `commit`, it is rolled back to and released ahead of the transaction's next message.
 #[must_use = "a savepoint is rolled back when dropped: end it with commit"]
 pub struct GkAsyncSavepoint<'a> {
-    pub(crate) name: GkCompactStr,
+    pub(crate) name: String,
     pub(crate) session: &'a mut GkAsyncSession,
     /// Its nesting: 1 for one opened in the transaction.
     pub(crate) depth: u32,

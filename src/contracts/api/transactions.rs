@@ -5,7 +5,7 @@
 // ============================================================================
 
 use crate::contracts::{
-    GkCompactStr, GkParams, GkSavepointAction, GkSqliteDb, GkSqliteError, GkSqliteRowRecord,
+    GkParams, GkSavepointAction, GkSqliteDb, GkSqliteError, GkSqliteRowRecord,
     GkSqliteWriteOutcome, GkStatements,
 };
 use rusqlite::{DropBehavior, Row, TransactionBehavior};
@@ -32,7 +32,7 @@ pub struct GkTransaction<'db> {
 /// An open savepoint, as rusqlite's `Savepoint`: inside a transaction guard, or on its own as a transaction of its own.
 /// Rolled back and released when dropped, unless its drop behavior says otherwise.
 pub struct GkSavepoint<'a> {
-    pub(crate) name: GkCompactStr,
+    pub(crate) name: String,
     pub(crate) db: &'a GkSqliteDb,
     /// Its nesting: 1 for one opened in a transaction or on its own.
     pub(crate) depth: u32,

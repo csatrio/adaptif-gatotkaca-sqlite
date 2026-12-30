@@ -50,9 +50,9 @@ fn logging(n: i64) -> GkArc<GkConnectionSetup> {
 ///
 /// # Safety
 /// As [`GkSetupList::push_over`].
-unsafe fn push(list: &GkSetupList, key: Option<GkCompactStr>, setup: GkArc<GkConnectionSetup>) {
+unsafe fn push(list: &GkSetupList, key: Option<String>, setup: GkArc<GkConnectionSetup>) {
     // SAFETY: the caller's contract.
-    unsafe { list.push_over(key, &[], setup) }
+    unsafe { list.push_over(key.map(Into::into), &[], setup) }
 }
 
 fn logged(conn: &Connection) -> Vec<i64> {

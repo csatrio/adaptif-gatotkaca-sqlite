@@ -245,7 +245,7 @@ impl<'a> GkSavepoint<'a> {
     fn start(
         db: &'a GkSqliteDb,
         depth: u32,
-        name: GkCompactStr,
+        name: String,
         nested: bool,
     ) -> Result<Self, GkSqliteError> {
         // A savepoint alone would take the write lock only when it first writes, and could be refused it then.

@@ -40,7 +40,7 @@ use std::{
 /// What a guard and the savepoints in it share: the session, and what dropped savepoints left to undo.
 pub(crate) struct GkAsyncSession {
     /// Savepoints whose guards were dropped unended, innermost first: undone ahead of the session's next message.
-    unwind: Vec<GkCompactStr>,
+    unwind: Vec<String>,
     db: GkArc<GkSqliteDb>,
     id: u64,
 }
@@ -113,7 +113,7 @@ impl GkAsyncSession {
     }
 
     /// Releases a guard's savepoint; the writer undoes it if it cannot be released.
-    fn guard_release(&mut self, name: GkCompactStr) -> GkSqliteFuture<()> {
+    fn guard_release(&mut self, name: String) -> GkSqliteFuture<()> {
         self.send_unwind();
         let session_id = self.id;
         GkSqliteFuture::from_writer(self.db.writer.submit(|reply| {
@@ -318,7 +318,7 @@ impl<'a> GkAsyncSavepoint<'a> {
     /// leaves the savepoint, which may have opened, to be undone.
     fn open(
         session: &'a mut GkAsyncSession,
-        name: GkCompactStr,
+        name: String,
         depth: u32,
     ) -> impl Future<Output = io::Result<Self>> + Send + 'a {
         let opened = session.savepoint(GkSavepointAction::Savepoint(name.clone()));
@@ -370,7 +370,7 @@ impl<'a> GkAsyncSavepointGuard for GkAsyncSavepoint<'a> {
 
     fn commit(mut self) -> GkSqliteFuture<()> {
         self.done = true;
-        let name = self.name.clone();
+        let name = std::mem::take(&mut self.name);
         self.session.guard_release(name)
     }
 
@@ -395,7 +395,7 @@ impl Drop for GkAsyncSavepoint<'_> {
         // Sends nothing: the session's next message carries the name.
         if !self.done {
             // A savepoint inside it was dropped before it (it borrowed this one), so the innermost comes first.
-            self.session.unwind.push(self.name.clone());
+            self.session.unwind.push(std::mem::take(&mut self.name));
         }
     }
 }

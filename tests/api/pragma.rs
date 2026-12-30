@@ -2,7 +2,6 @@
 // Import Definition
 // ============================================================================
 
-use adaptif_gatotkaca_sqlite::GkCompactStr;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
@@ -28,7 +27,7 @@ fn fresh() -> (TempDir, String, Connection) {
     (dir, path, conn)
 }
 
-fn name(s: &str) -> GkCompactStr {
+fn name(s: &str) -> String {
     s.to_owned()
 }
 

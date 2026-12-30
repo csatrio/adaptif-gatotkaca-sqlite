@@ -274,7 +274,9 @@ impl GkParamList for GkSqliteParams {
         Self::default()
     }
 
-    fn named<N: Into<GkCompactStr>>(pairs: impl IntoIterator<Item = (N, GkSqliteValue)>) -> Self {
+    fn named<N: Into<Cow<'static, str>>>(
+        pairs: impl IntoIterator<Item = (N, GkSqliteValue)>,
+    ) -> Self {
         let mut values = Vec::new();
         let mut names = Vec::new();
         for (name, value) in pairs {
@@ -303,13 +305,13 @@ impl GkParamList for GkSqliteParams {
     }
 
     fn try_named<const N: usize>(
-        pairs: [(&str, rusqlite::Result<GkSqliteValue>); N],
+        pairs: [(&'static str, rusqlite::Result<GkSqliteValue>); N],
     ) -> rusqlite::Result<Self> {
         let mut values = Vec::with_capacity(N);
         let mut names = Vec::with_capacity(N);
         for (name, value) in pairs {
             values.push(value?);
-            names.push(name.to_owned());
+            names.push(name.into());
         }
         Ok(Self(values, names.into_boxed_slice()))
     }

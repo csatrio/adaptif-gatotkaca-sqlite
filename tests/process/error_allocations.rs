@@ -2,7 +2,9 @@
 //! in the allocator of the process (each thread for itself).
 
 use adaptif_gatotkaca_sqlite::contracts::*;
-use adaptif_gatotkaca_sqlite::{GkSqliteDb, GkSqliteError, GkSqliteErrorCode, rusqlite};
+use adaptif_gatotkaca_sqlite::{
+    GkSqliteDb, GkSqliteError, GkSqliteErrorCode, gk_named_params, rusqlite,
+};
 use rusqlite::Connection;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -145,4 +147,12 @@ fn a_panicking_closure_tells_its_message() {
         assert_eq!(told.error_code(), GkSqliteErrorCode::PANIC_TRANSACTION_BODY);
         assert!(told.to_string().ends_with(text), "{told}");
     }
+}
+
+/// The names are constants, held as they are: only the two lists are allocated.
+#[test]
+fn a_named_parameter_costs_no_copy_of_its_name() {
+    let (params, made) = counted(|| gk_named_params! { ":first": 1, ":second": 2 });
+    assert_eq!(params.unwrap().as_slice(), [1.into(), 2.into()]);
+    assert_eq!(made, 2);
 }
