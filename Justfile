@@ -50,7 +50,7 @@ check-contracts:
 check-no-tests:
     ! grep -rnE '#!?\[(test\]|cfg(_attr)?\(.*\btest\b)' src --include='*.rs'
 
-# No import cycle in `src/`, and every helper in `src/helpers/`. The check's own tests first.
+# No import cycle in `src/`, every helper in `src/helpers/`, and no code in a `lib.rs` or `mod.rs`. The check's own tests first.
 check-modules:
     scripts/test_check_modules.py 2>&1 | tail -n 1
     scripts/check_modules.py

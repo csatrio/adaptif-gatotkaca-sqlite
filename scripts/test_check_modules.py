@@ -18,7 +18,8 @@ CLEAN = {
     "helpers/mod.rs": "pub mod text;\npub mod scan;\n",
     "helpers/text.rs": "pub fn join(text: &str) {}\n",
     "helpers/scan.rs": "use crate::helpers::text::join;\npub fn scan(text: &str) { join(text) }\n",
-    "contracts/mod.rs": "use crate::a::A;\npub trait Keeps { fn a(&self) -> A; }\n",
+    "contracts/mod.rs": "mod keeps;\npub use keeps::*;\n",
+    "contracts/keeps.rs": "use crate::a::A;\npub trait Keeps { fn a(&self) -> A; }\n",
 }
 
 
@@ -97,7 +98,7 @@ class Check(unittest.TestCase):
     def test_contracts_do_not_import_helpers(self):
         self.check(
             "contracts/ imports helpers/",
-            contracts__mod='pub trait Keeps { fn a(&self) { crate::helpers::text::join("") } }\n',
+            contracts__keeps='pub trait Keeps { fn a(&self) { crate::helpers::text::join("") } }\n',
         )
 
     def test_a_helper_elsewhere_is_found_with_those_it_calls(self):
@@ -118,6 +119,25 @@ class Check(unittest.TestCase):
         self.check(
             part__b='//! crate::a::A\nstruct B;\nconst S: &str = "crate::a::A";\n'
             "#[cfg(test)]\nmod tests {\n    use crate::a::A;\n    fn helper() {}\n}\n"
+        )
+
+    def test_code_in_a_root_or_a_folders_own_file_is_found(self):
+        for code in (
+            "fn f() {}",
+            "static N: u8 = 0;",
+            "impl B {}",
+            "mod inner { use std::fmt; }",
+            "make!(B);",
+            "pub(crate) const N: u8 = 0;",
+        ):
+            with self.subTest(code):
+                self.check("part/mod.rs:3: code in a mod.rs", part__mod="pub mod a;\npub mod b;\n" + code + "\n")
+                self.check("lib.rs:7: code in a lib.rs", lib=CLEAN["lib.rs"] + code + "\n")
+
+    def test_declarations_with_attributes_and_comments_are_no_code(self):
+        self.check(
+            part__mod="//! fn f() {}\n#![deny(missing_docs)]\n/* static */\n#[cfg(any(feature = \"a]\", unix))]\n"
+            "pub(crate) mod a;\n#[path = \"b.rs\"]\npub mod b;\nuse std::{\n    fmt,\n    io::{self, Read},\n};\n"
         )
 
     def test_a_path_it_cannot_resolve_is_an_error(self):

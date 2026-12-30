@@ -102,7 +102,7 @@ ambiguity changes the implementation.
   dev-dependency carries a comment saying what std cannot do.
 - `docs/`: see "Documents".
 - `scripts/`: `standalone-check.sh` (below), `format_hook.sh`, behind `just format-file`, and `check_modules.py`, which
-  finds import cycles, helpers outside `src/helpers/` and shared types outside `src/contracts/` (`just check-modules`, part of `just check`; it needs `python3`).
+  finds import cycles, helpers outside `src/helpers/`, shared types outside `src/contracts/` and code in a `lib.rs` or `mod.rs` (`just check-modules`, part of `just check`; it needs `python3`).
 - `temporary_planning/`: work plans, untracked by git.
 
 ## Gate and commands
@@ -148,6 +148,10 @@ Those of the library alone are in `src/AGENTS.md`, those of the tests in `tests/
   reordered in the same change. This applies to the crate, its tests and its benches. The exceptions: a type whose
   layout is fixed by attribute, such as a `#[repr(transparent)]` newtype, and `GkScratch` in `tests/parity/connection.rs`,
   whose fields are in drop order so that the database closes before its directory is removed.
+
+- No code in a `lib.rs`, `main.rs` or `mod.rs`, in the crate or its tests (owner): only `mod name;`, `use`, `pub use`,
+  attributes and comments. Code goes in the file of its subject, and a helper in `src/helpers/` (in `tests/fixtures/` for
+  the tests). `just check-modules` fails on anything else.
 
 ## Lint and format
 

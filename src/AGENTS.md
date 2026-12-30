@@ -5,7 +5,7 @@ library's own rules. Its architecture is `DESIGN.md`: read it before changing th
 
 ## Layout
 
-`lib.rs` is the crate root: `GkSqliteDb`, how it opens, and every public path. A folder is a category and a private
+`lib.rs` is the crate root: the modules and every public path, and no code. A folder is a category and a private
 module; `lib.rs` imports what is in it, so that inside the crate a module's path is `crate::writer`, not
 `crate::writing::writer`. The one public module is `contracts`, which `lib.rs` re-exports whole at the root: users have no
 other path. A new file goes in the folder of its subject, with a line in that folder's `mod.rs` and one in `lib.rs`, both
@@ -17,6 +17,9 @@ it before adding a type, a trait or a public method. The folders below hold the 
 
 `api/`: the methods of `GkSqliteDb`, by kind.
 
+- `database.rs`: how a database opens and closes, its owners (`counted`), its `Drop`, and `GkWriterControl`.
+- `dispatch.rs`: where a call runs: this thread's reader (`with_reader`) or the writer, and how a statement is classified
+  for a database (the SQL itself is read in `sql/router.rs`).
 - `sync_api.rs`: the synchronous methods of `GkSqliteDb`.
 - `async_api.rs`: `GkSqliteFuture`, `read`, the `*_async` methods and the `*_on` methods (reads through a pool).
 - `async_transaction.rs`: `GkAsyncTransaction` and `GkAsyncSavepoint`, the async guards, and `GkBeginFuture`. A
@@ -73,6 +76,10 @@ At the root:
   check-no-tests`). The tests of private code are in `tests/unit/`, which compiles these sources and so reaches what is
   `pub(crate)`: make what it needs that, never `pub`. Examples in documentation stay, and run. `lib.rs` has no inner
   attribute and no `//!`, or `tests/unit_suite.rs` cannot take it in.
+- **No code in `lib.rs` or in a `mod.rs`** (the owner's decision). They hold `mod name;`, `use`, `pub use`, attributes and
+  comments: no function, type, `impl`, constant, static, macro call or inline module. Code goes in the file of its subject
+  in the folder it belongs to, a new one if none fits; a helper goes in `helpers/`. `check_modules.py` checks it, in
+  `just check`, for `tests/` too.
 - **No leaks, ever.** This is a hard rule: a change that adds one is not finished, whatever else it fixes. Memory,
   connections, file handles, slabs and thread-local entries that a database, thread or queue no longer needs are
   freed: when it drops, or at the latest at the next use of the crate by the thread that holds them. Nothing may grow

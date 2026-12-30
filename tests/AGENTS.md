@@ -11,7 +11,7 @@ each file covers: `README.md`, "Tests and benchmarks".
   the file of its subject, and a new file in its folder's `mod.rs`. All of it is one binary (`suite.rs`), but for
   `process/`, for a test that needs a process to itself, and `bench/`. Its `[features]` mirror the root manifest's.
 - `tests/fixtures/`: what tests share. A helper two files need goes there. Use `fixtures::shared()`, the engine loaded
-  once, for a test that only reads or writes to tables named after it; the head of the file says which tests need a
+  once, for a test that only reads or writes to tables named after it; the head of its `mod.rs` says which tests need a
   database of their own (`fixtures::open`, `open_with`). Take folders from `fixtures::tempdir()`, which is in memory. The
   tests run beside each other: none may count on being alone, and one that sets something of the process (a logger, a
   panic hook) must act only on its own threads.
@@ -20,6 +20,7 @@ each file covers: `README.md`, "Tests and benchmarks".
   path is `crate::queue::..`, not `adaptif_gatotkaca_sqlite::..`. Only what the public API cannot show is tested here;
   anything else goes in a category. What a test needs of the library is `pub(crate)` there; a field that `unsafe` code
   relies on stays private, and the test observes it from outside, as `unit/settings/setup.rs` counts what is freed.
+- A `mod.rs` only declares modules and re-exports, as in `src/`: code goes in a file beside it (`just check-modules`).
 - No test is in `src/` (`just check-no-tests`).
 
 ## Run

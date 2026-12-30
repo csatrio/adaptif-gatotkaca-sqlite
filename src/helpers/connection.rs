@@ -73,6 +73,13 @@ pub(crate) fn is_known_pragma(conn: &Connection, name: &str) -> bool {
     !matches!(found, Err(rusqlite::Error::QueryReturnedNoRows))
 }
 
+/// Whether `error` is SQLite's plain `SQLITE_ERROR`, which is what a table or column that is not there gives.
+#[inline]
+pub(crate) fn is_sql_error(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::SqliteFailure(failure, _)
+    if failure.extended_code.get() == rusqlite::ffi::SQLITE_ERROR)
+}
+
 /// Whether a `COMMIT` that left no transaction behind failed before it committed: the errors SQLite rolls back on. Any
 /// other may be a `wal_hook`'s, which runs after the commit.
 pub(crate) fn rolls_back(error: &rusqlite::Error) -> bool {

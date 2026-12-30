@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Who imports whom in `src/`: finds import cycles, helpers that are not in `src/helpers/`, and shared types that are not
-in `src/contracts/`.
+in `src/contracts/`; and code in a `lib.rs` or `mod.rs`.
 
     scripts/check_modules.py            check; exit 1 and say what is wrong
     scripts/check_modules.py --graph    print what each file imports, and check
     scripts/check_modules.py --src DIR  another crate's source folder
 
-Four rules (src/AGENTS.md, "Code rules"):
+Five rules (src/AGENTS.md, "Code rules"):
 
 1. No cycle: following imports from a file never leads back to it. A name counts as imported from the file that defines
    it, however many re-exports lie in between.
@@ -16,9 +16,10 @@ Four rules (src/AGENTS.md, "Code rules"):
    constants and other such functions, is one.
 4. Every type that crosses a boundary is in `contracts/`: one that is `pub`, and one of the crate's own that more than one
    part uses. A part is a folder of `src/`, or a file at its root. `KEPT` lists the exceptions.
+5. A `lib.rs`, `main.rs` or `mod.rs` holds no code: only `mod name;`, `use` and attributes. This one is for `tests/` too.
 
 `contracts/` declares traits over the crate's types and every type implements them, so the two name each other by nature.
-What `contracts/` imports is therefore left out of rule 1. Tests (`#[cfg(test)]`) are left out of all four. A call of a
+What `contracts/` imports is therefore left out of rule 1. Tests (`#[cfg(test)]`) are left out of the first four. A call of a
 method names no file, so it is not seen: only names and paths are. A path that cannot be resolved is an error, so that the
 check cannot pass by not understanding the code.
 """
@@ -37,6 +38,8 @@ BELOW = {(INTERFACE, BOTTOM), (INTERFACE, "constants")}
 # Types of the crate's own that parts share and that stay beside their code: `unsafe` code there relies on their fields,
 # which only stay private in the file that defines them (src/contracts/AGENTS.md).
 KEPT = {"GkSetupList", "GkSlotRegistry", "GkStackReply", "GkThreadSlot"}
+# The files that only declare modules and re-export.
+ROOTS = ("lib.rs", "main.rs", "mod.rs")
 # Where a name leads that another crate defines.
 OUTSIDE = (None, None)
 
@@ -49,6 +52,8 @@ ITEM = re.compile(
 SQL_WORDS = re.compile(rf"\bsql_words!\(\s*(?:pub(?:\([a-z]+\))?\s+)?({IDENT})\s*=")
 USE = re.compile(r"(?<![\w$])use\s+([^;]+);")
 TYPE = re.compile(rf"^[ \t]*(?:(pub)(\([a-z ]+\))?\s+)?(?:struct|enum|union|type)\s+({IDENT})", re.MULTILINE)
+ATTRIBUTE = re.compile(r"#!?\[(?:[^\[\]]|\[[^\[\]]*\])*\]")
+DECLARATION = re.compile(rf"(?<!\w)(?:pub(?:\s*\([^)]*\))?\s+)?(?:mod\s+{IDENT}|use\s[^;]+);")
 TOP_ITEM = re.compile(
     rf"^(?:pub(?:\([a-z ]+\))?\s+)?(?:(?:const|async|unsafe)\s+(?=fn|unsafe))*(fn|const)\s+({IDENT})", re.MULTILINE
 )
@@ -314,6 +319,16 @@ def stray_helpers(crate):
                 yield module, line, name
 
 
+def stray_code(file):
+    """The line of the first thing in a `lib.rs`, `main.rs` or `mod.rs` that is not `mod name;`, `use` or an attribute;
+    `None` when there is none."""
+    code = strip_text(file.read_text(encoding="utf-8"))
+    code = ATTRIBUTE.sub(lambda m: blank(m.group(0)), code)
+    code = DECLARATION.sub(lambda m: blank(m.group(0)), code)
+    found = re.search(r"\S", code)
+    return found and code.count("\n", 0, found.start()) + 1
+
+
 def part(module):
     """The folder of `src/` a file is in, or the file itself when it is at the root."""
     return module.path[:1]
@@ -403,11 +418,26 @@ def main():
         else:
             problems.append(f"src/{module.rel}:{line}: `{name}` {why}: move it to {INTERFACE}/")
 
+    folders = [options.src]
+    if options.src == parser.get_default("src"):
+        folders.append(options.src.parent / "tests")
+    for folder in folders:
+        for file in sorted(f for f in folder.rglob("*.rs") if f.name in ROOTS):
+            if line := stray_code(file):
+                name = file.relative_to(folder).as_posix()
+                problems.append(
+                    f"{folder.name}/{name}:{line}: code in a {file.name}, which only declares modules and re-exports: "
+                    f"move it to the file of its subject, or to {BOTTOM}/"
+                )
+
     for problem in problems:
         print(problem, file=sys.stderr)
     if problems:
         sys.exit(f"check_modules: {len(problems)} problem(s)")
-    print(f"check_modules: {len(graph)} files, no cycle, every helper in {BOTTOM}/, every shared type in {INTERFACE}/")
+    print(
+        f"check_modules: {len(graph)} files, no cycle, every helper in {BOTTOM}/, every shared type in {INTERFACE}/, "
+        "no code in lib.rs and mod.rs"
+    )
 
 
 if __name__ == "__main__":

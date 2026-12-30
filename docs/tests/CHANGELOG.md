@@ -4,6 +4,10 @@ What the test crate changed, newest first; and the decisions it retired. Release
 
 ## Changes
 
+### 2026-12-31
+- Changed: the code of `fixtures/mod.rs` is in `folder.rs`, `databases.rs`, `engine.rs` and `waits.rs`; the names tests use
+  are the same. `just check-modules` refuses code in a `mod.rs`.
+
 ### 2026-12-30
 - Changed: the 37 tests in the library's files moved here: 34 to `unit/`, and to `writer/faults.rs`, `pool/pooled_reads.rs` and
   `api/surface.rs` the three that need only the public API. Those that looked at private fields count owners and what is
