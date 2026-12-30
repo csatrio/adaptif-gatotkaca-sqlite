@@ -2350,10 +2350,7 @@ fn run_writer_loop(
     flags.set_busy_timeout(options.busy_timeout);
     let conn = match open_writer_connection(path, &options) {
         // BRANCH: Successfully opened write connection
-        Ok(c) => {
-            ready_tx.send(Ok(c.get_interrupt_handle()));
-            c
-        }
+        Ok(c) => c,
         // BRANCH: Failed to open writer connection
         Err(e) => {
             ready_tx.send(Err(e));
@@ -2361,6 +2358,7 @@ fn run_writer_loop(
         }
     };
 
+    let interrupt = conn.get_interrupt_handle();
     // A shutdown was asked for: stop once nothing is queued.
     let mut closing = false;
     // A message taken from the queue to see whether a write is alone, and not yet run.
@@ -2397,6 +2395,8 @@ fn run_writer_loop(
     // `on_connection_open` may have given the writer alone a temporary table or an attached database.
     writer.look_for_private_schema();
     writer.read_journal_mode();
+    // Only now: a read that `open` lets through before the flags are set would ask a reader for what only the writer has.
+    ready_tx.send(Ok(interrupt));
     let closer = GkSeatCloser {
         seat,
         held: Cell::new(true),

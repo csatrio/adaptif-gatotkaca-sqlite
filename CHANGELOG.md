@@ -38,6 +38,7 @@
 - The sources are in `src/`, in a folder for each part.
 
 ### Fixed
+- A read right after `open` could fail with `no such table` when `on_connection_open` had given the writer a temporary table or an attached database: `open` returned before the writer had noted it.
 - A write from a thread-local destructor, after a `BEGIN` there that was answered with an error, was refused with `TRANSACTION_ABORTED` when other threads kept the writer busy. It runs, as it did when they did not.
 - A panic in a caller's wait for a `transaction` or `writer_connection` closure ended the process. It unwinds like any other, once the writer is done with the closure.
 - If the writer's state were ever missing when the writer thread takes it back, the thread panicked and died. It stops without a panic, and callers are told `WRITER_DEAD`.
