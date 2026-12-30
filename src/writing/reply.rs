@@ -322,7 +322,6 @@ macro_rules! pooled_replies {
 
 pooled_replies!(
     Result<GkSqliteWriteOutcome, GkSqliteError>,
-    Result<Vec<GkSqliteRowRecord>, GkSqliteError>,
     Result<GkSqliteRows, GkSqliteError>,
     Result<u64, GkSqliteError>,
     Result<(), GkSqliteError>,

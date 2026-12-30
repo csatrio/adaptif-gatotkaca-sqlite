@@ -73,6 +73,13 @@ macro_rules! fallible_integer_values {
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
             }
         }
+
+        impl GkParam for $int {
+            #[inline]
+            fn into_value(self) -> rusqlite::Result<GkSqliteValue> {
+                GkSqliteValue::try_from(self)
+            }
+        }
     )+};
 }
 
@@ -399,20 +406,6 @@ impl GkParam for ValueRef<'_> {
         Ok(GkSqliteValue::column_result(self)?)
     }
 }
-
-/// The integers that may not fit in SQLite's `i64`.
-macro_rules! fallible_params {
-    ($($ty:ty),+) => {$(
-        impl GkParam for $ty {
-            #[inline]
-            fn into_value(self) -> rusqlite::Result<GkSqliteValue> {
-                GkSqliteValue::try_from(self)
-            }
-        }
-    )+};
-}
-
-fallible_params!(u64, usize);
 
 /// The non-zero integers, as the integers they hold.
 macro_rules! non_zero_params {

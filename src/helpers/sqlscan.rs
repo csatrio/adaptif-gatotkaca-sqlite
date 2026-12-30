@@ -166,8 +166,8 @@ pub(crate) struct GkSqlWords {
 
 /// Defines a [`GkSqlWords`]: `sql_words!(NAME = ["word", ...]);`, the words in lowercase.
 macro_rules! sql_words {
-    ($vis:vis $name:ident = [$($word:expr),+ $(,)?]) => {
-        $vis static $name: $crate::helpers::sqlscan::GkSqlWords = {
+    ($name:ident = [$($word:expr),+ $(,)?]) => {
+        static $name: $crate::helpers::sqlscan::GkSqlWords = {
             const WORDS: &[&str] = &[$($word),+];
             ::std::thread_local! {
                 static FINDERS: Box<[$crate::helpers::memchr::memmem::Finder<'static>]> = $crate::helpers::sqlscan::finders(WORDS);
