@@ -24,6 +24,21 @@ pub(crate) fn has_schema(conn: &Connection, schema: &str) -> bool {
     schemas(conn).any(|name| name.eq_ignore_ascii_case(schema))
 }
 
+/// The pages of database `schema`.
+#[cfg(feature = "serialize")]
+pub(crate) fn serialized(conn: &mut Connection, schema: &str) -> rusqlite::Result<Vec<u8>> {
+    let count = schema_sql(
+        constants::PRAGMA_PREFIX,
+        schema,
+        constants::PAGE_COUNT_SUFFIX,
+    );
+    // BRANCH: a database nothing was written to has no page, which SQLite reports as out of memory
+    if conn.query_row(&count, [], |row| row.get::<_, i64>(0))? == 0 {
+        return Ok(Vec::new());
+    }
+    Ok(conn.serialize(schema)?.to_vec())
+}
+
 /// Brings a reader's copy of the schema of `schema` (of every database it has, for `None`) up to date. SQLite's
 /// metadata lookups answer from that copy without checking it, and a reader's may predate the writer's last `CREATE`;
 /// running a statement checks it, and reloads it when it is stale.

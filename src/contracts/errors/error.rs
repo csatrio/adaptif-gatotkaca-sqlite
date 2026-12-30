@@ -306,12 +306,26 @@ impl GkSqliteError {
         GkSqliteErrorCode::INVALID_INPUT.because(GkErrorCause::Text(why))
     }
 
+    /// An error in SQLite's own form, for an answer the crate gives in its place: its code, and its message or `None` for
+    /// the text SQLite has for the code.
+    pub(crate) fn sqlite(code: i32, message: Option<String>) -> Self {
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), message).into()
+    }
+
+    /// SQLite's own answer about a savepoint it does not have.
+    pub(crate) fn no_savepoint(name: &str) -> Self {
+        Self::sqlite(
+            rusqlite::ffi::SQLITE_ERROR,
+            Some([NO_SUCH_SAVEPOINT_PREFIX, name].concat()),
+        )
+    }
+
     /// Whether this is [`invalid`](Self::invalid) for the reason `why`.
     pub(crate) fn is_invalid(&self, why: &str) -> bool {
         matches!(fault_of(&self.0), Some(GkFault { cause: GkErrorCause::Text(text), .. }) if *text == why)
     }
 
-    /// Whether this is SQLite's answer about a savepoint it does not have.
+    /// Whether this is [`no_savepoint`](Self::no_savepoint), or SQLite's own.
     pub(crate) fn is_no_savepoint(&self) -> bool {
         matches!(self.sqlite_error(), Some(rusqlite::Error::SqliteFailure(_, Some(message)))
             if message.starts_with(NO_SUCH_SAVEPOINT_PREFIX))

@@ -323,7 +323,7 @@ impl<'a> GkSavepoint<'a> {
         if self.outer && self.db.lost_transaction_is_known() {
             return GkSqliteErrorCode::TRANSACTION_ABORTED.error();
         }
-        no_savepoint(&self.name)
+        GkSqliteError::no_savepoint(&self.name)
     }
 
     /// As [`GkTransaction::may_commit`].
@@ -360,15 +360,15 @@ impl<'a> GkSavepoint<'a> {
     }
 }
 
-impl<'a> GkStatements for GkSavepoint<'a> {
+impl GkStatements for GkSavepoint<'_> {
     guard_statements!();
 }
 
-impl<'a> GkGuard for GkSavepoint<'a> {
+impl GkGuard for GkSavepoint<'_> {
     guard_ends!();
 }
 
-impl<'a> GkSavepointGuard for GkSavepoint<'a> {
+impl GkSavepointGuard for GkSavepoint<'_> {
     fn name(&self) -> &str {
         &self.name
     }
@@ -395,12 +395,12 @@ impl Drop for GkSavepoint<'_> {
                 self.db,
                 GkSqliteErrorCode::SAVEPOINT_NOT_ENDED,
                 || match self.end() {
-                    // BRANCH: undone as it was to be, only the savepoint could not be released
-                    Err(_) if self.done && self.drop_behavior != DropBehavior::Commit => Ok(()),
-                    // BRANCH: undone already, with its transaction, as it was to be
+                    // BRANCH: undone as it was to be: only the savepoint could not be released (`done`), or it went
+                    // with its transaction
                     Err(e)
-                        if e.error_code() == GkSqliteErrorCode::TRANSACTION_ABORTED
-                            && self.drop_behavior != DropBehavior::Commit =>
+                        if self.drop_behavior != DropBehavior::Commit
+                            && (self.done
+                                || e.error_code() == GkSqliteErrorCode::TRANSACTION_ABORTED) =>
                     {
                         Ok(())
                     }
@@ -421,14 +421,6 @@ fn never_commit_after<T>(
         *drop_behavior = DropBehavior::Rollback;
     }
     result
-}
-
-/// SQLite's own answer about a savepoint it does not have.
-fn no_savepoint(name: &str) -> GkSqliteError {
-    GkSqliteError::from(rusqlite::Error::SqliteFailure(
-        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-        Some([error::NO_SUCH_SAVEPOINT_PREFIX, name].concat()),
-    ))
 }
 
 // ============================================================================

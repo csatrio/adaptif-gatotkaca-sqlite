@@ -132,8 +132,10 @@ impl GkBackgroundErrors {
             to,
         };
         // At most one of each: they are kept however many others there are.
-        let last_word =
-            code == GkSqliteErrorCode::WRITER_DIED || code == GkSqliteErrorCode::WRITER_STATE_GONE;
+        let last_word = matches!(
+            code,
+            GkSqliteErrorCode::WRITER_DIED | GkSqliteErrorCode::WRITER_STATE_GONE
+        );
         let refused = self.reports.with(|reports| {
             if reports.len() >= MAX_REPORTS && !last_word {
                 return Some(report);
@@ -163,8 +165,11 @@ impl GkBackgroundErrors {
     pub(crate) fn unheard(&self) -> Option<GkSqliteError> {
         self.take_first(|report| {
             report.to != TO_NOBODY
-                || report.error.error_code() == GkSqliteErrorCode::TRANSACTION_ABANDONED
-                || report.error.error_code() == GkSqliteErrorCode::TRANSACTION_LOST_UNTOLD
+                || matches!(
+                    report.error.error_code(),
+                    GkSqliteErrorCode::TRANSACTION_ABANDONED
+                        | GkSqliteErrorCode::TRANSACTION_LOST_UNTOLD
+                )
         })
     }
 

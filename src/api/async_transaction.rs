@@ -152,7 +152,7 @@ macro_rules! async_statements {
             params: impl GkParams,
         ) -> GkSqliteFuture<GkSqliteWriteOutcome> {
             let params = statement_args!(params);
-            self.session().execute(GkSqliteWriteCommand::Execute {
+            self.session.execute(GkSqliteWriteCommand::Execute {
                 sql: sql.into(),
                 params,
             })
@@ -162,7 +162,7 @@ macro_rules! async_statements {
             &mut self,
             sql: impl Into<GkSqlText>,
         ) -> GkSqliteFuture<GkSqliteWriteOutcome> {
-            self.session()
+            self.session
                 .execute(GkSqliteWriteCommand::ExecuteBatch { sql: sql.into() })
         }
 
@@ -180,7 +180,7 @@ macro_rules! async_statements {
             params: impl GkParams,
         ) -> GkSqliteFuture<Vec<GkSqliteRowRecord>> {
             let params = statement_args!(params);
-            self.session().query(GkSqliteReadCommand::QueryAll {
+            self.session.query(GkSqliteReadCommand::QueryAll {
                 sql: sql.into(),
                 params,
             })
@@ -230,7 +230,7 @@ macro_rules! async_guard {
             Self: 'guard;
 
         fn session_id(&self) -> u64 {
-            self.session_ref().id
+            self.session.id
         }
 
         fn savepoint(
@@ -242,7 +242,7 @@ macro_rules! async_guard {
                 GkDecimal::from(depth).as_str(),
             ]
             .concat();
-            GkAsyncSavepoint::open(self.session(), name, depth)
+            GkAsyncSavepoint::open(&mut self.session, name, depth)
         }
 
         fn savepoint_with_name(
@@ -250,7 +250,7 @@ macro_rules! async_guard {
             name: &str,
         ) -> impl Future<Output = io::Result<GkAsyncSavepoint<'_>>> + Send + '_ {
             let depth = self.depth + 1;
-            GkAsyncSavepoint::open(self.session(), name.into(), depth)
+            GkAsyncSavepoint::open(&mut self.session, name.into(), depth)
         }
     };
 }
@@ -258,16 +258,6 @@ macro_rules! async_guard {
 // ============================================================================
 // Transaction Definition
 // ============================================================================
-
-impl GkAsyncTransaction {
-    fn session(&mut self) -> &mut GkAsyncSession {
-        &mut self.session
-    }
-
-    fn session_ref(&self) -> &GkAsyncSession {
-        &self.session
-    }
-}
 
 impl GkAsyncTransactionGuard for GkAsyncTransaction {
     fn commit(mut self) -> GkSqliteFuture<GkSqliteWriteOutcome> {
@@ -345,25 +335,17 @@ impl<'a> GkAsyncSavepoint<'a> {
     fn never_opened(&mut self) {
         self.done = true;
     }
-
-    fn session(&mut self) -> &mut GkAsyncSession {
-        self.session
-    }
-
-    fn session_ref(&self) -> &GkAsyncSession {
-        self.session
-    }
 }
 
-impl<'a> GkAsyncStatements for GkAsyncSavepoint<'a> {
+impl GkAsyncStatements for GkAsyncSavepoint<'_> {
     async_statements!();
 }
 
-impl<'a> GkAsyncGuard for GkAsyncSavepoint<'a> {
+impl GkAsyncGuard for GkAsyncSavepoint<'_> {
     async_guard!();
 }
 
-impl<'a> GkAsyncSavepointGuard for GkAsyncSavepoint<'a> {
+impl GkAsyncSavepointGuard for GkAsyncSavepoint<'_> {
     fn name(&self) -> &str {
         &self.name
     }
@@ -515,9 +497,7 @@ impl Future for GkBeginFuture {
             }
             // `Unsent` was replaced above.
             GkBeginState::Done | GkBeginState::Unsent(_) => {
-                return Poll::Ready(Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN
-                    .error()
-                    .into()));
+                return Poll::Ready(Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.into()));
             }
         };
         // Answered: from here the transaction, if any, is the guard's to end, not this future's.

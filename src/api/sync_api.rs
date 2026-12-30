@@ -30,22 +30,15 @@ impl GkSqliteDb {
     fn execute_unclassified(
         &self,
         sql: &str,
-        params: crate::GkSqliteParams,
+        params: GkSqliteParams,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteError> {
-        self.refuse_in_callback_without_wal()?;
-        let caller = self.caller();
-        let cmd = GkSqliteReadCommand::QueryAll {
-            sql: GkSqlText::from_copy(sql),
-            params,
-        };
-        let GkSqliteRows { write, records } = self
-            .writer
-            .call(|reply| GkSqliteMsg::ReadFallback { caller, cmd, reply })?;
+        let GkSqliteRows { write, records } =
+            self.query_on_writer(GkSqliteReadCommand::QueryAll {
+                sql: GkSqlText::from_copy(sql),
+                params,
+            })?;
         match write {
-            Some(write) => {
-                self.note_write(&write);
-                Ok(write)
-            }
+            Some(write) => Ok(write),
             None if records.is_empty() => Ok(self.read_only_outcome()),
             None => Err(GkSqliteError::from(rusqlite::Error::ExecuteReturnedResults)),
         }
@@ -86,19 +79,16 @@ impl GkSqliteDb {
 
     /// Runs a statement on the writer and returns its rows. When it wrote (`INSERT ... RETURNING`), the write counts
     /// for `last_insert_rowid` and `changes`, as an `execute` of it would.
-    fn query_on_writer(
-        &self,
-        cmd: GkSqliteReadCommand,
-    ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteError> {
+    fn query_on_writer(&self, cmd: GkSqliteReadCommand) -> Result<GkSqliteRows, GkSqliteError> {
         self.refuse_in_callback_without_wal()?;
         let caller = self.caller();
-        let GkSqliteRows { write, records } = self
+        let rows = self
             .writer
             .call(|reply| GkSqliteMsg::ReadFallback { caller, cmd, reply })?;
-        if let Some(write) = write {
-            self.note_write(&write);
+        if let Some(write) = &rows.write {
+            self.note_write(write);
         }
-        Ok(records)
+        Ok(rows)
     }
 
     /// Runs `f` over the first row the writer returned.
@@ -186,10 +176,8 @@ impl GkSqliteDb {
         let for_writer = self.in_transaction()
             || is_explicit_transaction_sql(sql)
             || router::batch_belongs_to_writer(sql);
-        if for_writer {
-            self.make_way_for(sql);
-        }
         let classified = if for_writer {
+            self.make_way_for(sql);
             Some(false)
         } else {
             self.classify_batch(sql)?
@@ -250,7 +238,7 @@ impl GkStatements for GkSqliteDb {
                 sql: GkSqlText::from_copy(sql),
                 params,
             };
-            let records = self.query_on_writer(cmd)?;
+            let records = self.query_on_writer(cmd)?.records;
             return Ok(Self::map_first_record(records, f)?);
         }
 
@@ -271,7 +259,7 @@ impl GkStatements for GkSqliteDb {
                 sql: GkSqlText::from_copy(sql),
                 params,
             };
-            let records = self.query_on_writer(cmd)?;
+            let records = self.query_on_writer(cmd)?.records;
             return Ok(Self::map_records(records, f)?);
         }
 
@@ -284,19 +272,19 @@ impl GkStatements for GkSqliteDb {
         params: impl GkParams,
     ) -> io::Result<Vec<GkSqliteRowRecord>> {
         self.tell_owed()?;
-        let params_val = params.into_params().map_err(GkSqliteError::from)?;
+        let params = params.into_params().map_err(GkSqliteError::from)?;
 
         // BRANCH: Write statement returning data (e.g. INSERT RETURNING) routes to writer
         if !self.classify_statement(sql)? {
             let cmd = GkSqliteReadCommand::QueryAll {
                 sql: GkSqlText::from_copy(sql),
-                params: params_val,
+                params,
             };
-            return Ok(self.query_on_writer(cmd)?);
+            return Ok(self.query_on_writer(cmd)?.records);
         }
 
         // BRANCH: Execute directly on thread-local reader connection
-        Ok(self.with_reader(|conn| records_from_conn(conn, sql, &params_val))?)
+        Ok(self.with_reader(|conn| records_from_conn(conn, sql, &params))?)
     }
 
     fn query_one<T, P, F>(&self, sql: &str, params: P, f: F) -> io::Result<T>

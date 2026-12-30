@@ -17,6 +17,8 @@ use crate::contracts::*;
 use crate::error;
 #[cfg(any(feature = "backup", feature = "blob", feature = "serialize"))]
 use crate::helpers::connection::has_schema;
+#[cfg(feature = "serialize")]
+use crate::helpers::connection::serialized;
 #[cfg(feature = "collation")]
 use crate::helpers::sql::collation_key;
 #[cfg(any(feature = "backup", feature = "serialize"))]
@@ -25,7 +27,10 @@ use crate::helpers::sql::schema_sql;
 use crate::helpers::sql::{function_key, function_keys};
 use crate::helpers::{blocking::refuse_if_blocking_forbidden, connection::refresh_schema};
 use crate::{
-    config::check_busy_timeout, helpers::sqlscan::push_identifier, reader, reply::GkStackSlot,
+    config::check_busy_timeout,
+    helpers::sqlscan::{is_plain_identifier, push_identifier},
+    reader,
+    reply::GkStackSlot,
 };
 use adaptif_gatotkaca_arc::GkArc;
 use rusqlite::{Connection, InterruptHandle, Row, config::DbConfig};
@@ -34,7 +39,7 @@ use std::io;
 use std::time::Duration;
 
 /// Applies a memory budget's pragmas to a reader, as a registration does: rusqlite's error, for the reader's next use.
-fn apply_memory(pragmas: &crate::GkSqlitePragmas, conn: &Connection) -> rusqlite::Result<()> {
+fn apply_memory(pragmas: &GkSqlitePragmas, conn: &Connection) -> rusqlite::Result<()> {
     if let Some(mmap) = pragmas.mmap_size {
         conn.pragma_update(None, constants::MMAP_SIZE, mmap)?;
     }
@@ -169,22 +174,19 @@ impl GkConnectionAccess for GkSqliteDb {
 // Pragmas Definition
 // ============================================================================
 
-/// `PRAGMA schema.name`, then ` = value` or `(value)` when there is one.
+/// `PRAGMA schema.name`, then ` = value` (`true`) or `(value)` when there is one.
 fn pragma_sql(
     schema: Option<&str>,
     name: &str,
-    value: Option<(crate::GkSqliteValue, bool)>,
+    value: Option<(GkSqliteValue, bool)>,
 ) -> Result<String, GkSqliteError> {
     // BRANCH: not a name, as rusqlite refuses it: quoted, SQLite would take it for a pragma it does not know, and
     // do nothing without a word (`table_info(t)` given as the name, a name with a blank in it)
-    let is_name = !name.is_empty()
-        && !name.starts_with(|c: char| c.is_ascii_digit())
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if !is_name {
-        return Err(GkSqliteError::from(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISUSE),
+    if !is_plain_identifier(name) {
+        return Err(GkSqliteError::sqlite(
+            rusqlite::ffi::SQLITE_MISUSE,
             Some([error::INVALID_PRAGMA_PREFIX, name, constants::DOUBLE_QUOTE].concat()),
-        )));
+        ));
     }
     let mut sql = String::with_capacity(32 + name.len());
     sql.push_str(constants::PRAGMA_PREFIX);
@@ -192,26 +194,25 @@ fn pragma_sql(
         push_identifier(&mut sql, schema);
         sql.push('.');
     }
-    push_identifier(&mut sql, name);
+    sql.push_str(name);
     if let Some((value, assign)) = value {
-        sql.push_str(if assign {
-            constants::SPACED_EQUALS
+        let (before, after) = if assign {
+            (constants::SPACED_EQUALS, "")
         } else {
-            constants::OPEN_PAREN
-        });
+            (constants::OPEN_PAREN, constants::CLOSE_PAREN)
+        };
+        sql.push_str(before);
         value
             .push_literal(&mut sql)
             .map_err(GkSqliteError::invalid)?;
-        if !assign {
-            sql.push(')');
-        }
+        sql.push_str(after);
     }
     Ok(sql)
 }
 
 /// The journal mode SQLite names `name`, any case.
-fn journal_mode_named(name: &str) -> Option<crate::GkJournalMode> {
-    use crate::GkJournalMode as Mode;
+fn journal_mode_named(name: &str) -> Option<GkJournalMode> {
+    use GkJournalMode as Mode;
     [
         Mode::Wal,
         Mode::Delete,
@@ -266,9 +267,7 @@ impl GkPragmaStatements for GkSqliteDb {
     ) -> io::Result<()> {
         let value = value.into_value().map_err(GkSqliteError::from)?;
         let requested = match &value {
-            crate::GkSqliteValue::Text(mode)
-                if name.eq_ignore_ascii_case(constants::JOURNAL_MODE) =>
-            {
+            GkSqliteValue::Text(mode) if name.eq_ignore_ascii_case(constants::JOURNAL_MODE) => {
                 journal_mode_named(mode)
             }
             _ => None,
@@ -280,7 +279,7 @@ impl GkPragmaStatements for GkSqliteDb {
         let kept: String = self.query_row(&sql, (), |row| row.get(0))?;
         // BRANCH: SQLite kept another mode
         if !kept.eq_ignore_ascii_case(requested.as_str()) {
-            return Err(crate::error::journal_mode_refused(&kept, requested).into());
+            return Err(error::journal_mode_refused(&kept, requested).into());
         }
         Ok(())
     }
@@ -458,12 +457,12 @@ impl GkConnectionState for GkSqliteDb {
 }
 
 impl GkConnectionSettings for GkSqliteDb {
-    fn set_memory(&self, budget: crate::GkMemoryBudget) -> io::Result<()> {
+    fn set_memory(&self, budget: GkMemoryBudget) -> io::Result<()> {
         self.set_writer_memory(budget)?;
         self.set_reader_memory(budget)
     }
 
-    fn set_reader_memory(&self, budget: crate::GkMemoryBudget) -> io::Result<()> {
+    fn set_reader_memory(&self, budget: GkMemoryBudget) -> io::Result<()> {
         budget.validate()?;
         let pragmas = budget.pragmas();
         Ok(
@@ -480,13 +479,13 @@ impl GkConnectionSettings for GkSqliteDb {
         )
     }
 
-    fn set_writer_memory(&self, budget: crate::GkMemoryBudget) -> io::Result<()> {
+    fn set_writer_memory(&self, budget: GkMemoryBudget) -> io::Result<()> {
         budget.validate()?;
         let pragmas = budget.pragmas();
         Ok(self.writer_setting(move |conn| Ok(pragmas.apply(conn)?))?)
     }
 
-    fn set_thread_reader_memory(&self, budget: Option<crate::GkMemoryBudget>) -> io::Result<()> {
+    fn set_thread_reader_memory(&self, budget: Option<GkMemoryBudget>) -> io::Result<()> {
         if let Some(budget) = budget {
             budget.validate()?;
         }
@@ -960,32 +959,11 @@ impl GkSerialization for GkSqliteDb {
             && !self.with_reader(|conn| Ok(has_schema(conn, schema)))?
         {
             let schema = schema.to_owned();
-            return self.writer_connection(move |conn| {
-                let count = schema_sql(
-                    constants::PRAGMA_PREFIX,
-                    &schema,
-                    constants::PAGE_COUNT_SUFFIX,
-                );
-                if conn.query_row(&count, [], |row| row.get::<_, i64>(0))? == 0 {
-                    return Ok(Vec::new());
-                }
-                Ok(conn.serialize(schema.as_str())?.to_vec())
-            });
+            return self.writer_connection(move |conn| Ok(serialized(conn, &schema)?));
         }
         // `serialize` takes the connection mutably.
         Ok(self.with_reader_mut(|conn| {
-            in_read_snapshot(conn, schema, |conn| {
-                // BRANCH: a database nothing was written to has no page, which SQLite reports as out of memory
-                let count = schema_sql(
-                    constants::PRAGMA_PREFIX,
-                    schema,
-                    constants::PAGE_COUNT_SUFFIX,
-                );
-                if conn.query_row(&count, [], |row| row.get::<_, i64>(0))? == 0 {
-                    return Ok(Vec::new());
-                }
-                Ok(conn.serialize(schema)?.to_vec())
-            })
+            in_read_snapshot(conn, schema, |conn| serialized(conn, schema))
         })?)
     }
 }
