@@ -7,9 +7,11 @@
 #      `../adaptif-gatotkaca` not followed by `-`, `/Users/`), with an explicit allow-list (STRAY_ALLOW below);
 #   3. `cargo metadata` guard: it must succeed, and no `adaptif-gatotkaca-*` package may come from outside the closure
 #      (the only crates.io ones allowed are named in EXTERNAL_OK);
-#   4. `cargo fmt --check`, `cargo build`, `cargo clippy -- -D warnings`, `cargo test`, for the workspace, all targets.
+#   4. `cargo check` of the library alone, with no features and with all: beside the tests, their features of a shared
+#      dependency would hide one the library's own manifest lacks;
+#   5. `cargo fmt --check`, `cargo build`, `cargo clippy -- -D warnings`, `cargo test`, for the workspace, all targets.
 # Usage: [STANDALONE_CHECK_ONLY=1] scripts/standalone-check.sh [--keep]
-#   STANDALONE_CHECK_ONLY=1  stop after the scans and `cargo check --workspace --all-targets`
+#   STANDALONE_CHECK_ONLY=1  stop after 1 to 4 and `cargo check --workspace --all-targets`
 #   STANDALONE_TMP=dir       parent of the scratch directory (default $HOME/standalone-check-scratch; must not be below a directory that holds the
 #                            main repo; keep it on a large volume). The scratch path is printed; it is removed on success and
 #                            kept on failure (or with --keep).
@@ -160,6 +162,8 @@ cd "$scratch/$REPO"
 scan_manifests
 for d in "$REPO" ${CLOSURE[@]+"${CLOSURE[@]}"}; do scan_stray "$d"; done
 check_metadata
+cargo check -p "$REPO"
+cargo check -p "$REPO" --all-features
 
 if [ -n "${STANDALONE_CHECK_ONLY:-}" ]; then
     cargo check --workspace --all-targets

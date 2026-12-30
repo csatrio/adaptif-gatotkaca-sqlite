@@ -845,6 +845,7 @@ Run all of it with `just verify`: the full gate, which also runs the format chec
 `scripts/standalone-check.sh` copies this repo alone to a scratch directory (no sibling, no `../adaptif-gatotkaca`) and checks it there:
 
 - It scans the copy for stray references to the main repo (an allow-list is in the script), and asserts through `cargo metadata` (read with `jq`) that no `adaptif-gatotkaca-*` package comes from outside the closure.
+- It checks the library alone, with no features and with all: in a build with the tests, their dependencies' features would hide one missing from the library's manifest.
 - It then runs `cargo fmt --check`, `cargo build --all-targets`, `cargo clippy --all-targets -- -D warnings` and `cargo test`, for the whole workspace; with `STANDALONE_CHECK_ONLY=1`, `cargo check --workspace --all-targets` instead.
 - The copy is made under `STANDALONE_TMP` (default `$HOME/standalone-check-scratch`; not below a directory that holds the main repo). Its path is printed; it is removed on success and kept on failure or with `--keep`.
 - `Cargo.lock` is git-ignored, so the standalone build resolves fresh dependency versions from crates.io.

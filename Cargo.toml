@@ -1,5 +1,5 @@
 # The workspace: the library, which is this package and the only one published, and `tests/`, its tests and
-# benchmarks. Versions live in `[workspace.dependencies]`, once: a member takes one with `{ workspace = true }`.
+# benchmarks. Each lists its own dependencies, with their versions: there is no `[workspace.dependencies]`.
 [workspace]
 members = ["tests"]
 resolver = "3"
@@ -9,20 +9,6 @@ edition = "2024"
 rust-version = "1.93"
 # Zlib: `src/helpers/foldhash/`, and MIT alone: `src/helpers/memchr/`, each copied from the crate of that name.
 license = "(MIT OR Apache-2.0) AND MIT AND Zlib"
-
-[workspace.dependencies]
-adaptif-gatotkaca-sqlite = { path = "." }
-adaptif-gatotkaca-arc = "0.1.0"
-# Of the tests only: the library knows no thread pool but through the interface below.
-adaptif-gatotkaca-threadpool = "0.5.0"
-adaptif-gatotkaca-threadpool-interface = "0.1.0"
-adaptif-gatotkaca-utils = "0.20.0"
-libc = "0.2.191"
-log = "0.4.35"
-# Not pinned on purpose: always the latest rusqlite. (crates.io refuses "*", so this is a floor with no ceiling.)
-rusqlite = { version = ">=0.44", features = ["bundled", "fallible_uint"] }
-simdutf8 = "0.1.5"
-tempfile = "3.27.0"
 
 [package]
 name = "adaptif-gatotkaca-sqlite"
@@ -49,13 +35,15 @@ all-features = true
 [lib]
 test = false
 
+# Only what `src/` uses: this is what users of the published crate get. What a test needs goes in `tests/Cargo.toml`.
 [dependencies]
-adaptif-gatotkaca-arc = { workspace = true }
-adaptif-gatotkaca-threadpool-interface = { workspace = true }
-adaptif-gatotkaca-utils = { workspace = true }
-log = { workspace = true }
-rusqlite = { workspace = true }
-simdutf8 = { workspace = true }
+adaptif-gatotkaca-arc = "0.1.0"
+adaptif-gatotkaca-threadpool-interface = "0.1.0"
+adaptif-gatotkaca-utils = "0.20.0"
+log = "0.4.35"
+# Not pinned on purpose: always the latest rusqlite. (crates.io refuses "*", so this is a floor with no ceiling.)
+rusqlite = { version = ">=0.44", features = ["bundled", "fallible_uint"] }
+simdutf8 = "0.1.5"
 
 # Each forwards rusqlite's feature of the same name; the methods it adds to `GkSqliteDb` (functions, collations,
 # hooks, backup, blob, ...) are behind it too. A feature also turns on the crate features rusqlite's turns on (`window`

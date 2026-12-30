@@ -100,12 +100,13 @@ A Rust library: SQLite with one writer thread and a reader for each thread that 
 |---|---|
 | `src/` | the library `adaptif-gatotkaca-sqlite`, the one published crate |
 | `tests/` | every test and benchmark, a workspace member that is never published |
-| `Cargo.toml` | the root package; versions, profiles and lints for both members |
+| `Cargo.toml` | the library's manifest; profiles and lints for both members |
 | `scripts/` | `check_modules.py` (`just check-modules`), `format_hook.sh` (`just format-file`), `standalone-check.sh` |
 | `docs/` | see "Documents" |
 | `temporary_planning/` | plans, untracked |
 
-- Members take versions with `{ workspace = true }`. A dev-dependency has a comment saying what std cannot do.
+- Each member lists its own dependencies, with versions; no `[workspace.dependencies]` (owner). The library has only what
+  `src/` uses. A dev-dependency has a comment saying what std cannot do.
 - Don't change the pin in `rust-toolchain.toml` in an unrelated change.
 - `Cargo.lock` is git-ignored: each fresh checkout resolves again.
 

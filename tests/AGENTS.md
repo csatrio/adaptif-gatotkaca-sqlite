@@ -17,8 +17,8 @@ each file covers: `README.md`, "Tests and benchmarks".
 
 - A new test goes in the file of its subject; a new file in its folder's `mod.rs` and the README's table.
 - `[features]` mirrors the root manifest's.
-- A dependency a test needs goes in this crate's `Cargo.toml`, never in the library's. One the library gains goes here too:
-  `unit_suite.rs` compiles its sources.
+- A dependency a test needs goes in this crate's `Cargo.toml`, never in the library's. One the library gains goes here too,
+  with the same version and features: `unit_suite.rs` compiles its sources.
 
 ## Run
 

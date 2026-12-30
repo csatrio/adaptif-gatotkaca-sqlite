@@ -11,25 +11,25 @@ publish = false
 autotests = false
 
 [dev-dependencies]
-adaptif-gatotkaca-sqlite = { workspace = true }
+adaptif-gatotkaca-sqlite = { path = ".." }
 # A real executor for `GkReadPool`: std has no thread pool.
-adaptif-gatotkaca-threadpool = { workspace = true }
+adaptif-gatotkaca-threadpool = "0.5.0"
 # `gk_forbid_blocking`, the task wrapper the crate must refuse to block in.
-adaptif-gatotkaca-utils = { workspace = true }
+adaptif-gatotkaca-utils = "0.20.0"
 # The logger one test installs, to make the writer's own code panic.
-log = { workspace = true }
-# The library's own dependencies, which `unit_suite.rs` needs to compile its sources. Keep them the same as the root
-# manifest's.
-adaptif-gatotkaca-arc = { workspace = true }
-adaptif-gatotkaca-threadpool-interface = { workspace = true }
-rusqlite = { workspace = true }
-simdutf8 = { workspace = true }
+log = "0.4.35"
+# The library's own dependencies, which `unit_suite.rs` needs to compile its sources. Keep their versions, and
+# those of `log` and `adaptif-gatotkaca-utils`, the same as the root manifest's.
+adaptif-gatotkaca-arc = "0.1.0"
+adaptif-gatotkaca-threadpool-interface = "0.1.0"
+rusqlite = { version = ">=0.44", features = ["bundled", "fallible_uint"] }
+simdutf8 = "0.1.5"
 # A folder that is removed when its test ends: std has none.
-tempfile = { workspace = true }
+tempfile = "3.27.0"
 
 # The end of the shared engine's folder (`atexit`), and the benchmark's CPU columns (`getrusage`).
 [target.'cfg(unix)'.dev-dependencies]
-libc = { workspace = true }
+libc = "0.2.191"
 
 # The library's features, each passed on, so that a test is behind the same `#[cfg(feature = ..)]` as what it tests.
 # Keep them the same as the root manifest's.
