@@ -29,13 +29,13 @@ pub mod writer;
 
 pub use adaptif_gatotkaca_arc::{GkArc, GkCount, Intrusive};
 pub use adaptif_gatotkaca_threadpool_interface::BlockingExecutor;
+pub use adaptif_gatotkaca_utils::Backoff;
 pub use async_api::GkSqliteFuture;
 pub use async_transaction::{
     GkAsyncSavepoint, GkAsyncTransaction, GkBeginFuture, GkRowFuture, GkRowsFuture,
 };
 pub use config::*;
 pub use counter::*;
-pub use crossbeam_utils;
 pub use error::{GkOptionalExtension, GkPanicError, GkSqliteError, GkSqliteErrorEnum};
 pub use pragma::{GkJournalMode, GkSqlitePragmas};
 pub use queue::GkQueueError;

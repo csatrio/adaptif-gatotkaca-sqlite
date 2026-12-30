@@ -28,8 +28,7 @@ use crate::{
     thread_options::GkThreadOptions,
 };
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
-use adaptif_gatotkaca_utils::gk_allow_blocking;
-use crossbeam_utils::Backoff;
+use adaptif_gatotkaca_utils::{Backoff, gk_allow_blocking};
 use rusqlite::{
     Batch, CachedStatement, Connection, InterruptHandle, OpenFlags, Row, Statement,
     TransactionBehavior, fallible_iterator::FallibleIterator,

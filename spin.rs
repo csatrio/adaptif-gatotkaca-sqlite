@@ -12,7 +12,7 @@
 // Import Definition
 // ============================================================================
 
-use crossbeam_utils::Backoff;
+use adaptif_gatotkaca_utils::Backoff;
 use std::{
     cell::Cell,
     sync::atomic::{AtomicU32, Ordering},

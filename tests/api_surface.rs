@@ -2,7 +2,7 @@
 // Import Definition
 // ============================================================================
 
-use adaptif_gatotkaca_sqlite::crossbeam_utils::Backoff;
+use adaptif_gatotkaca_sqlite::Backoff;
 use adaptif_gatotkaca_sqlite::smallvec::SmallVec;
 use adaptif_gatotkaca_sqlite::{
     FastU64Map, GkArc, GkBuildU64Hasher, GkCompactStr, GkCount, GkSavepointAction, GkSqliteConfig,
@@ -69,7 +69,7 @@ fn public_paths_used_by_the_python_glue_resolve() {
     let wrap: fn(rusqlite::Error) -> GkSqliteErrorEnum = GkSqliteErrorEnum::SqliteError;
     let _ = wrap;
 
-    // BRANCH: crossbeam_utils, smallvec and rusqlite are re-exported as the same crates
+    // BRANCH: Backoff, smallvec and rusqlite are re-exported
     let _backoff = Backoff::new();
     let sv: SmallVec<[u8; 4]> = SmallVec::new();
     assert!(sv.is_empty());

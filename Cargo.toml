@@ -19,8 +19,7 @@ include = ["/*.rs", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE", "/LICENSE-
 all-features = true
 
 [dependencies]
-crossbeam-utils = "0.8.23"
-adaptif-gatotkaca-utils = "0.19.0"
+adaptif-gatotkaca-utils = "0.20.0"
 adaptif-gatotkaca-arc = "0.1.0"
 adaptif-gatotkaca-threadpool-interface = "0.1.0"
 compact_str = "0.10.0"
