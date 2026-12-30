@@ -38,7 +38,6 @@ use super::vector::{CmpEq, MoveMask, Vector};
 /// much everything has safety obligations due (at least) to the caller needing
 /// to inline calls into routines marked with
 /// `#[target_feature(enable = "...")]`.
-#[derive(Clone, Copy, Debug)]
 pub(super) struct PackedPair<V> {
     v1: V,
     v2: V,

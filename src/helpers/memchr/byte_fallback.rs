@@ -22,7 +22,6 @@ const USIZE_BYTES: usize = (usize::BITS / 8) as usize;
 const USIZE_ALIGN: usize = USIZE_BYTES - 1;
 
 /// Finds all occurrences of a single byte in a haystack.
-#[derive(Clone, Copy, Debug)]
 pub(super) struct One {
     s1: u8,
     v1: usize,

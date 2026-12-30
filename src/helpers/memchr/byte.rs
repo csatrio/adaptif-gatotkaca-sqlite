@@ -105,7 +105,6 @@ use super::vector::{CmpEq, MoveMask, Vector};
 // a noticeable perf difference.
 
 /// Finds all occurrences of a single byte in a haystack.
-#[derive(Clone, Copy, Debug)]
 pub(super) struct One<V> {
     s1: u8,
     v1: V,

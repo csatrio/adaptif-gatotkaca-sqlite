@@ -2,8 +2,8 @@
 //
 // From foldhash 0.2.0, `src/fast.rs` (https://github.com/orlp/foldhash).
 // Copyright (c) 2024 Orson Peters. Zlib license: see `LICENSE` in this folder.
-// ALTERED from the original: the fixed and seedable states and the nightly-only method are left out, and fields are ordered
-// by size.
+// ALTERED from the original: the fixed and seedable states, the nightly-only method, the methods for integers wider than a
+// byte (no key here has one: std hashes them as bytes) and unused derives are left out, and fields are ordered by size.
 
 // ============================================================================
 // Import Definition
@@ -21,7 +21,6 @@ use std::hash::{BuildHasher, Hasher};
 ///
 /// While you can create one directly with [`FoldHasher::with_seed`], you
 /// most likely want to use [`RandomState`] to create [`FoldHasher`]s.
-#[derive(Clone)]
 pub(crate) struct FoldHasher<'a> {
     sponge: u128,
     accumulator: u64,
@@ -42,21 +41,6 @@ impl<'a> FoldHasher<'a> {
             accumulator: per_hasher_seed,
             seeds: &shared_seed.seeds,
             sponge_len: 0,
-        }
-    }
-
-    #[inline(always)]
-    fn write_num<T: Into<u128>>(&mut self, x: T) {
-        let bits: usize = 8 * core::mem::size_of::<T>();
-        if self.sponge_len as usize + bits > 128 {
-            let lo = self.sponge as u64;
-            let hi = (self.sponge >> 64) as u64;
-            self.accumulator = folded_multiply(lo ^ self.accumulator, hi ^ self.seeds[0]);
-            self.sponge = x.into();
-            self.sponge_len = bits as u8;
-        } else {
-            self.sponge |= x.into() << self.sponge_len;
-            self.sponge_len += bits as u8;
         }
     }
 }
@@ -81,40 +65,19 @@ impl Hasher for FoldHasher<'_> {
         }
     }
 
+    /// What ends a text: `str` hashes a `0xff` after its bytes.
     #[inline(always)]
     fn write_u8(&mut self, i: u8) {
-        self.write_num(i);
-    }
-
-    #[inline(always)]
-    fn write_u16(&mut self, i: u16) {
-        self.write_num(i);
-    }
-
-    #[inline(always)]
-    fn write_u32(&mut self, i: u32) {
-        self.write_num(i);
-    }
-
-    #[inline(always)]
-    fn write_u64(&mut self, i: u64) {
-        self.write_num(i);
-    }
-
-    #[inline(always)]
-    fn write_u128(&mut self, i: u128) {
-        let lo = i as u64;
-        let hi = (i >> 64) as u64;
-        self.accumulator = folded_multiply(lo ^ self.accumulator, hi ^ self.seeds[0]);
-    }
-
-    #[inline(always)]
-    fn write_usize(&mut self, i: usize) {
-        // u128 doesn't implement From<usize>.
-        #[cfg(target_pointer_width = "32")]
-        self.write_num(i as u32);
-        #[cfg(target_pointer_width = "64")]
-        self.write_num(i as u64);
+        if self.sponge_len as usize + 8 > 128 {
+            let lo = self.sponge as u64;
+            let hi = (self.sponge >> 64) as u64;
+            self.accumulator = folded_multiply(lo ^ self.accumulator, hi ^ self.seeds[0]);
+            self.sponge = i.into();
+            self.sponge_len = 8;
+        } else {
+            self.sponge |= u128::from(i) << self.sponge_len;
+            self.sponge_len += 8;
+        }
     }
 
     #[inline(always)]
@@ -134,7 +97,6 @@ impl Hasher for FoldHasher<'_> {
 // ============================================================================
 
 /// A [`BuildHasher`] for [`FoldHasher`] that is randomly initialized.
-#[derive(Clone, Debug)]
 pub(crate) struct RandomState {
     per_hasher_seed: u64,
     global_seed: GlobalSeed,

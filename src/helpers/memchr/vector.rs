@@ -2,7 +2,7 @@
 //
 // From memchr 2.8.4, `src/vector.rs` (https://github.com/BurntSushi/memchr).
 // Copyright (c) 2015 Andrew Gallant. MIT license: see `LICENSE` in this folder.
-// ALTERED from the original: wasm32 and the operations not used here are left out, the types' modules are part of
+// ALTERED from the original: wasm32, a big-endian x86_64, the operations and the derives not used here are left out, the types' modules are part of
 // this one, and the bodies of unsafe functions are in `unsafe` blocks.
 
 // ============================================================================
@@ -33,7 +33,7 @@ use std::arch::x86_64::*;
 /// routines with #[target_feature] and instead mark them as #[inline(always)]
 /// to ensure they get appropriately inlined. (inline(always) cannot be used
 /// with target_feature.)
-pub(super) trait Vector: Copy + std::fmt::Debug {
+pub(super) trait Vector: Copy {
     /// The number of bytes in the vector. That is, this is the size of the
     /// vector in memory.
     const BYTES: usize;
@@ -75,7 +75,7 @@ pub(super) trait Vector: Copy + std::fmt::Debug {
     unsafe fn cmpeq(self, vector2: Self) -> Self::Eq;
 }
 
-pub(super) trait CmpEq: Copy + std::fmt::Debug {
+pub(super) trait CmpEq: Copy {
     /// The type of the value returned by `CmpEq::movemask`.
     ///
     /// This supports abstracting over the specific representation used in
@@ -105,15 +105,14 @@ pub(super) trait CmpEq: Copy + std::fmt::Debug {
 /// On x86-64, this is `_mm_movemask_epi8` for SSE2 and `_mm256_movemask_epi8`
 /// for AVX2. It takes a vector of `u8` lanes and returns a scalar where the
 /// `i`th bit is set if and only if the most significant bit in the `i`th lane
-/// of the vector is set. The simd128 ISA for wasm32 also supports this
-/// exact same operation natively.
+/// of the vector is set.
 ///
 /// ... But aarch64 doesn't. So we have to fake it with more instructions and
 /// a slightly different representation. We could do extra work to unify the
 /// representations, but then would require additional costs in the hot path
 /// for `memchr` and `packedpair`. So instead, we abstraction over the specific
 /// representation with this trait and define the operations we actually need.
-pub(super) trait MoveMask: Copy + std::fmt::Debug {
+pub(super) trait MoveMask: Copy {
     /// Return a mask that is all zeros except for the least significant `n`
     /// lanes in a corresponding vector.
     fn all_zeros_except_least_significant(n: usize) -> Self;
@@ -138,33 +137,14 @@ pub(super) trait MoveMask: Copy + std::fmt::Debug {
 
 /// This is a "sensible" movemask implementation where each bit represents
 /// whether the most significant bit is set in each corresponding lane of a
-/// vector. This is used on x86-64 and wasm, but such a mask is more expensive
+/// vector. This is used on x86-64, but such a mask is more expensive
 /// to get on aarch64 so we use something a little different.
 ///
 /// We call this "sensible" because this is what we get using native sse/avx
 /// movemask instructions. But neon has no such native equivalent.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(super) struct SensibleMoveMask(u32);
-
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-impl SensibleMoveMask {
-    /// Get the mask in a form suitable for computing offsets.
-    ///
-    /// Basically, this normalizes to little endian. On big endian, this swaps
-    /// the bytes.
-    #[inline(always)]
-    fn get_for_offset(self) -> u32 {
-        #[cfg(target_endian = "big")]
-        {
-            self.0.swap_bytes()
-        }
-        #[cfg(target_endian = "little")]
-        {
-            self.0
-        }
-    }
-}
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 impl MoveMask for SensibleMoveMask {
@@ -191,13 +171,12 @@ impl MoveMask for SensibleMoveMask {
 
     #[inline(always)]
     fn first_offset(self) -> usize {
-        // We are dealing with little endian here (and if we aren't, we swap
-        // the bytes so we are in practice), where the most significant byte
+        // We are dealing with little endian here, where the most significant byte
         // is at a higher address. That means the least significant bit that
         // is set corresponds to the position of our first matching byte.
         // That position corresponds to the number of zeros after the least
         // significant bit.
-        self.get_for_offset().trailing_zeros() as usize
+        self.0.trailing_zeros() as usize
     }
 }
 
@@ -427,19 +406,8 @@ impl CmpEq for uint8x16_t {
 ///
 /// [1]: https://community.arm.com/arm-community-blogs/b/infrastructure-solutions-blog/posts/porting-x86-vector-bitmask-optimizations-to-arm-neon
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(super) struct NeonMoveMask(u64);
-
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-impl NeonMoveMask {
-    /// Get the mask in a form suitable for computing offsets.
-    ///
-    /// The mask is always already in host-endianness, so this is a no-op.
-    #[inline(always)]
-    fn get_for_offset(self) -> u64 {
-        self.0
-    }
-}
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 impl MoveMask for NeonMoveMask {
@@ -467,7 +435,7 @@ impl MoveMask for NeonMoveMask {
     #[inline(always)]
     fn first_offset(self) -> usize {
         // We are dealing with little endian here (and if we aren't,
-        // we swap the bytes so we are in practice), where the most
+        // `movemask` swapped the bytes so we are in practice), where the most
         // significant byte is at a higher address. That means the least
         // significant bit that is set corresponds to the position of our
         // first matching byte. That position corresponds to the number of
@@ -488,6 +456,6 @@ impl MoveMask for NeonMoveMask {
         // number of trailing zeros by 4 to get the "real" offset.
         //
         // [1]: https://community.arm.com/arm-community-blogs/b/infrastructure-solutions-blog/posts/porting-x86-vector-bitmask-optimizations-to-arm-neon
-        (self.get_for_offset().trailing_zeros() >> 2) as usize
+        (self.0.trailing_zeros() >> 2) as usize
     }
 }

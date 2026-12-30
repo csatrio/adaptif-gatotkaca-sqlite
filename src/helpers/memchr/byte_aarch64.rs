@@ -20,7 +20,6 @@ use std::arch::aarch64::uint8x16_t;
 // ============================================================================
 
 /// Finds all occurrences of a single byte in a haystack.
-#[derive(Clone, Copy, Debug)]
 pub(super) struct OneNeon(One<uint8x16_t>);
 
 impl OneNeon {

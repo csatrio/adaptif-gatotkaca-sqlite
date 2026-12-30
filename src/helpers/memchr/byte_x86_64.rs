@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 // ============================================================================
 
 /// Finds all occurrences of a single byte in a haystack.
-#[derive(Clone, Copy, Debug)]
 pub(super) struct OneAvx2 {
     /// Used for haystacks less than 32 bytes.
     sse2: One<__m128i>,
@@ -157,7 +156,6 @@ impl OneAvx2 {
 // ============================================================================
 
 /// Finds all occurrences of a single byte in a haystack.
-#[derive(Clone, Copy, Debug)]
 pub(super) struct OneSse2(One<__m128i>);
 
 impl OneSse2 {

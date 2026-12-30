@@ -2,7 +2,7 @@
 //
 // From foldhash 0.2.0, `src/lib.rs` (https://github.com/orlp/foldhash).
 // Copyright (c) 2024 Orson Peters. Zlib license: see `LICENSE` in this folder.
-// ALTERED from the original: the constants not used here are left out, short strings are read without `unwrap`, and safety
+// ALTERED from the original: the constants not used here and the choices for WebAssembly are left out, short strings are read without `unwrap`, and safety
 // comments stand before their blocks.
 
 // ============================================================================
@@ -22,20 +22,14 @@ pub(super) const ARBITRARY5: u64 = 0xbe5466cf34e90c6c;
 pub(super) const fn folded_multiply(x: u64, y: u64) -> u64 {
     // The following code path is only fast if 64-bit to 128-bit widening
     // multiplication is supported by the architecture. Most 64-bit
-    // architectures except SPARC64 and Wasm64 support it. However, the target
+    // architectures except SPARC64 support it. However, the target
     // pointer width doesn't always indicate that we are dealing with a 64-bit
     // architecture, as there are ABIs that reduce the pointer width, especially
-    // on AArch64 and x86-64. WebAssembly (regardless of pointer width) supports
-    // 64-bit to 128-bit widening multiplication with the `wide-arithmetic`
-    // proposal.
+    // on AArch64 and x86-64.
     #[cfg(any(
-        all(
-            target_pointer_width = "64",
-            not(any(target_arch = "sparc64", target_arch = "wasm64")),
-        ),
+        all(target_pointer_width = "64", not(target_arch = "sparc64"),),
         target_arch = "aarch64",
         target_arch = "x86_64",
-        all(target_family = "wasm", target_feature = "wide-arithmetic"),
     ))]
     {
         // We compute the full u64 x u64 -> u128 product, this is a single mul
@@ -52,13 +46,9 @@ pub(super) const fn folded_multiply(x: u64, y: u64) -> u64 {
     }
 
     #[cfg(not(any(
-        all(
-            target_pointer_width = "64",
-            not(any(target_arch = "sparc64", target_arch = "wasm64")),
-        ),
+        all(target_pointer_width = "64", not(target_arch = "sparc64"),),
         target_arch = "aarch64",
         target_arch = "x86_64",
-        all(target_family = "wasm", target_feature = "wide-arithmetic"),
     )))]
     {
         // u64 x u64 -> u128 product is quite expensive on 32-bit.
@@ -90,7 +80,6 @@ pub(super) const fn rotate_right(x: u64, r: u32) -> u64 {
         target_pointer_width = "64",
         target_arch = "aarch64",
         target_arch = "x86_64",
-        target_family = "wasm",
     ))]
     {
         x.rotate_right(r)
@@ -100,7 +89,6 @@ pub(super) const fn rotate_right(x: u64, r: u32) -> u64 {
         target_pointer_width = "64",
         target_arch = "aarch64",
         target_arch = "x86_64",
-        target_family = "wasm",
     )))]
     {
         // On platforms without 64-bit arithmetic rotation can be slow, rotate

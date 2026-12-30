@@ -3,7 +3,7 @@
 //! From memchr 2.8.4 (<https://github.com/BurntSushi/memchr>), copyright (c) 2015 Andrew Gallant, under the MIT license
 //! (`LICENSE` in this folder; the original may be taken under the Unlicense too). This is an ALTERED version, not the
 //! original: it keeps the search for one byte and for a word, forwards, on x86_64 (SSE2, AVX2), aarch64 (NEON) and without
-//! vectors, and leaves out the rest. The head of each file says what else differs.
+//! vectors, and leaves out the rest, unused derives too. The head of each file says what else differs.
 //!
 //! `find.rs` and `memmem.rs` are what the crate calls. Below them, `byte*.rs` look for a byte, `packedpair*.rs` and
 //! `rabinkarp.rs` for a word.

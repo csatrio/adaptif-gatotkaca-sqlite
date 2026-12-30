@@ -22,7 +22,6 @@ use std::arch::aarch64::uint8x16_t;
 /// This finder picks two bytes that it believes have high predictive power
 /// for indicating an overall match of a needle, and reports offsets where the
 /// needle matches.
-#[derive(Clone, Copy, Debug)]
 pub(super) struct FinderNeon(PackedPair<uint8x16_t>);
 
 impl FinderNeon {

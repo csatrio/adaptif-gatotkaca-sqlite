@@ -30,7 +30,7 @@
 /// requirement that the indices be both valid for the needle used to build
 /// the pair and not equal, it follows that a pair can only be constructed for
 /// needles with length at least 2.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(super) struct Pair {
     index1: u8,
     index2: u8,

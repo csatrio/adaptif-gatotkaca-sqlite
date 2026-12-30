@@ -34,6 +34,8 @@ Scope: `src/helpers/`. Above it: [src](../AGENTS.md), [root](../../AGENTS.md).
 
 ## `foldhash/` and `memchr/`: other authors' code
 
+- Only what the crate uses is kept (owner): no method, trait implementation, derive or platform beyond that. The compiler says
+  nothing of an unused trait method or derive: look for them after taking code over.
 - Keep each file's attribution and the folder's `LICENSE`. State every change to the code at the head of its file.
 - The results stay the original's: `tests/unit/helpers/foldhash.rs`, `tests/unit/helpers/memchr.rs`.
 - Take over a fix of the original by hand; the version it is from is in `mod.rs`.

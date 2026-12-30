@@ -2,7 +2,7 @@
 //
 // From foldhash 0.2.0, `src/seed.rs` (https://github.com/orlp/foldhash).
 // Copyright (c) 2024 Orson Peters. Zlib license: see `LICENSE` in this folder.
-// ALTERED from the original: the fixed seed and what `no_std` and targets without atomics need are left out, the module
+// ALTERED from the original: the fixed seed, unused derives and what `no_std` and targets without atomics or threads need are left out, the module
 // `global` is part of this one, fields are ordered by size, and safety comments stand before their blocks.
 
 // ============================================================================
@@ -48,7 +48,6 @@ pub(crate) fn gen_per_hasher_seed() -> u64 {
 /// A random seed intended to be shared by many different foldhash instances.
 ///
 /// This seed is consumed by [`FoldHasher::with_seed`](super::fast::FoldHasher::with_seed).
-#[derive(Clone, Debug)]
 pub(crate) struct SharedSeed {
     pub(crate) seeds: [u64; 6],
 }
@@ -112,11 +111,7 @@ fn generate_global_seed() -> SharedSeed {
 
     // Augment entropy with the current time and an address from the
     // allocator.
-    #[cfg(not(any(
-        miri,
-        all(target_family = "wasm", target_os = "unknown"),
-        target_os = "zkvm"
-    )))]
+    #[cfg(not(miri))]
     if let Ok(duration) = std::time::UNIX_EPOCH.elapsed() {
         seed = mix(seed, duration.subsec_nanos() as u64);
         seed = mix(seed, duration.as_secs());
@@ -155,7 +150,7 @@ static GLOBAL_SEED_STORAGE: GlobalSeedStorage = GlobalSeedStorage {
 ///
 /// Does not actually store the seed inside itself, it is a zero-sized type.
 /// This prevents inflating the RandomState size and in turn HashMap's size.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone)]
 pub(crate) struct GlobalSeed {
     // So we can't accidentally type GlobalSeed { } within this crate.
     _no_accidental_unsafe_init: (),

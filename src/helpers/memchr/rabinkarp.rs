@@ -41,7 +41,6 @@ use super::ext::Pointer;
 /// more precise control over where and how many times a needle is stored.
 /// For example, in cases where Rabin-Karp is just one of several possible
 /// substring search algorithms.
-#[derive(Clone, Debug)]
 pub(super) struct RabinKarp {
     /// The actual hash.
     hash: Hash,
@@ -160,7 +159,7 @@ impl RabinKarp {
 
 /// A Rabin-Karp hash. This might represent the hash of a needle, or the hash
 /// of a rolling window in the haystack.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(PartialEq)]
 struct Hash(u32);
 
 impl Hash {

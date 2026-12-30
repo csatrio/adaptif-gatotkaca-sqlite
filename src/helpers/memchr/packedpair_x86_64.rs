@@ -22,7 +22,6 @@ use std::arch::x86_64::{__m128i, __m256i};
 /// This finder picks two bytes that it believes have high predictive power
 /// for indicating an overall match of a needle, and reports offsets where the
 /// needle matches.
-#[derive(Clone, Copy, Debug)]
 pub(super) struct FinderAvx2 {
     avx2: PackedPair<__m256i>,
     sse2: PackedPair<__m128i>,
@@ -133,7 +132,6 @@ impl FinderAvx2 {
 /// This finder picks two bytes that it believes have high predictive power
 /// for indicating an overall match of a needle, and reports offsets where the
 /// needle matches.
-#[derive(Clone, Copy, Debug)]
 pub(super) struct FinderSse2(PackedPair<__m128i>);
 
 impl FinderSse2 {
