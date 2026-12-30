@@ -32,6 +32,29 @@ use std::{
 // Registration Definition
 // ============================================================================
 
+intrusive_refcount!(GkConnectionSetup);
+
+impl GkConnectionSetup {
+    pub(crate) fn new<F>(f: F) -> GkArc<Self>
+    where
+        F: Fn(&mut Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
+    {
+        Self {
+            f: Box::new(f),
+            refs: GkCount::new(),
+        }
+        .into_counted()
+    }
+
+    pub(crate) fn call(
+        &self,
+        conn: &mut Connection,
+        role: GkConnectionRole,
+    ) -> rusqlite::Result<()> {
+        (self.f)(conn, role)
+    }
+}
+
 /// One registration for the readers, and the ones made before it.
 struct GkSetupNode {
     /// What it sets, when a later registration of the same key replaces it; `None`: kept for good.

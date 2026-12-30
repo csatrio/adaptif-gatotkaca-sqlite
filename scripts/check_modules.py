@@ -11,7 +11,7 @@ Four rules (src/AGENTS.md, "Code rules"):
 1. No cycle: following imports from a file never leads back to it. A name counts as imported from the file that defines
    it, however many re-exports lie in between.
 2. `helpers/` is at the bottom: it imports only itself, `contracts/helpers/`, which holds its types, and
-   `contracts/constants.rs`, which imports nothing. `contracts/` imports nothing of it but its macros, which are written out where they are used.
+   `contracts/constants.rs`, which imports nothing. `contracts/` does not import it.
 3. Every helper is in `helpers/`: a free function elsewhere that uses no type and no state of the crate, only helpers,
    constants and other such functions, is one.
 4. Every type that crosses a boundary is in `contracts/`: one that is `pub`, and one of the crate's own that more than one
@@ -48,8 +48,7 @@ ITEM = re.compile(
 )
 SQL_WORDS = re.compile(rf"\bsql_words!\(\s*(?:pub(?:\([a-z]+\))?\s+)?({IDENT})\s*=")
 USE = re.compile(r"(?<![\w$])use\s+([^;]+);")
-TYPE = re.compile(rf"(?:^|\()[ \t]*(?:(pub)(\([a-z ]+\))?\s+)?(?:struct|enum|union|type)\s+({IDENT})", re.MULTILINE)
-MACRO = re.compile(rf"\bmacro_rules!\s+({IDENT})")
+TYPE = re.compile(rf"^[ \t]*(?:(pub)(\([a-z ]+\))?\s+)?(?:struct|enum|union|type)\s+({IDENT})", re.MULTILINE)
 TOP_ITEM = re.compile(
     rf"^(?:pub(?:\([a-z ]+\))?\s+)?(?:(?:const|async|unsafe)\s+(?=fn|unsafe))*(fn|const)\s+({IDENT})", re.MULTILINE
 )
@@ -139,7 +138,6 @@ class Module:
         for match in re.finditer(r"^thread_local!\s*\{", self.body, re.MULTILINE):
             text = self.body[match.start() : block_end(self.body, match.start())]
             self.items.update(re.findall(rf"(?<!')\bstatic\s+({IDENT})", text))
-        self.macros = set(MACRO.findall(self.body))
         depth = 0
         for match in re.finditer(r"[{}]|" + ITEM.pattern, self.body):
             if match.group(0) in "{}":
@@ -363,10 +361,10 @@ def main():
     graph = crate.edges()
 
     def ruled(source, target, name):
-        """Leaves out what rule 2 allows: the helpers' own types, the constants, and the helpers' macros."""
+        """Leaves out what rule 2 allows: the helpers' own types and the constants."""
         if in_folder(source, BOTTOM):
             return target.path[:2] not in BELOW
-        return not (in_folder(target, BOTTOM) and name in target.macros)
+        return True
 
     below = crate.edges(ruled)
     problems = []

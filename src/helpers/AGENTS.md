@@ -13,7 +13,7 @@ of them are here, and here only, so that every other part may use them and none 
   those files use helpers, and the two would import each other. There are two exceptions. One is the helpers' own
   types, which are in `contracts/helpers/` (`GkDecimal`, `FastU64Map`): import them by name, not with a glob. The other is
   `contracts/constants.rs`, every constant string, which imports nothing itself. The contracts use
-  nothing of here but the macros.
+  nothing of here.
 - **No cycle in here either**: `sql.rs` uses `sqlscan.rs`, so `sqlscan.rs` does not use `sql.rs`.
 - `scripts/check_modules.py` checks all three, in `just check`. Don't work around it by naming a type that is not
   needed, or by copying a helper. Run it with `--graph` to see who imports whom.
@@ -40,7 +40,6 @@ cargo feature has that feature's `#[cfg]`.
 | `channel.rs` | sending on a gatotkaca channel |
 | `connection.rs` | questions to a `rusqlite` connection and about its errors |
 | `contain.rs` | `contain`, which keeps a panic from going further than where it happened |
-| `erased.rs` | `erased_closure!`, which stores a closure without a trait object |
 | `path.rs` | what a database's path or `file:` URI says |
 | `refcount.rs` | `intrusive_refcount!`, which makes a struct count its own owners |
 | `sql.rs` | SQL statements put together, and the keys registrations are listed under |

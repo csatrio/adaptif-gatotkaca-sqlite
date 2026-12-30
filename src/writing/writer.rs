@@ -153,17 +153,16 @@ impl GkBeginTicket {
 // Message & Command Definitions
 // ============================================================================
 
-// The holder's own methods, which are the crate's, under the names of the contract.
 impl GkWriterBody for GkTransactionBody {
     fn new<F>(f: F) -> Self
     where
         F: FnOnce(&mut Connection) -> Result<(), GkSqliteErrorEnum> + Send + 'static,
     {
-        Self::new(f)
+        Self(Box::new(f))
     }
 
     fn call(self, conn: &mut Connection) -> Result<(), GkSqliteErrorEnum> {
-        self.call(conn)
+        (self.0)(conn)
     }
 }
 

@@ -30,9 +30,8 @@ that defines them, and one crate is published.
 ## What does not
 
 - **No implementation**: no `impl` block, no function body, no `Drop`, no `Display`. They are in the folder of the same
-  name: `contracts/sql/rows.rs` is implemented in `src/sql/`. A derive is part of the declaration and stays on it. So
-  does a type made by `erased_closure!`, whose fields stay private to the file it is written in.
-- **No helper**: nothing is imported from `src/helpers/` but its macros.
+  name: `contracts/sql/rows.rs` is implemented in `src/sql/`. A derive is part of the declaration and stays on it.
+- **No helper**: nothing is imported from `src/helpers/`.
 - **No second path**: a module elsewhere does not re-export what is here.
 
 ## Layout

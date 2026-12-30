@@ -85,15 +85,8 @@ class Check(unittest.TestCase):
             part__a="use crate::b::B;\nuse crate::Digits;\nstruct A(B);\nfn digits(d: Digits) {}\n",
         )
 
-    def test_contracts_may_use_a_macro_of_the_helpers(self):
-        self.check(
-            helpers__text="macro_rules! holder { () => {} }\npub(crate) use holder;\npub fn join(text: &str) {}\n",
-            contracts__mod="use crate::helpers::text::holder;\nholder!(pub struct Hook);\n",
-        )
-
     def test_a_public_type_elsewhere_is_found(self):
         self.check("part/b.rs:1: `B` is public: move it", part__b="pub struct B;\n")
-        self.check("part/b.rs:2: `Hook` is public", part__b="struct B;\nholder!(pub struct Hook: Fn());\n")
 
     def test_a_type_another_part_uses_is_found(self):
         self.check("part/b.rs:2: `B` is used by other too", other="use crate::b::B;\nfn of(b: B) {}\n")

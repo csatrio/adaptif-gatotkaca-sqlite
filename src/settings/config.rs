@@ -5,8 +5,8 @@
 use crate::contracts::constants;
 use crate::contracts::*;
 use crate::error;
-use crate::helpers::contain::contain;
-use adaptif_gatotkaca_arc::GkArc;
+use crate::helpers::{contain::contain, refcount::intrusive_refcount};
+use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::Connection;
 use std::{fmt, time::Duration};
 
@@ -115,17 +115,22 @@ impl GkMemorySizing {
 // Connection Hook Definition
 // ============================================================================
 
-// The holder's own methods, which are the crate's, under the names of the contract.
+intrusive_refcount!(GkConnectionHook);
+
 impl GkConnectionCallback for GkConnectionHook {
     fn new<F>(f: F) -> GkArc<Self>
     where
         F: Fn(&Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
     {
-        Self::new(f)
+        Self {
+            f: Box::new(f),
+            refs: GkCount::new(),
+        }
+        .into_counted()
     }
 
     fn call(&self, conn: &Connection, role: GkConnectionRole) -> rusqlite::Result<()> {
-        self.call(conn, role)
+        (self.f)(conn, role)
     }
 }
 

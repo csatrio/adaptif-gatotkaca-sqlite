@@ -9,7 +9,6 @@ use crate::contracts::{
     GkCallerId, GkCompactStr, GkReplySender, GkSqlText, GkSqliteErrorEnum, GkSqliteParams,
     GkSqliteRows, GkSqliteWriteOutcome,
 };
-use crate::helpers::erased::erased_closure;
 use crate::writer::GkInternal;
 use rusqlite::{Connection, TransactionBehavior};
 use std::sync::atomic::{AtomicU8, AtomicU64};
@@ -34,10 +33,11 @@ pub const CTL_SET_AUTOBATCH: u32 = 6;
 /// Where the writer answers with the commit counter.
 pub(crate) type GkCounterReply = GkReplySender<Result<u64, GkSqliteErrorEnum>>;
 
-erased_closure!(
-    /// A write transaction body run on the writer thread.
-    pub struct GkTransactionBody: FnOnce(conn: &mut Connection) -> Result<(), GkSqliteErrorEnum>
-);
+/// The closure in a [`GkTransactionBody`].
+type GkBodyFn = dyn FnOnce(&mut Connection) -> Result<(), GkSqliteErrorEnum> + Send;
+
+/// A write transaction body run on the writer thread.
+pub struct GkTransactionBody(pub(crate) Box<GkBodyFn>);
 
 /// A write, as the writer is sent it.
 #[derive(Debug, Clone)]

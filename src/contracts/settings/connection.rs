@@ -5,8 +5,7 @@
 // ============================================================================
 
 use crate::contracts::{GkSqliteErrorEnum, GkSqlitePragmas};
-use crate::helpers::erased::erased_closure;
-use crate::{GkArc, Intrusive};
+use crate::{GkArc, GkCount, Intrusive};
 use rusqlite::Connection;
 use std::time::Duration;
 
@@ -27,11 +26,15 @@ pub enum GkConnectionRole {
     Reader,
 }
 
-erased_closure!(
-    /// Callback run once on every freshly opened connection, after the pragmas are applied.
-    /// Use it to register custom SQL functions, collations or extensions. `new` returns it shared.
-    pub struct GkConnectionHook: Fn(conn: &Connection, role: GkConnectionRole) -> rusqlite::Result<()>
-);
+/// The closure in a [`GkConnectionHook`].
+type GkHookFn = dyn Fn(&Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync;
+
+/// Callback run once on every freshly opened connection, after the pragmas are applied.
+/// Use it to register custom SQL functions, collations or extensions. `new` returns it shared.
+pub struct GkConnectionHook {
+    pub(crate) f: Box<GkHookFn>,
+    pub(crate) refs: GkCount,
+}
 
 /// Everything needed to open and initialise one connection kind. Built from [`GkSqliteConfig`](crate::GkSqliteConfig).
 #[derive(Debug, Clone)]
@@ -46,10 +49,14 @@ pub struct GkConnectionOptions {
     pub role: GkConnectionRole,
 }
 
-erased_closure!(
-    /// One registration, applied to every connection it is for. `new` returns it shared.
-    pub(crate) struct GkConnectionSetup: Fn(conn: &mut Connection, role: GkConnectionRole) -> rusqlite::Result<()>
-);
+/// The closure in a [`GkConnectionSetup`].
+type GkSetupFn = dyn Fn(&mut Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync;
+
+/// One registration, applied to every connection it is for. `new` returns it shared.
+pub(crate) struct GkConnectionSetup {
+    pub(crate) f: Box<GkSetupFn>,
+    pub(crate) refs: GkCount,
+}
 
 // ============================================================================
 // Contract Definition

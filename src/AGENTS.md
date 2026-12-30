@@ -124,9 +124,9 @@ At the root:
   or on a thread of the `GkDbAsyncRead` the caller hands them to. Don't add another thread pool, a pluggable
   executor or an MPMC queue: the writer's `GkTreiberChannel` (many producers, one consumer) is the writer's only
   queue, and reads go to a pool only through `GkDbAsyncRead`, whose `spawn_read` is generic over the closure and its
-  result, never a trait object.
+  result.
 - `GkReadPool` (`read_pool.rs`) is over the `BlockingExecutor` interface of
-  `adaptif-gatotkaca-threadpool-interface` (generic, static dispatch, no `dyn`). The application passes the executor
+  `adaptif-gatotkaca-threadpool-interface` (generic). The application passes the executor
   in (`with_pool`): the crate builds no threads for it.
   - `adaptif-gatotkaca-threadpool` is no dependency of the crate, not even a dev-dependency (the owner's decision).
     Tests and benchmarks that need it are in `tests/`, a crate of its own that is never published.

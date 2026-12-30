@@ -142,12 +142,6 @@ Those of the library alone are in `src/AGENTS.md`, those of the tests in `tests/
   `GkArc<ThatStruct>` (`adaptif-gatotkaca-arc`). Don't add a generic counted box, or a handle struct whose
   only field is the counted pointer. Tests rarely need either: use a `static` or `thread::scope`. The exception is a
   signature the standard library fixes, such as `Wake`, which takes an `Arc`.
-- `dyn` is not allowed. Don't write `dyn Trait` or `dyn Fn` in new code, in the crate, its tests or its benches. Where
-  a trait object seems to be needed, write an inline `macro_rules!` inside the function or module that uses it instead:
-  the macro expands to the concrete types, so the compiler sees no trait object. Agents are encouraged to do this.
-  The one exception is a signature the standard library fixes, which must keep its `dyn`: today that is only
-  `std::error::Error::source`. A closure that must be stored (a hook, the transaction body) goes in a type made by
-  `erased_closure!` (`erased.rs`).
 - Order the fields of every struct from the largest to the smallest, so any padding sits at the end. Judge a field by
   the size of its own type: `&T`, `Box<T>` and counted pointers are pointer-sized, not the size of `T`. Ties may be in
   any order; keep related fields next to each other. New structs are written ordered, and a struct you touch is
