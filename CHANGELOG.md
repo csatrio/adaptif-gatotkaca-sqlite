@@ -16,7 +16,8 @@
 - `GkReplyError` has `code()`, as the other errors do.
 
 ### Changed
-- `foldhash` is no longer a direct dependency: the part the crate uses is in `src/helpers/foldhash/`, under its Zlib license, so the crate's license is `(MIT OR Apache-2.0) AND Zlib`. It hashes as before. rusqlite still brings the `foldhash` crate in, through `hashlink`.
+- `foldhash` is no longer a direct dependency: the part the crate uses is in `src/helpers/foldhash/`, under its Zlib license, so the crate's license is `(MIT OR Apache-2.0) AND MIT AND Zlib`, with the next entry. It hashes as before. rusqlite still brings the `foldhash` crate in, through `hashlink`.
+- `memchr` is no longer a dependency: the part the crate uses is in `src/helpers/memchr/`, under its MIT license. It finds what it found before. The `memchr` crate still comes in with `csvtab`, `serde_json`, `session` or `preupdate_hook`, whose own dependencies need it.
 - The sources are in `src/`, in a folder for each part. The target of a log record is the module's real path, which now has the folder in it (`adaptif_gatotkaca_sqlite::writing::writer`): filter by the crate's name, not by a module's.
 
 ### Fixed

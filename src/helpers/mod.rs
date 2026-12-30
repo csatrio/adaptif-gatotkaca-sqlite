@@ -6,6 +6,7 @@ pub(crate) mod channel;
 pub(crate) mod connection;
 pub(crate) mod contain;
 pub(crate) mod foldhash;
+pub(crate) mod memchr;
 pub(crate) mod path;
 pub(crate) mod refcount;
 pub(crate) mod sql;

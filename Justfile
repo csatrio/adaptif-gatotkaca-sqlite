@@ -81,6 +81,8 @@ fast_deadline := "180"
 # reason rust-toolchain.toml pins stable: miri's checks and flags change from one nightly to the next.
 nightly := "nightly"
 full_deadline := "1800"
+# Copies of battle-tested libraries (src/helpers/AGENTS.md): their tests are not run under miri.
+copied_code := "--skip helpers::foldhash:: --skip helpers::memchr::"
 miri_flags := "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
 
 # watch <name> <ceiling seconds> <must run a test: 0|1> <command...>
@@ -197,7 +199,7 @@ miri-fast *filter:
     unset RUSTC_WRAPPER # miri ignores a wrapper, with a warning per build
     export MIRIFLAGS="{{ miri_flags }}"
     cargo +{{ nightly }} miri test -q --tests --no-run
-    watch miri-fast {{ fast_deadline }} 1 cargo +{{ nightly }} miri test -q --tests {{ filter }} -- --skip full::
+    watch miri-fast {{ fast_deadline }} 1 cargo +{{ nightly }} miri test -q --tests {{ filter }} -- --skip full:: {{ copied_code }}
 
 # Every miri test over sixteen seeds, after the small ones pass.
 miri-full *filter: (miri-fast filter)
@@ -206,7 +208,7 @@ miri-full *filter: (miri-fast filter)
     {{ watch }}
     unset RUSTC_WRAPPER
     export MIRIFLAGS="{{ miri_flags }} -Zmiri-many-seeds=0..16"
-    watch miri-full {{ full_deadline }} 1 cargo +{{ nightly }} miri test -q --tests {{ filter }}
+    watch miri-full {{ full_deadline }} 1 cargo +{{ nightly }} miri test -q --tests {{ filter }} -- {{ copied_code }}
 
 # Small loom models. Their own target directory: `--cfg loom` would rebuild the normal one.
 loom-fast filter="loom":

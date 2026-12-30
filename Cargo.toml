@@ -7,8 +7,8 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 rust-version = "1.93"
-# Zlib: `src/helpers/foldhash/`, copied from the crate of that name.
-license = "(MIT OR Apache-2.0) AND Zlib"
+# Zlib: `src/helpers/foldhash/`, and MIT alone: `src/helpers/memchr/`, each copied from the crate of that name.
+license = "(MIT OR Apache-2.0) AND MIT AND Zlib"
 
 [workspace.dependencies]
 adaptif-gatotkaca-sqlite = { path = "." }
@@ -19,7 +19,6 @@ adaptif-gatotkaca-threadpool-interface = "0.1.0"
 adaptif-gatotkaca-utils = "0.20.0"
 libc = "0.2.191"
 log = "0.4.35"
-memchr = "2.8.4"
 # Not pinned on purpose: always the latest rusqlite. (crates.io refuses "*", so this is a floor with no ceiling.)
 rusqlite = { version = ">=0.44", features = ["bundled", "fallible_uint"] }
 simdutf8 = "0.1.5"
@@ -40,7 +39,7 @@ categories = ["database", "concurrency"]
 # `tests/` is a crate of its own, a member of the workspace.
 autotests = false
 # What goes to crates.io. A list of what to take, so that repo tooling and anything else lying in the tree stays out.
-include = ["/src/**/*.rs", "/src/helpers/foldhash/LICENSE", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
+include = ["/src/**/*.rs", "/src/helpers/*/LICENSE", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 # docs.rs documents every feature, so the methods behind the rusqlite features are on the page.
 [package.metadata.docs.rs]
@@ -55,7 +54,6 @@ adaptif-gatotkaca-arc = { workspace = true }
 adaptif-gatotkaca-threadpool-interface = { workspace = true }
 adaptif-gatotkaca-utils = { workspace = true }
 log = { workspace = true }
-memchr = { workspace = true }
 rusqlite = { workspace = true }
 simdutf8 = { workspace = true }
 

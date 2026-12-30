@@ -1,7 +1,7 @@
 //! Byte-level helpers for the string work on the read and write paths: skipping blanks and comments, reading a word or
 //! a name, finding whole words, and quoting text and identifiers.
 //!
-//! Each works on bytes, never decodes `char`s, and hands the long searches to SIMD code: `memchr` for bytes and words. Short text, where starting a SIMD search costs more than it saves, is done byte by byte.
+//! Each works on bytes, never decodes `char`s, and hands the long searches to SIMD code (`helpers/memchr/`). Short text, where starting a SIMD search costs more than it saves, is done byte by byte.
 //! (Measured: a whole-word search runs about 4 times as fast as a `char`-based one at 100 bytes, 8 times at 1 KB.)
 
 // ============================================================================
@@ -9,7 +9,7 @@
 // ============================================================================
 
 use crate::contracts::constants;
-use memchr::{
+use crate::helpers::memchr::{
     memchr,
     memmem::{self, Finder},
 };
@@ -134,7 +134,7 @@ macro_rules! sql_words {
         $vis static $name: $crate::helpers::sqlscan::GkSqlWords = {
             const WORDS: &[&str] = &[$($word),+];
             ::std::thread_local! {
-                static FINDERS: Box<[::memchr::memmem::Finder<'static>]> = $crate::helpers::sqlscan::finders(WORDS);
+                static FINDERS: Box<[$crate::helpers::memchr::memmem::Finder<'static>]> = $crate::helpers::sqlscan::finders(WORDS);
             }
             $crate::helpers::sqlscan::GkSqlWords::new(WORDS, &FINDERS)
         };

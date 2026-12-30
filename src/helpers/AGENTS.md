@@ -9,6 +9,7 @@ Scope: `src/helpers/`. Above it: [src](../AGENTS.md), [root](../../AGENTS.md).
 | `connection.rs` | questions to a `rusqlite` connection and about its errors |
 | `contain.rs` | `contain`: a panic goes no further |
 | `foldhash/` | `RandomState`, the hash of maps keyed by text: copied from foldhash 0.2.0 |
+| `memchr/` | search for a byte or a word with SIMD: copied from memchr 2.8.4 |
 | `path.rs` | what a database's path or `file:` URI says |
 | `refcount.rs` | `intrusive_refcount!` |
 | `sql.rs` | SQL statements put together; keys of registrations |
@@ -31,11 +32,14 @@ Scope: `src/helpers/`. Above it: [src](../AGENTS.md), [root](../../AGENTS.md).
 | a constant | move it to `contracts/constants.rs`; an error message stays in `error.rs`, named by the caller |
 | crate state (a slot, a queue) | it is no helper: leave it with the state |
 
-## `foldhash/`: another author's code
+## `foldhash/` and `memchr/`: other authors' code
 
-- Keep each file's attribution and `LICENSE` (Zlib). State every change to the code at the head of its file.
-- Its hashes stay the original's: `tests/unit/helpers/foldhash.rs`.
+- Keep each file's attribution and the folder's `LICENSE`. State every change to the code at the head of its file.
+- The results stay the original's: `tests/unit/helpers/foldhash.rs`, `tests/unit/helpers/memchr.rs`.
 - Take over a fix of the original by hand; the version it is from is in `mod.rs`.
+- `memchr/` on x86_64 compiles neither `*_aarch64.rs` nor `byte_fallback.rs`, and the gate sees neither. After a change, check them
+  in a crate of the folder alone (`--target aarch64-unknown-linux-gnu`).
+- Not run under miri, in any recipe or gate (owner; `copied_code` in the Justfile).
 
 ## Adding one
 

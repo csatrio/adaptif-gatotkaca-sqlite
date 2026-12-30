@@ -22,7 +22,6 @@ log = { workspace = true }
 # manifest's.
 adaptif-gatotkaca-arc = { workspace = true }
 adaptif-gatotkaca-threadpool-interface = { workspace = true }
-memchr = { workspace = true }
 rusqlite = { workspace = true }
 simdutf8 = { workspace = true }
 # A folder that is removed when its test ends: std has none.
