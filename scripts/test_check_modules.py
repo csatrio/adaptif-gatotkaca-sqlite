@@ -140,6 +140,13 @@ class Check(unittest.TestCase):
             "pub(crate) mod a;\n#[path = \"b.rs\"]\npub mod b;\nuse std::{\n    fmt,\n    io::{self, Read},\n};\n"
         )
 
+    def test_a_const_fn_is_found_under_its_name(self):
+        self.check(
+            "import cycle (2 files",
+            part__a="use crate::b::B;\nstruct A(B);\nconst fn of(a: A) {}\n",
+            part__b="use crate::a::of;\nstruct B;\nfn f(b: B) { of(b) }\n",
+        )
+
     def test_a_path_it_cannot_resolve_is_an_error(self):
         self.check("cannot tell where `crate::nowhere::X` leads", part__b="use crate::nowhere::X;\nstruct B(X);\n")
 

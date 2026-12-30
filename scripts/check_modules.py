@@ -37,7 +37,7 @@ INTERFACE = "contracts"
 BELOW = {(INTERFACE, BOTTOM), (INTERFACE, "constants")}
 # Types of the crate's own that parts share and that stay beside their code: `unsafe` code there relies on their fields,
 # which only stay private in the file that defines them (src/contracts/AGENTS.md).
-KEPT = {"GkSetupList", "GkSlotRegistry", "GkStackReply", "GkThreadSlot"}
+KEPT = {"GkSetupList", "GkSlotRegistry", "GkStackReply", "GkThreadSlot", "RandomState"}
 # The files that only declare modules and re-export.
 ROOTS = ("lib.rs", "main.rs", "mod.rs")
 # Where a name leads that another crate defines.
@@ -47,7 +47,7 @@ IDENT = r"[A-Za-z_]\w*"
 PATH = re.compile(rf"(?<![\w:.$'])(?:\$?{IDENT})(?:\s*::\s*{IDENT})+(?!\w)")
 WORD = re.compile(rf"(?<![\w:.$'])({IDENT})\b(?!\s*::)")
 ITEM = re.compile(
-    rf"(?<!['\w])(?:fn|struct|enum|union|trait|type|const|static|mod|macro_rules!)\s+(?:mut\s+)?({IDENT})"
+    rf"(?<!['\w])(?:fn|struct|enum|union|trait|type|const(?!\s+(?:unsafe\s+)?fn\b)|static|mod|macro_rules!)\s+(?:mut\s+)?({IDENT})"
 )
 SQL_WORDS = re.compile(rf"\bsql_words!\(\s*(?:pub(?:\([a-z]+\))?\s+)?({IDENT})\s*=")
 USE = re.compile(r"(?<![\w$])use\s+([^;]+);")

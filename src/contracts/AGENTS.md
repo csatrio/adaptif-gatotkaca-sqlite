@@ -31,8 +31,8 @@ their own.
 - Every `pub` type, and every `pub(crate)` type two parts use. A part is a folder of `src/` or a file at its root.
 - A constant that is part of a type: what a field takes (`CTL_*`), a limit, a default. Associated constants stay in the `impl`.
 - Every constant string but error messages: `constants.rs`, `pub(crate)`. That file imports nothing.
-- Exceptions, `KEPT` in `scripts/check_modules.py`: `GkThreadSlot`, `GkSlotRegistry`, `GkSetupList`, `GkStackReply`. `unsafe`
-  code relies on their private fields. Add one only for that reason, and say so.
+- Exceptions, `KEPT` in `scripts/check_modules.py`: `GkThreadSlot`, `GkSlotRegistry`, `GkSetupList`, `GkStackReply`,
+  `RandomState` (`helpers/foldhash/`). `unsafe` code relies on their private fields. Add one only for that reason, and say so.
 
 ## What does not
 

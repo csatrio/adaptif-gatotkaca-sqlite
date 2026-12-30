@@ -4,10 +4,10 @@
 
 use crate::contracts::constants;
 use crate::contracts::*;
+use crate::helpers::foldhash::RandomState;
 use crate::helpers::sqlscan::{
     calls_function, explains_a_pragma, skip_blank, split_name, split_word, sql_words,
 };
-use foldhash::fast::RandomState;
 use rusqlite::{Batch, Connection, fallible_iterator::FallibleIterator};
 use std::{cell::RefCell, collections::HashMap};
 

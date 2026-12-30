@@ -35,7 +35,7 @@ Why it is built this way is in [DESIGN.md](DESIGN.md); how it compares with rusq
 - **Native Query Classification**:
   - Statements are classified directly via SQLite's native `sqlite3_stmt_readonly` on the thread-local reader (`GkSqliteReader`), except those whose text settles it: transaction control, statements about the connection, and `CREATE`, `DROP` and `REINDEX`, which SQLite calls read-only when they have nothing to do at the time.
   - Non-readonly statements are dropped immediately without entering the compiled statement cache, avoiding statement cache pollution.
-  - The verdict is remembered per thread, keyed by SQL text (`router::cached_readonly`, capped at 4096 entries). A repeated statement is classified with one hash lookup: no parse and no borrow of the reader connection. The map hashes with foldhash rather than SipHash.
+  - The verdict is remembered per thread, keyed by SQL text (`router::cached_readonly`, capped at 4096 entries). A repeated statement is classified with one hash lookup: no parse and no borrow of the reader connection. The map hashes with foldhash rather than SipHash (`src/helpers/foldhash/`, copied from the crate).
 - **Prepared Statements Everywhere**:
   - Reader and writer connections keep 256 cached statements (`STATEMENT_CACHE_CAPACITY`; rusqlite's default of 16 thrashes quickly).
   - The writer's control statements (`BEGIN IMMEDIATE`, `COMMIT`, and `SAVEPOINT`/`RELEASE`/`ROLLBACK TO` for multi-statement commands) run through that cache with constant SQL text (the savepoint is always `_gk_writer`; names that start with `_gk_` are the crate's). A single `Execute` runs without a savepoint: SQLite already undoes a failed single statement.
@@ -855,5 +855,7 @@ Licensed under either of
 - MIT license ([LICENSE-MIT](LICENSE-MIT))
 
 at your option.
+
+`src/helpers/foldhash/` is an altered copy of part of [foldhash](https://github.com/orlp/foldhash), copyright (c) 2024 Orson Peters, under the [Zlib license](src/helpers/foldhash/LICENSE).
 
 Copyright (c) 2026 [PT Adaptif Sinergi Dinamis](https://adaptif.co.id/).
