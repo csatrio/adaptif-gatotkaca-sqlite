@@ -4,7 +4,10 @@
 use crate::fixtures::open;
 use crate::fixtures::shared;
 use adaptif_gatotkaca_sqlite::contracts::*;
-use adaptif_gatotkaca_sqlite::{CTL_SHUTDOWN, GkSqliteDb, GkSqliteMsg};
+use adaptif_gatotkaca_sqlite::{
+    CTL_SHUTDOWN, GkCallerId, GkReplyReceiver, GkReplySender, GkSqliteDb, GkSqliteError,
+    GkSqliteErrorCode, GkSqliteMsg, GkSqliteWriteOutcome, GkTransactionBody,
+};
 use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
@@ -132,6 +135,115 @@ fn callers_waiting_behind_a_transaction_at_shutdown_are_told_the_writer_is_dead(
         wrong, 0,
         "{wrong} of {ROUNDS} waiters were told of a panic that never was"
     );
+}
+
+// ============================================================================
+// Closures whose destructor panics, refused at a shutdown
+// ============================================================================
+
+struct GkPanicsOnDrop;
+
+impl Drop for GkPanicsOnDrop {
+    fn drop(&mut self) {
+        panic!("expected by the test: a destructor");
+    }
+}
+
+type GkAnswer = GkReplyReceiver<Result<GkSqliteWriteOutcome, GkSqliteError>>;
+
+/// Sends a transaction whose closure panics as it is dropped unrun.
+fn send_panicking(db: &GkSqliteDb) -> GkAnswer {
+    let held = GkPanicsOnDrop;
+    let closure = GkTransactionBody::new(move |_| {
+        std::mem::forget(held);
+        Ok(())
+    });
+    let (reply, answer) = GkReplySender::channel();
+    let caller = GkCallerId::current();
+    let sent = db.writer_sender().send(GkSqliteMsg::TransactionClosure {
+        caller,
+        closure,
+        reply,
+    });
+    assert!(sent.is_ok(), "the writer takes the message");
+    answer
+}
+
+/// Every one is answered, that the writer is gone, and each panic is told.
+fn all_refused(db: &GkSqliteDb, answers: Vec<GkAnswer>) {
+    let sent = answers.len();
+    for answer in answers {
+        let answer = match answer.wait_timeout(Duration::from_secs(10)) {
+            Ok(answer) => answer.map_err(std::io::Error::from),
+            Err(e) => Err(e.into()),
+        };
+        assert_eq!(
+            kind(&answer),
+            format!("{:?}", GkSqliteErrorCode::WRITER_DEAD)
+        );
+    }
+    let errors = db.background_errors();
+    for _ in 0..sent {
+        let error = errors.take().expect("each panic is told");
+        assert_eq!(error.error_code(), GkSqliteErrorCode::CLOSURE_DROP_PANICKED);
+        assert!(
+            error
+                .to_string()
+                .ends_with("expected by the test: a destructor")
+        );
+    }
+    assert!(
+        errors.take().is_none(),
+        "and nothing else: the writer did not panic"
+    );
+}
+
+/// They were dropped together: the second panic came while the first unwound, which ends the process.
+#[test]
+fn closures_that_panic_when_dropped_waiting_at_a_shutdown_are_each_told() {
+    if !crate::fixtures::in_child(concat!(
+        module_path!(),
+        "::closures_that_panic_when_dropped_waiting_at_a_shutdown_are_each_told"
+    )) {
+        return;
+    }
+    let (_dir, db) = open();
+    let _session = db.begin_session().unwrap();
+    let answers = (0..3).map(|_| send_panicking(&db)).collect();
+    shutdown(&db);
+    all_refused(&db, answers);
+}
+
+/// Sent after the shutdown, they are still in the queue when the writer stops. The first panic leaked what was queued
+/// behind it, and whoever waited for that waited for ever.
+#[test]
+fn closures_that_panic_when_dropped_in_the_queue_at_a_shutdown_are_each_told() {
+    if !crate::fixtures::in_child(concat!(
+        module_path!(),
+        "::closures_that_panic_when_dropped_in_the_queue_at_a_shutdown_are_each_told"
+    )) {
+        return;
+    }
+    let (_dir, db) = open();
+    let _session = db.begin_session().unwrap();
+    // The writer is busy with a setting, which waits for no transaction, until all is sent.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (reply, stalled) = GkReplySender::channel();
+    let sent = db.writer_sender().send(GkSqliteMsg::Connection {
+        caller: GkCallerId::current(),
+        closure: GkTransactionBody::new(move |_| {
+            let _ = wait.recv();
+            Ok(())
+        }),
+        reply,
+        setting: true,
+    });
+    assert!(sent.is_ok(), "the writer takes the message");
+    shutdown(&db);
+    let answers = (0..3).map(|_| send_panicking(&db)).collect();
+    go.send(()).unwrap();
+    assert!(stalled.wait().unwrap().is_ok());
+    all_refused(&db, answers);
 }
 
 // ============================================================================

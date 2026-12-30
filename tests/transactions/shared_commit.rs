@@ -5,7 +5,8 @@ use crate::fixtures::open;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
     GkArc, GkCallerId, GkReplySender, GkSqlText, GkSqliteConfig, GkSqliteDb, GkSqliteErrorCode,
-    GkSqliteMsg, GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome, rusqlite,
+    GkSqliteMsg, GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome, GkThreadOptions,
+    rusqlite,
 };
 use rusqlite::Connection;
 use std::{
@@ -142,6 +143,38 @@ fn a_begin_from_a_thread_that_exited_does_not_hold_the_writer() {
         answer.is_ok(),
         "2 s after the thread exited, a write is still answered {answer:?}: its transaction holds the writer"
     );
+}
+
+/// Threads send `BEGIN` while another caller holds the writer, and exit. The writer rolls each back as its turn comes, one
+/// after the other: it did so one inside the other, and enough of them overflowed its stack, which ends the process. In a
+/// child process, for that; with the smallest stack, so that few threads are enough.
+#[test]
+fn many_begins_from_threads_that_exited_do_not_overflow_the_writer() {
+    if !crate::fixtures::in_child(concat!(
+        module_path!(),
+        "::many_begins_from_threads_that_exited_do_not_overflow_the_writer"
+    )) {
+        return;
+    }
+    let dir = crate::fixtures::tempdir();
+    let config = GkSqliteConfig {
+        writer_thread: GkThreadOptions::default().stack_size(128 << 10),
+        busy_timeout: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let db = GkSqliteDb::open(dir.path().join("a.db").to_str().unwrap(), config).unwrap();
+    db.execute_batch("CREATE TABLE t(x)").unwrap();
+    let session = db.begin_session().unwrap();
+    for _ in 0..500 {
+        thread::scope(|scope| {
+            scope.spawn(|| drop(db.execute_async("BEGIN", ())));
+        });
+    }
+    // Queued behind them, and run after them.
+    let write = db.execute_async("INSERT INTO t VALUES (1)", ());
+    db.end_session(session, true).unwrap();
+    assert_eq!(crate::fixtures::block_on(write).unwrap().rows, 1);
+    assert_eq!(count(&db, "SELECT count(*) FROM t"), 1);
 }
 
 /// The writes that share the batch with one that breaks a deferred key are kept, each once: they run again alone.

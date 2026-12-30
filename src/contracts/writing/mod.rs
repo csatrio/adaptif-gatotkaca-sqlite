@@ -14,7 +14,7 @@ pub use message::{
     GkInternalMsg, GkSavepointAction, GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand,
     GkTransactionBody, GkWriterBody,
 };
-pub(crate) use message::{GkBeginTicket, GkCounterReply};
+pub(crate) use message::{GkBeginTicket, GkBodyFn, GkCounterReply};
 pub use queue::{
     DEFAULT_WRITER_QUEUE_CAPACITY, GkQueueConfiguration, GkQueueError, GkQueueReceiver,
     GkQueueSender, GkWriterQueueConfig, GkWriterRx, GkWriterTx, TREIBER_MAX_SLAB_NODES,

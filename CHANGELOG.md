@@ -40,6 +40,9 @@
 - The sources are in `src/`, in a folder for each part.
 
 ### Fixed
+- Many threads that sent a `BEGIN` with `execute_async` while another caller held the writer, and exited, overflowed the writer's stack, which ends the process (some 1500 with the default stack, 100 with the smallest). Their transactions are rolled back one after the other.
+- Two waiting closures whose captured values panic when dropped ended the process if the writer was shut down before it ran them. Each is dropped on its own, and its panic kept as `CLOSURE_DROP_PANICKED`, which was not kept for one either.
+- Such a closure still in the queue as the writer stopped could leave the callers queued behind it waiting for ever. They are answered `WRITER_DEAD`.
 - A write to a view with an `INSTEAD OF` trigger was refused (`cannot modify v because it is a view`): the thread's reader, a read-only connection, cannot prepare one, and its refusal was taken for the statement's. The writer decides.
 - `open` accepted some databases in memory that SQLite gives to each connection apart: a URI with no name in a shared cache (`file:?mode=memory&cache=shared`), and the `memdb` name `/`. Writes went to one database and reads to another, empty one. It refuses them, as the others.
 - Of a `vfs` given twice in a URI the first was looked at; SQLite takes the last. A `memdb` name that starts with `\` is shared, and is no longer refused.

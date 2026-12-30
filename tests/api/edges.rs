@@ -539,11 +539,16 @@ fn a_small_writer_stack_fails_open_instead_of_aborting_the_process() {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "a_small_writer_stack_fails_open_instead_of_aborting_the_process",
+                "api::edges::a_small_writer_stack_fails_open_instead_of_aborting_the_process",
             ])
             .env("HUNT_WRITER_STACK", bytes.to_string())
             .output()
             .unwrap();
+        // A name that matches no test passes too.
+        assert!(
+            !String::from_utf8_lossy(&child.stdout).contains("running 0 tests"),
+            "the child found no test of that name"
+        );
         assert!(
             child.status.success(),
             "stack_size({bytes}): the process died: {:?}\n{}",

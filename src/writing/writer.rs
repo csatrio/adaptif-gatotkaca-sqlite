@@ -159,8 +159,24 @@ impl GkWriterBody for GkTransactionBody {
         Self(Box::new(f))
     }
 
-    fn call(self, conn: &mut Connection) -> Result<(), GkSqliteError> {
-        (self.0)(conn)
+    fn call(mut self, conn: &mut Connection) -> Result<(), GkSqliteError> {
+        self.take()(conn)
+    }
+}
+
+impl GkTransactionBody {
+    /// The closure, with one that does nothing left in its place (it captures nothing: its box allocates nothing).
+    fn take(&mut self) -> Box<GkBodyFn> {
+        std::mem::replace(&mut self.0, Box::new(|_| Ok(())))
+    }
+}
+
+impl Drop for GkTransactionBody {
+    /// What the closure captured may panic when dropped. `discard` tells of it; here is the net under a body dropped
+    /// with whatever holds it (a message the queue still had as it closed): the rest of that is dropped too, and
+    /// whoever waits for it answered.
+    fn drop(&mut self) {
+        contain(|| drop(self.take()));
     }
 }
 
@@ -269,13 +285,33 @@ fn run_body(
 
 /// Drops a body of `caller`'s that will not run. What it captured may panic when dropped: the caller is told by their next
 /// call, since this one has an error of its own.
-fn discard(body: GkTransactionBody, caller: GkCallerId, errors: &GkBackgroundErrors) {
-    if let Err(message) = contain_message(|| drop(body)) {
+fn discard(mut body: GkTransactionBody, caller: GkCallerId, errors: &GkBackgroundErrors) {
+    if let Err(message) = contain_message(|| drop(body.take())) {
         errors.report(
             caller.raw(),
             GkSqliteErrorCode::CLOSURE_DROP_PANICKED,
             message.into(),
         );
+    }
+}
+
+/// Drops a message the writer will not take any more: its reply says that the writer is gone.
+fn refuse(msg: GkSqliteMsg, errors: &GkBackgroundErrors) {
+    match msg {
+        // The reply is bound, to drop last: whoever waits for it finds the panic of the closure reported.
+        GkSqliteMsg::TransactionClosure {
+            caller,
+            closure,
+            reply: _reply,
+        } => discard(closure, caller, errors),
+        GkSqliteMsg::Connection {
+            caller,
+            closure,
+            reply: _reply,
+            ..
+        } => discard(closure, caller, errors),
+        // Nothing of the application's is in the others.
+        _ => {}
     }
 }
 
@@ -436,7 +472,9 @@ impl GkWriterSeat {
     unsafe fn close(&self) {
         self.owner.store(SEAT_CLOSED, Ordering::Release);
         // SAFETY: from the contract, this thread holds the seat, and `SEAT_CLOSED` keeps callers out.
-        drop(unsafe { (*self.writer.get()).take() });
+        if let Some(mut writer) = unsafe { (*self.writer.get()).take() } {
+            writer.refuse_waiting();
+        }
     }
 }
 
@@ -1751,7 +1789,9 @@ impl GkWriter {
         Err(GkSqliteError::invalid(error::SLOTLESS_TRANSACTION))
     }
 
-    /// Rolls back the transaction of the thread `caller`, which holds the writer and has exited.
+    /// Rolls back the transaction of the thread `caller`, which holds the writer and has exited. What waited behind it
+    /// is the caller's to run (`drain_pending`), and not run here: a job that comes here may be one `drain_pending` is
+    /// running, and each such job would go one deeper into the stack.
     fn abandon(&mut self, caller: GkCallerId) {
         self.errors.report(
             TO_NOBODY,
@@ -1760,8 +1800,14 @@ impl GkWriter {
         );
         remember_departed(&mut self.departed, caller);
         self.release(false);
-        // What it queued behind its own transaction fails now, as `departed`.
-        self.drain_pending();
+    }
+
+    /// Answers what still waits as the writer stops. One at a time: dropped together, two closures that panic as they
+    /// drop would end the process.
+    fn refuse_waiting(&mut self) {
+        for (caller, job, _) in self.pending_jobs.drain(..) {
+            job.fail(caller, GkSqliteErrorCode::WRITER_DEAD.error(), &self.errors);
+        }
     }
 
     /// The held transaction is idle from now on: from the end of its last statement, so that a long one is not
@@ -1844,6 +1890,9 @@ impl GkWriter {
             && let Some((GkHolder::Caller(caller), _)) = self.lease
         {
             self.abandon(caller);
+            // Before the message at hand: what it queued behind its own transaction fails now, as `departed`, and what
+            // others queued runs in its turn.
+            self.drain_pending();
         }
     }
 
@@ -2642,6 +2691,13 @@ fn run_writer_loop(
     });
     // SAFETY: the writer thread holds the seat (it reclaims it before every message), and `writer` is not used again.
     contain(|| unsafe { seat.close() });
+    // What was queued behind a shutdown that did not wait for it.
+    contain(|| {
+        while let Some(msg) = ahead.take().or_else(|| receiver.try_recv()) {
+            receiver.taken();
+            refuse(msg, &errors);
+        }
+    });
 }
 
 /// Why the writer's loop ended without a panic.

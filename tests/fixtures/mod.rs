@@ -6,11 +6,13 @@
 //! it), sets anything, registers or attaches anything, counts what the connection has done (`changes()` in SQL,
 //! commits), needs the writer idle, or closes the database. That costs about a millisecond.
 
+mod child;
 mod databases;
 mod engine;
 mod folder;
 mod waits;
 
+pub use child::in_child;
 pub use databases::{int, ints, open, open_in, open_with};
 pub use engine::shared;
 pub use folder::tempdir;

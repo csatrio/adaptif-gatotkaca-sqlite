@@ -877,7 +877,7 @@ All tests of the public API but two are one binary, `sqlite_suite` (`tests/suite
 
 | Folder | File | What |
 |---|---|---|
-| `fixtures/` | `folder.rs`, `databases.rs`, `engine.rs`, `waits.rs` | what the tests share: folders in memory, a database of a test's own, the engine loaded once for the whole run (`shared`), waits with a deadline |
+| `fixtures/` | `folder.rs`, `databases.rs`, `engine.rs`, `waits.rs`, `child.rs` | what the tests share: folders in memory, a process of a test's own, a database of a test's own, the engine loaded once for the whole run (`shared`), waits with a deadline |
 | `goals/` | `design_goals.rs` | the design goals: no `SQLITE_BUSY`, shared commits, no panic kills the writer |
 | `parity/` | `connection.rs` | what a `rusqlite` program expects: connection statements, attached and temporary tables, parameters, rows |
 | | `rusqlite_api.rs` | the mirrored `Connection` API: parameters, query and pragma helpers, state, settings on every connection, hooks, backup, blobs, serialization, guards |

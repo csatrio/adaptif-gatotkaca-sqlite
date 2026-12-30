@@ -7,6 +7,7 @@ Scope: `tests/fixtures/`. Above it: [tests](../AGENTS.md), [root](../../AGENTS.m
 | `folder.rs` | `tempdir`: a folder in memory |
 | `databases.rs` | `open`, `open_with`, `open_in`: a database of the test's own; `int`, `ints` |
 | `engine.rs` | `shared`: the engine loaded once for the run |
+| `child.rs` | `in_child`: a test in a process of its own, for what would end the process |
 | `waits.rs` | `block_on`, with a deadline; the watchdog |
 
 - A helper two test files need goes here, re-exported in `mod.rs`.

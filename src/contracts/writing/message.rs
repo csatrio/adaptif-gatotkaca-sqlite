@@ -34,7 +34,7 @@ pub const CTL_SET_AUTOBATCH: u32 = 6;
 pub(crate) type GkCounterReply = GkReplySender<Result<u64, GkSqliteError>>;
 
 /// The closure in a [`GkTransactionBody`].
-type GkBodyFn = dyn FnOnce(&mut Connection) -> Result<(), GkSqliteError> + Send;
+pub(crate) type GkBodyFn = dyn FnOnce(&mut Connection) -> Result<(), GkSqliteError> + Send;
 
 /// A write transaction body run on the writer thread.
 pub struct GkTransactionBody(pub(crate) Box<GkBodyFn>);

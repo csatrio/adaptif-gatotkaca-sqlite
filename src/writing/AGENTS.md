@@ -17,6 +17,8 @@ Read `DESIGN.md`, "The write path", first.
   `contain` (`helpers/contain.rs`), which also drops the panic payload.
 - `recover` is a net under the loop: don't rely on it for code you can name.
 - No `unwrap`, `expect` or indexing in the writer's own code.
+- No recursion over what is queued: nothing a job runs calls `drain_pending`. A stack overflow is not a panic: it ends the process.
+- Closures that will not run are dropped one at a time (`discard`), never with the collection that holds them.
 
 ## Writes
 

@@ -118,9 +118,12 @@ Not defects: the owner chose these where goals pull apart.
 
 A panic never kills the writer thread: one in a closure fails that call (`Panic`), one in a waker is contained, and any
 other is caught around the writer's loop, which rolls back what was open, answers whoever was waiting, and goes on.
-Two cases no Rust code can catch, and both end the whole process rather than the writer alone: a build with
-`panic = "abort"`, and a panic that unwinds into SQLite's C code (rusqlite catches the callbacks, not every destructor
-SQLite runs).
+What no Rust code can catch ends the whole process rather than the writer alone:
+
+- a build with `panic = "abort"`;
+- a panic that unwinds into SQLite's C code (rusqlite catches the callbacks, not every destructor SQLite runs);
+- a panic while another unwinds: in the application's panic hook, or of two values one closure captured;
+- a stack overflow: an SQL expression nested deeper than the writer's stack has room for (`writer_thread`).
 
 ## What cannot be the same
 
