@@ -32,7 +32,7 @@ pub struct GkParamsFromIter<I>(pub(crate) I);
 // ============================================================================
 
 /// One value a statement can bind: numbers, `bool`, text, bytes, `Option` of these, `rusqlite`'s `Value`, and
-/// references to them. Any other `ToSql` type, those of rusqlite's `chrono`, `uuid`, `serde_json`, `time`, `url` and
+/// references to them. Any other `ToSql` type, those of rusqlite's `chrono`, `uuid`, `time`, `url` and
 /// `jiff` features included, binds wrapped in [`GkToSql`](crate::GkToSql). A type of your own may implement this
 /// instead. A conversion that fails comes back as the error of the call.
 pub trait GkParam {

@@ -32,7 +32,7 @@ pub enum GkSqliteValue {
 
 /// A value from anything rusqlite can bind.
 pub trait GkFromToSql: Sized {
-    /// A parameter from anything rusqlite can bind, such as the types its `chrono`, `uuid` or `serde_json` features
+    /// A parameter from anything rusqlite can bind, such as the types its `chrono`, `uuid` or `time` features
     /// add, or a type of your own. The value is bound to an in-memory connection of the calling thread and read back,
     /// which costs a statement: a type with a [`GkParam`](crate::GkParam) implementation converts without it. A pointer
     /// (rusqlite's `pointer` and `array` features) is an error.

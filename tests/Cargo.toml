@@ -42,7 +42,6 @@ chrono = ["adaptif-gatotkaca-sqlite/chrono"]
 collation = ["adaptif-gatotkaca-sqlite/collation"]
 column_decltype = ["adaptif-gatotkaca-sqlite/column_decltype"]
 column_metadata = ["adaptif-gatotkaca-sqlite/column_metadata"]
-csvtab = ["vtab", "adaptif-gatotkaca-sqlite/csvtab"]
 extra_check = ["adaptif-gatotkaca-sqlite/extra_check"]
 functions = ["adaptif-gatotkaca-sqlite/functions"]
 hooks = ["wal", "adaptif-gatotkaca-sqlite/hooks"]
@@ -52,11 +51,8 @@ limits = ["adaptif-gatotkaca-sqlite/limits"]
 load_extension = ["adaptif-gatotkaca-sqlite/load_extension"]
 modern_sqlite = ["adaptif-gatotkaca-sqlite/modern_sqlite"]
 pointer = ["adaptif-gatotkaca-sqlite/pointer"]
-preupdate_hook = ["hooks", "adaptif-gatotkaca-sqlite/preupdate_hook"]
-serde_json = ["adaptif-gatotkaca-sqlite/serde_json"]
 serialize = ["adaptif-gatotkaca-sqlite/serialize"]
 series = ["vtab", "adaptif-gatotkaca-sqlite/series"]
-session = ["hooks", "adaptif-gatotkaca-sqlite/session"]
 time = ["adaptif-gatotkaca-sqlite/time"]
 trace = ["adaptif-gatotkaca-sqlite/trace"]
 unlock_notify = ["adaptif-gatotkaca-sqlite/unlock_notify"]
@@ -74,7 +70,6 @@ modern-full = [
     "collation",
     "column_metadata",
     "column_decltype",
-    "csvtab",
     "extra_check",
     "functions",
     "hooks",
@@ -82,7 +77,6 @@ modern-full = [
     "jiff",
     "limits",
     "load_extension",
-    "serde_json",
     "serialize",
     "series",
     "time",

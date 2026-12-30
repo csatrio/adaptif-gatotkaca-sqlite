@@ -39,7 +39,7 @@ build-rust:
 fmt-rust:
     cargo fmt --all
 
-each_feature := "--features=" + replace("backup blob collation functions hooks limits load_extension preupdate_hook serialize trace window", " ", " --features=")
+each_feature := "--features=" + replace("backup blob collation functions hooks limits load_extension serialize trace window", " ", " --features=")
 
 # What crosses the crate's boundary is a method of a trait in `src/contracts/`: no public function and no public trait
 # anywhere else (src/AGENTS.md, "Code rules").

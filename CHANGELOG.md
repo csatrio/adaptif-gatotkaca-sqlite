@@ -13,11 +13,12 @@
   - `GkReadPool::with_pool` takes an executor that is `'static`, which reading through it needed already.
   - `queue::sweep_thread_senders` and `setup::GkConnectionSetup` are no longer public: only the crate had a use for them.
 - Every public type and trait is in `contracts`, and at the crate's root; there is no other path. The modules `async_api`, `caller`, `config`, `counter`, `error`, `pragma`, `queue`, `read_pool`, `reader`, `reply`, `router`, `rows`, `setup`, `sqltext`, `thread_options`, `u64map` and `writer` are private now: write `adaptif_gatotkaca_sqlite::GkPragmaError`, not `adaptif_gatotkaca_sqlite::pragma::GkPragmaError`. A name used from the root (`GkSqliteDb`, `GkSqliteConfig`, ...) stays as it was.
+- The features `csvtab`, `serde_json`, `preupdate_hook` and `session` are gone, and with `preupdate_hook` the method and trait of that name (`GkPreupdateHook`): they brought in `csv`, `serde_json` and `bindgen`, and with them the `memchr` crate. `modern-full` no longer turns the first two on. An application that needs one turns it on in a `rusqlite` dependency of its own (README, "rusqlite's API").
 - `GkReplyError` has `code()`, as the other errors do.
 
 ### Changed
 - `foldhash` is no longer a direct dependency: the part the crate uses is in `src/helpers/foldhash/`, under its Zlib license, so the crate's license is `(MIT OR Apache-2.0) AND MIT AND Zlib`, with the next entry. It hashes as before. rusqlite still brings the `foldhash` crate in, through `hashlink`.
-- `memchr` is no longer a dependency: the part the crate uses is in `src/helpers/memchr/`, under its MIT license. It finds what it found before. The `memchr` crate still comes in with `csvtab`, `serde_json`, `session` or `preupdate_hook`, whose own dependencies need it.
+- `memchr` is no longer a dependency: the part the crate uses is in `src/helpers/memchr/`, under its MIT license. It finds what it found before. No feature brings the `memchr` crate in either.
 - The sources are in `src/`, in a folder for each part. The target of a log record is the module's real path, which now has the folder in it (`adaptif_gatotkaca_sqlite::writing::writer`): filter by the crate's name, not by a module's.
 
 ### Fixed

@@ -123,7 +123,7 @@ fn add_user(to: &impl GkStatements, name: &str) -> Result<i64, GkSqliteErrorEnum
 | `GkDatabase`, `GkStatements`, `GkDatabaseStatements`, `GkTransactions`, `GkSessions`, `GkWriterControl` | the database: opening, statements, transactions, sessions, the writer's modes |
 | `GkAsyncDatabase`, `GkAsyncTransactions`, `GkPooledReads` | its async API, and reads through a pool |
 | `GkConnectionAccess`, `GkConnectionState`, `GkConnectionSettings`, `GkPragmaStatements` | rusqlite's `Connection`, as the database mirrors it |
-| `GkSqlFunctions`, `GkWindowFunctions`, `GkCollations`, `GkLimits`, `GkExtensions`, `GkTracing`, `GkHooks`, `GkPreupdateHook`, `GkBackups`, `GkBlobs`, `GkSerialization` | the same, behind their cargo features |
+| `GkSqlFunctions`, `GkWindowFunctions`, `GkCollations`, `GkLimits`, `GkExtensions`, `GkTracing`, `GkHooks`, `GkBackups`, `GkBlobs`, `GkSerialization` | the same, behind their cargo features |
 | `GkGuard`, `GkTransactionGuard`, `GkSavepointGuard`, and `GkAsync...` of each | the guards |
 | `GkConfiguration`, `GkConfigurationBuilder`, `GkBudget`, `GkPragmaSet`, `GkThreadSettings`, ... | the settings |
 | `GkParams`, `GkParam`, `GkIntoParams`, `GkParamList`, `GkSqlSource`, `GkSqlClassification`, ... | parameters and SQL text |
@@ -141,7 +141,7 @@ Parameters are anything that implements `GkParams`, as rusqlite's `Params`:
 
 A value (`GkParam`) is a number, `bool`, text, bytes, an `Option` of these, a `rusqlite::types::Value` or `ValueRef`, a reference to one of them, or `i128` with `i128_blob`. `u64` and `usize` fail above `i64::MAX` instead of storing a negative number. A value that does not convert is the error of the call (`ToSqlConversionFailure`). The macros return a `rusqlite::Result<GkSqliteParams>`, which every method takes as it is.
 
-Any other type with rusqlite's `ToSql`, such as those of the `chrono`, `uuid`, `serde_json`, `time`, `url` and `jiff` features (turn the feature on in this crate, see [rusqlite's API](#rusqlites-api)), binds wrapped in `GkToSql`:
+Any other type with rusqlite's `ToSql`, such as those of the `chrono`, `uuid`, `time`, `url` and `jiff` features (turn the feature on in this crate, see [rusqlite's API](#rusqlites-api)), binds wrapped in `GkToSql`:
 
 ```rust
 db.execute("INSERT INTO events (id, at) VALUES (?1, ?2)", (GkToSql(id), GkToSql(created_at)))?;
@@ -279,6 +279,8 @@ A `rusqlite` program has one connection. Here there is a writer connection and a
 adaptif-gatotkaca-sqlite = { version = "0.8", features = ["functions", "hooks", "backup"] } # or "modern-full" for all
 ```
 
+rusqlite's `csvtab`, `serde_json`, `preupdate_hook` and `session` have no feature here, for the crates they bring in (`csv`, `serde_json`, `bindgen`). An application that needs one depends on the same `rusqlite` with that feature: Cargo turns it on for both. A `serde_json::Value` then binds wrapped in `GkToSql`, `csvtab` is loaded with `apply_to_connections`, and the last two are reached through `writer_connection`.
+
 Where each runs, since there are several connections:
 
 | Kind | Methods | Runs on |
@@ -291,7 +293,7 @@ Where each runs, since there are several connections:
 | | `table_exists`, `column_exists` | this thread's reader, then the writer's temporary and attached databases (see `committed_schema_only` below) |
 | | `get_interrupt_handle` | the writer's statement in progress (it may be a batch of several callers' writes) |
 | Every connection | `busy_timeout`, `busy_handler`, `set_prepared_statement_cache_capacity`, `flush_prepared_statement_cache`, `set_db_config`, `set_limit` (`limits`), `create_scalar_function`, `create_aggregate_function`, `remove_function` (`functions`), `create_window_function` (`window`), `create_collation`, `collation_needed`, `remove_collation` (`collation`), `load_extension` (`load_extension`), `trace_v2` (`trace`), `progress_handler`, `authorizer` (`hooks`) | the writer at once, each reader before its next use |
-| Writer hooks | `commit_hook`, `rollback_hook`, `update_hook`, `wal_hook` (`hooks`), `preupdate_hook` (`preupdate_hook`) | the writer; a commit carries a batch of writes. When a commit hook says no, each write of the batch runs again in a commit of its own, about which the hook is asked again |
+| Writer hooks | `commit_hook`, `rollback_hook`, `update_hook`, `wal_hook` (`hooks`) | the writer; a commit carries a batch of writes. When a commit hook says no, each write of the batch runs again in a commit of its own, about which the hook is asked again |
 | Backup | `backup` (`backup`) | this thread's reader: what is committed |
 | | `restore` (`backup`) | the writer, outside any transaction |
 | Blob | `blob_read`, `blob_write` (`blob`): `blob_open` with a closure | a reader; a transaction on the writer |
@@ -302,7 +304,7 @@ Where each runs, since there are several connections:
 What differs:
 
 - **A callback set on every connection is cloned for each**, so it must be `Clone + Send + Sync` (rusqlite's need only `Send`). A closure that captures nothing, or only `Clone` data, is. Hooks set on the writer alone need only `Send`.
-- **`apply_to_connections(|conn, role| ..)`** applies anything else rusqlite sets per connection (a virtual table module of `vtab`, `csvtab`, `array` or `series`, a setting this crate does not wrap) to every connection, as `on_connection_open` does at open. On the writer it runs at once, even inside an open transaction, so it must change settings only. A failure on a reader is that reader's next error. `apply_to_connections_keyed` replaces the earlier setting of its key and keeps its place: a reader opened later applies it before everything registered since, so it must not depend on any of that (a function registered after the key's first use, say), or every new reader fails.
+- **`apply_to_connections(|conn, role| ..)`** applies anything else rusqlite sets per connection (a virtual table module of `vtab`, `array` or `series`, a setting this crate does not wrap) to every connection, as `on_connection_open` does at open. On the writer it runs at once, even inside an open transaction, so it must change settings only. A failure on a reader is that reader's next error. `apply_to_connections_keyed` replaces the earlier setting of its key and keeps its place: a reader opened later applies it before everything registered since, so it must not depend on any of that (a function registered after the key's first use, say), or every new reader fails.
 - **`writer_connection(|conn| ..)`** runs a closure on the writer outside any transaction but the calling thread's own, for the rest of `&mut Connection`.
 - **Transaction guards** are the calling thread's own transaction, as rusqlite's are its connection's: `unchecked_transaction` asks for `BEGIN DEFERRED`, as rusqlite's does, but the write lock is taken at once (`IMMEDIATE`), so that no caller gets `SQLITE_BUSY` later; the thread's other calls on the database join it, writes of other threads wait for it, and ending or dropping it does what rusqlite does, errors included. Their methods are `execute`, `execute_batch`, `execute_insert`, `query_row`, `query_map`, `query_records`, `query_one`, `savepoint`, `commit`, `rollback`, `finish` and the drop behavior. A guard stays on its thread (it is not `Send`); async code uses `transaction_async`.
 - **`last_insert_rowid` and `changes`** are per thread: what the writer connection reported after the calling thread's last synchronous write, through `execute`, `execute_batch`, `execute_many`, a `query_*` call that writes (`INSERT ... RETURNING`), a `transaction` closure (its last statement's rows) or a session. `BEGIN`, `COMMIT` and the like leave them as they were. The `*_async` methods are not counted. After a write that failed, `changes` is still that of the last write that succeeded (rusqlite: 0), and after a statement that changes no row, such as `CREATE TABLE`, it is 0 (rusqlite: the count before it).
@@ -422,7 +424,7 @@ The cargo feature `hooks` (off by default) adds the methods that register hooks,
 adaptif-gatotkaca-sqlite = { version = "0.8", features = ["hooks"] }
 ```
 
-`preupdate_hook`, `session` and `modern-full` turn it on too. `db.commit_hook`, `db.rollback_hook`, `db.update_hook` and `db.wal_hook` register on the writer connection, and `db.authorizer` on every connection; `None` removes a hook. They are rusqlite's hooks, with what follows from one writer serving every caller:
+`modern-full` turns it on too. `db.commit_hook`, `db.rollback_hook`, `db.update_hook` and `db.wal_hook` register on the writer connection, and `db.authorizer` on every connection; `None` removes a hook. They are rusqlite's hooks, with what follows from one writer serving every caller:
 
 - A commit may carry the writes of many callers: your `commit_hook` is asked once for it. Returning `true` rolls that commit back; each of its writes then runs again in a commit of its own, and the hook is asked about each (see [Batching](#batching-autobatch)).
 - An error your `wal_hook` returns is logged and not given to the writers: SQLite runs the hook after the commit.

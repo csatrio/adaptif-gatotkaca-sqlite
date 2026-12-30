@@ -870,18 +870,6 @@ impl GkHooks for GkSqliteDb {
     }
 }
 
-#[cfg(feature = "preupdate_hook")]
-impl GkPreupdateHook for GkSqliteDb {
-    fn preupdate_hook<F>(&self, hook: Option<F>) -> Result<(), GkSqliteErrorEnum>
-    where
-        F: FnMut(rusqlite::hooks::Action, &str, &str, &rusqlite::hooks::PreUpdateCase)
-            + Send
-            + 'static,
-    {
-        self.writer_setting(move |conn| Ok(conn.preupdate_hook(hook)?))
-    }
-}
-
 // ============================================================================
 // Backup, Blob And Serialize Definition
 // ============================================================================

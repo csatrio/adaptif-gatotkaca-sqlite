@@ -186,18 +186,6 @@ pub trait GkHooks {
             + 'static;
 }
 
-/// The hook called before a row changes.
-#[cfg(feature = "preupdate_hook")]
-pub trait GkPreupdateHook {
-    /// Called before every row the writer inserts, updates or deletes, as rusqlite's `preupdate_hook`. `None` removes
-    /// it.
-    fn preupdate_hook<F>(&self, hook: Option<F>) -> Result<(), crate::GkSqliteErrorEnum>
-    where
-        F: FnMut(rusqlite::hooks::Action, &str, &str, &rusqlite::hooks::PreUpdateCase)
-            + Send
-            + 'static;
-}
-
 /// Copying a database to a file and back.
 #[cfg(feature = "backup")]
 pub trait GkBackups {

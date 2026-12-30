@@ -59,7 +59,9 @@ simdutf8 = { workspace = true }
 
 # Each forwards rusqlite's feature of the same name; the methods it adds to `GkSqliteDb` (functions, collations,
 # hooks, backup, blob, ...) are behind it too. A feature also turns on the crate features rusqlite's turns on (`window`
-# brings `functions`), so the methods match. `modern-full` is rusqlite's set of all of them.
+# brings `functions`), so the methods match. `modern-full` is all of them.
+# Left out on purpose, with what they bring in (docs/QA.md, Q18): `csvtab` (csv), `serde_json`, `preupdate_hook` and
+# `session` (bindgen), and rusqlite's own `modern-full`, which has the first two.
 [features]
 default = []
 array = ["vtab", "pointer", "rusqlite/array"]
@@ -69,7 +71,6 @@ chrono = ["rusqlite/chrono"]
 collation = ["rusqlite/collation"]
 column_decltype = ["rusqlite/column_decltype"]
 column_metadata = ["rusqlite/column_metadata"]
-csvtab = ["vtab", "rusqlite/csvtab"]
 extra_check = ["rusqlite/extra_check"]
 functions = ["rusqlite/functions"]
 hooks = ["wal", "rusqlite/hooks"]
@@ -79,11 +80,8 @@ limits = ["rusqlite/limits"]
 load_extension = ["rusqlite/load_extension"]
 modern_sqlite = ["rusqlite/modern_sqlite"]
 pointer = ["rusqlite/pointer"]
-preupdate_hook = ["hooks", "rusqlite/preupdate_hook"]
-serde_json = ["rusqlite/serde_json"]
 serialize = ["rusqlite/serialize"]
 series = ["vtab", "rusqlite/series"]
-session = ["hooks", "rusqlite/session"]
 time = ["rusqlite/time"]
 trace = ["rusqlite/trace"]
 unlock_notify = ["rusqlite/unlock_notify"]
@@ -101,7 +99,6 @@ modern-full = [
     "collation",
     "column_metadata",
     "column_decltype",
-    "csvtab",
     "extra_check",
     "functions",
     "hooks",
@@ -109,7 +106,6 @@ modern-full = [
     "jiff",
     "limits",
     "load_extension",
-    "serde_json",
     "serialize",
     "series",
     "time",
@@ -120,7 +116,6 @@ modern-full = [
     "vtab",
     "wal",
     "window",
-    "rusqlite/modern-full",
 ]
 
 # Copied from the root manifest of adaptif-gatotkaca @ 4f1fa176 (a path dependency's profiles are ignored by its consumer). For

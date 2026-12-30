@@ -28,8 +28,6 @@ pub use features::GkExtensions;
 pub use features::GkHooks;
 #[cfg(feature = "limits")]
 pub use features::GkLimits;
-#[cfg(feature = "preupdate_hook")]
-pub use features::GkPreupdateHook;
 #[cfg(feature = "serialize")]
 pub use features::GkSerialization;
 #[cfg(feature = "functions")]
