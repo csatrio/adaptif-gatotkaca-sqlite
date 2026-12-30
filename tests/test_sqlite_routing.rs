@@ -282,9 +282,7 @@ fn test_08_wal_bounded_checkpoint_loop() {
     for i in 0..8000 {
         db.execute(
             "INSERT INTO wal_stress (payload) VALUES (?1);",
-            (GkSqliteValue::Blob(smallvec::SmallVec::from_slice(
-                &payload,
-            )),),
+            (GkSqliteValue::Blob(payload.clone()),),
         )
         .expect("insert");
 

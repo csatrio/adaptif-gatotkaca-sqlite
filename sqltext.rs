@@ -41,14 +41,14 @@ impl Deref for GkSqlString {
 // SQL Text Definition
 // ============================================================================
 
-/// SQL text handed to the engine. A `&'static str` is carried as is (no copy, no allocation). The SQL of one call is
-/// owned: inline up to 24 bytes, otherwise one allocation. SQL that is cloned many times (one statement for many rows)
-/// is shared, and a clone of it is a reference-count increment; a clone of owned SQL copies it.
+/// SQL text handed to the engine. A `&'static str` is carried as is (no copy, no allocation). SQL that is owned
+/// is a `String`. SQL that is cloned many times (one statement for many rows) is shared, and a clone of it is a
+/// reference-count increment; a clone of owned SQL copies it.
 #[derive(Clone)]
 pub enum GkSqlText {
     /// Constant SQL: zero allocation.
     Static(&'static str),
-    /// The SQL of one call: no allocation up to 24 bytes, one above.
+    /// The SQL of one call, owned.
     Owned(GkCompactStr),
     /// Heap SQL, shared between its clones: two allocations (the text and the struct that counts its owners), then
     /// none per clone.
@@ -56,10 +56,10 @@ pub enum GkSqlText {
 }
 
 impl GkSqlText {
-    /// Copies a borrowed `&str`, inline when it is short.
+    /// Copies a borrowed `&str`.
     #[inline]
     pub fn from_copy(sql: &str) -> Self {
-        Self::Owned(GkCompactStr::new(sql))
+        Self::Owned(sql.to_owned())
     }
 
     /// Copies a borrowed `&str` into shared storage, for SQL that will be cloned many times.
@@ -107,10 +107,9 @@ impl From<&'static str> for GkSqlText {
 }
 
 impl From<String> for GkSqlText {
-    /// Takes the `String`'s buffer over when it is long; short text is moved inline.
     #[inline]
     fn from(sql: String) -> Self {
-        Self::Owned(GkCompactStr::from(sql))
+        Self::Owned(sql)
     }
 }
 

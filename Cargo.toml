@@ -22,11 +22,9 @@ all-features = true
 adaptif-gatotkaca-utils = "0.20.0"
 adaptif-gatotkaca-arc = "0.1.0"
 adaptif-gatotkaca-threadpool-interface = "0.1.0"
-compact_str = "0.10.0"
 log = "0.4.35"
 # Not pinned on purpose: always the latest rusqlite. (crates.io refuses "*", so this is a floor with no ceiling.)
 rusqlite = { version = ">=0.44", features = ["bundled", "fallible_uint"] }
-smallvec = "1.16.5"
 simdutf8 = "0.1.5"
 memchr = "2.8.4"
 foldhash = "0.2.0"

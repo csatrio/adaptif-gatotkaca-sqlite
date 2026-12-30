@@ -425,10 +425,7 @@ impl GkSqlitePragmas {
                     if let Some(requested) = self.journal_mode
                         && !kept.eq_ignore_ascii_case(v)
                     {
-                        return Err(GkSqliteErrorEnum::JournalModeRefused {
-                            kept: kept.into(),
-                            requested,
-                        });
+                        return Err(GkSqliteErrorEnum::JournalModeRefused { kept, requested });
                     }
                     Ok(())
                 }

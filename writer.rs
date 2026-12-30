@@ -33,7 +33,6 @@ use rusqlite::{
     Batch, CachedStatement, Connection, InterruptHandle, OpenFlags, Row, Statement,
     TransactionBehavior, fallible_iterator::FallibleIterator,
 };
-use smallvec::SmallVec;
 use std::{
     cell::{Cell, UnsafeCell},
     collections::VecDeque,
@@ -98,7 +97,7 @@ enum GkInternal {
     /// Savepoints of a session whose guards were dropped unended: each is rolled back to and released, innermost
     /// first, before the message sent after this one. The first that fails stops the rest, as rusqlite's do.
     SessionUnwind {
-        names: SmallVec<[GkCompactStr; 2]>,
+        names: Vec<GkCompactStr>,
         session_id: u64,
     },
     /// The `commit` of an async savepoint guard: `RELEASE`, and when that fails, the undo the guard can no longer ask
@@ -141,7 +140,7 @@ impl GkInternalMsg {
     }
 
     /// Undoes and releases the savepoints `names` (innermost first) of session `session_id`.
-    pub(crate) fn session_unwind(session_id: u64, names: SmallVec<[GkCompactStr; 2]>) -> Self {
+    pub(crate) fn session_unwind(session_id: u64, names: Vec<GkCompactStr>) -> Self {
         Self(GkInternal::SessionUnwind { names, session_id })
     }
 }
@@ -203,8 +202,7 @@ impl GkBeginTicket {
 // Message & Command Definitions
 // ============================================================================
 
-/// The column names of one result set, shared by its rows as `GkArc<GkColumnNames>`. A name of up to 24 bytes
-/// is held inline, so most result sets cost one allocation for their names, not one per column.
+/// The column names of one result set, shared by its rows as `GkArc<GkColumnNames>`.
 pub struct GkColumnNames {
     names: Box<[GkCompactStr]>,
     refs: GkCount,
@@ -247,7 +245,7 @@ pub struct GkSqliteRows {
 
 #[derive(Clone)]
 pub struct GkSqliteRowRecord {
-    pub values: SmallVec<[GkSqliteValue; 8]>,
+    pub values: Vec<GkSqliteValue>,
     pub column_names: GkArc<GkColumnNames>,
 }
 
@@ -422,7 +420,7 @@ const MAX_BATCH_AGE: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone)]
 pub enum GkSqliteWriteCommand {
-    /// Single parameterized execution (zero allocation for <= 4 params and strings <= 24 bytes)
+    /// Single parameterized execution
     Execute {
         sql: GkSqlText,
         params: GkSqliteParams,
@@ -3140,7 +3138,7 @@ pub(crate) fn records_from_conn(
 /// The names of a statement's columns. rusqlite panics on a name that is not UTF-8 (a schema written by another
 /// program can hold one): that stops here, as the error of this call, and does not unwind through the writer.
 fn column_names_of(stmt: &Statement<'_>) -> Result<GkArc<GkColumnNames>, GkSqliteErrorEnum> {
-    contain(|| stmt.column_names().map(GkCompactStr::new).collect())
+    contain(|| stmt.column_names().map(str::to_owned).collect())
         .map(GkColumnNames::new)
         .ok_or_else(|| {
             GkSqliteErrorEnum::from(rusqlite::Error::InvalidColumnName(
@@ -3153,7 +3151,7 @@ fn record_from_row(
     row: &Row<'_>,
     column_names: GkArc<GkColumnNames>,
 ) -> Result<GkSqliteRowRecord, GkSqliteErrorEnum> {
-    let mut values = SmallVec::with_capacity(column_names.len());
+    let mut values = Vec::with_capacity(column_names.len());
     for column in 0..column_names.len() {
         values.push(row.get(column)?);
     }

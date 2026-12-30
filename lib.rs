@@ -43,7 +43,6 @@ pub use read_pool::{GkDbAsyncRead, GkReadPool};
 pub use reader::{GkSqliteReader, query_map, query_row};
 pub use router::{is_explicit_transaction_sql, is_readonly_batch, is_readonly_statement};
 pub use rusqlite;
-pub use smallvec;
 pub use sqltext::{GkSqlString, GkSqlText};
 pub use thread_options::GkThreadOptions;
 pub use transaction_api::{GkSavepoint, GkTransaction};

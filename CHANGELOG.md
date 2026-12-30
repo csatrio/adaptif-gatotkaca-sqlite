@@ -4,6 +4,7 @@
 
 ### Changed (breaking)
 - `adaptif-gatotkaca-utils` 0.20.0, which removed its `crossbeam-utils` dependency and root `crossbeam_utils` re-export. `crossbeam-utils` is no longer a dependency of this crate, and the `crossbeam_utils` re-export is gone. Use `adaptif_gatotkaca_sqlite::Backoff` (re-exported from `adaptif-gatotkaca-utils`, in its helper module) instead of `adaptif_gatotkaca_sqlite::crossbeam_utils::Backoff`.
+- `compact_str` and `smallvec` are no longer dependencies, and the `smallvec` and `counter::CompactString` re-exports are gone. `GkCompactStr` is now an alias of `String`. `GkSqliteValue::Blob` holds a `Vec<u8>`, `GkSqliteParams` its values in a `Vec<GkSqliteValue>` (the tuple field is public), `GkSqliteRowRecord::values` is a `Vec<GkSqliteValue>`, and `GkSqlText::Owned` holds a `String`. `GkSqliteMsg` is 96 bytes (was 248).
 
 ## 0.8.0 - the thread pool is no longer a dependency
 

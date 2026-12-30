@@ -10,7 +10,6 @@ use crate::refcount::intrusive_refcount;
 use crate::setup::GkSetupList;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::{Connection, OpenFlags, Params, Row, Rows};
-use smallvec::SmallVec;
 use std::{
     cell::{Cell, RefCell, UnsafeCell},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -26,7 +25,7 @@ use std::{
 struct GkReaderConn {
     conn: Connection,
     /// The run-time registrations numbered at or above `applied` that it applied before one failed.
-    done: SmallVec<[u64; 4]>,
+    done: Vec<u64>,
     /// Every run-time registration numbered below it is applied (or replaced by one that is).
     applied: u64,
 }
@@ -35,7 +34,7 @@ impl GkReaderConn {
     fn open(path: &str, options: &GkConnectionOptions) -> Result<Self, GkSqliteErrorEnum> {
         Ok(Self {
             conn: open_reader_connection(path, options)?,
-            done: SmallVec::new(),
+            done: Vec::new(),
             applied: 0,
         })
     }
@@ -633,10 +632,10 @@ impl GkSqliteReader {
     /// Closes every reader of this thread; the next read of each database opens a new one. A reader a read callback is
     /// using stays open; does nothing while the thread is exiting.
     pub fn clear_thread_readers() {
-        let slots: SmallVec<[GkArc<GkThreadSlot>; 4]> = SLOTS
+        let slots: Vec<GkArc<GkThreadSlot>> = SLOTS
             .try_with(|cell| {
                 let Ok(map) = cell.try_borrow() else {
-                    return SmallVec::new();
+                    return Vec::new();
                 };
                 map.values().map(|handle| handle.0.clone()).collect()
             })

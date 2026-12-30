@@ -32,7 +32,6 @@ use crate::{
 use adaptif_gatotkaca_arc::GkArc;
 use adaptif_gatotkaca_utils::gk_allow_blocking;
 use rusqlite::{Row, TransactionBehavior};
-use smallvec::SmallVec;
 use std::{
     future::Future,
     marker::PhantomData,
@@ -47,7 +46,7 @@ use std::{
 /// What a guard and the savepoints in it share: the session, and what dropped savepoints left to undo.
 struct GkAsyncSession {
     /// Savepoints whose guards were dropped unended, innermost first: undone ahead of the session's next message.
-    unwind: SmallVec<[GkCompactStr; 2]>,
+    unwind: Vec<GkCompactStr>,
     db: GkArc<GkSqliteDb>,
     id: u64,
 }
@@ -236,7 +235,7 @@ macro_rules! async_statements {
             &mut self,
         ) -> impl Future<Output = Result<GkAsyncSavepoint<'_>, GkSqliteErrorEnum>> + Send + '_ {
             let depth = self.depth + 1;
-            let name = compact_str::format_compact!("_gk_sp_{depth}");
+            let name = format!("_gk_sp_{depth}");
             GkAsyncSavepoint::open(self.session(), name, depth)
         }
 
@@ -572,7 +571,7 @@ impl Future for GkBeginFuture {
         Poll::Ready(match (reply, &this.db) {
             (Ok(Ok(id)), Some(db)) => Ok(GkAsyncTransaction {
                 session: GkAsyncSession {
-                    unwind: SmallVec::new(),
+                    unwind: Vec::new(),
                     db: db.clone(),
                     id,
                 },

@@ -25,7 +25,7 @@ Why it is built this way is in [DESIGN.md](DESIGN.md); how it compares with rusq
 - **Low-Allocation Hot Path** (a write still allocates its shared copy of the SQL; a `&'static str` SQL through the async API skips the copy):
   - Statements use structured command enums (`GkSqliteWriteCommand`, `GkSqliteReadCommand`) rather than arbitrary heap-boxed closures; the closure-based path is `transaction`. The crate stores closures without trait objects. SQL text travels as `GkSqlText`: a `&'static str` is carried without a copy.
   - Replies to the writer protocol use oneshot nodes from a per-thread `GkTreiberPool` (64 per thread and reply type, then the heap).
-  - Small parameters (up to 4 arguments) and small strings (up to 24 bytes) use inline stack storage via `GkSqliteParams` (`SmallVec<[GkSqliteValue; 4]>`) and `CompactString` (SSO).
+  - Parameters are held in `GkSqliteParams` (`Vec<GkSqliteValue>`), and text values and names in `GkCompactStr`, an alias of `String`.
 - **Writes on the Calling Thread When the Writer Is Idle**: a synchronous `execute` of one plain statement, while the writer thread sleeps with nothing to do (no transaction, session or batch open, nothing queued, autocommit mode), runs on the calling thread, as rusqlite would. The writer thread lends its connection through an atomic flag and takes it back before its next message; a write queued earlier by the same thread always runs first. This saves the two thread hand-offs of a write, which cost more than the statement on a machine whose cores are busy. Under load the writer never sleeps, so writes queue and share commits as before. Transaction control, statements about the connection, batches, `execute_many`, closures, sessions and the async API always use the queue.
 - **Brief Waiting Before Sleeping**: waking a sleeping thread costs more than a small write, so both ends of the writer queue stay awake for a moment first, spinning and then yielding.
   - The writer's window restarts with every message, and it sleeps once the window passes without one. A blocked synchronous caller looks for its reply for 20 µs, then sleeps. Futures are polled and never spin.
@@ -35,7 +35,7 @@ Why it is built this way is in [DESIGN.md](DESIGN.md); how it compares with rusq
 - **Native Query Classification**:
   - Statements are classified directly via SQLite's native `sqlite3_stmt_readonly` on the thread-local reader (`GkSqliteReader`), except those whose text settles it: transaction control, statements about the connection, and `CREATE`, `DROP` and `REINDEX`, which SQLite calls read-only when they have nothing to do at the time.
   - Non-readonly statements are dropped immediately without entering the compiled statement cache, avoiding statement cache pollution.
-  - The verdict is remembered per thread, keyed by SQL text (`router::cached_readonly`, capped at 4096 entries). A repeated statement is classified with one hash lookup: no parse and no borrow of the reader connection. The map hashes with foldhash rather than SipHash, and keeps keys of up to 24 bytes inline.
+  - The verdict is remembered per thread, keyed by SQL text (`router::cached_readonly`, capped at 4096 entries). A repeated statement is classified with one hash lookup: no parse and no borrow of the reader connection. The map hashes with foldhash rather than SipHash.
 - **Prepared Statements Everywhere**:
   - Reader and writer connections keep 256 cached statements (`STATEMENT_CACHE_CAPACITY`; rusqlite's default of 16 thrashes quickly).
   - The writer's control statements (`BEGIN IMMEDIATE`, `COMMIT`, and `SAVEPOINT`/`RELEASE`/`ROLLBACK TO` for multi-statement commands) run through that cache with constant SQL text (the savepoint is always `_gk_writer`; names that start with `_gk_` are the crate's). A single `Execute` runs without a savepoint: SQLite already undoes a failed single statement.
@@ -78,7 +78,7 @@ fn main() -> Result<(), GkSqliteErrorEnum> {
         (),
     )?;
 
-    // Insert rows (zero allocation for small strings and parameters)
+    // Insert rows
     let outcome: GkSqliteWriteOutcome = db.execute(
         "INSERT INTO users (name, balance) VALUES (?1, ?2);",
         ("Alice", 1000i64),
@@ -325,7 +325,7 @@ Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`. `open`
 | `idle_transaction_timeout` | 15 s | A transaction opened with `BEGIN` or `SAVEPOINT`, or a session, unused this long (from the end of its last statement) is rolled back; its thread then gets `TransactionAborted`, and so does a session until it is ended, after which its id is no longer valid. Every other write waits for it, so keep it short. More than 0, at most `i32::MAX` ms; `None` turns it off. |
 | `autocommit_mode` | `true` | Group-commit each drained batch (`false`: a batch also ends after 5 ms, and writes never run on the calling thread). |
 | `autobatch` | `true` | Whether the writes of different callers may share one transaction. `false` gives every write a transaction of its own: no caller's failure decides another's outcome, at the cost of one commit per write. See [Batching](#batching-autobatch). `db.set_autobatch(bool)` changes it at run time. |
-| `writer_queue_size` | 1024 | The writer queue is `GkTreiberChannel` from `adaptif-gatotkaca-utils`: one sender per producing thread (created on its first write), FIFO per producer. The size is the slab **of each producing thread** (about 261 KiB, preallocated, at 1024 messages; `GkSqliteMsg` is 248 bytes; lower it for many producer threads). It is not a bound: a send never waits for the writer. A thread that has more messages queued grows by a chunk of the same size, and gives the chunks back at its first send or read once they are all taken (under steady load, after a number of calls). |
+| `writer_queue_size` | 1024 | The writer queue is `GkTreiberChannel` from `adaptif-gatotkaca-utils`: one sender per producing thread (created on its first write), FIFO per producer. The size is the slab **of each producing thread** (about 104 KiB, preallocated, at 1024 messages; `GkSqliteMsg` is 96 bytes; lower it for many producer threads). It is not a bound: a send never waits for the writer. A thread that has more messages queued grows by a chunk of the same size, and gives the chunks back at its first send or read once they are all taken (under steady load, after a number of calls). |
 | `writer_pragmas` | WAL, `synchronous=NORMAL` | `GkSqlitePragmas`: typed `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint`, `journal_size_limit`, `foreign_keys`, `locking_mode`, `query_only`, plus validated `extra` name/value pairs. Values are validated because `PRAGMA` text cannot bind parameters. |
 | `reader_pragmas` | `query_only` | `GkSqlitePragmas::reader_low_memory()` for small footprints. |
 | `reader_memory`, `writer_memory` | `GkMemorySizing::Auto` | The memory map and page cache: sized from the database file (mmap the file's size rounded up to a power of two MB, cache a quarter of it, at most `max_auto_cache_kib`, 64 MB by default), or 8 MB / 2 MB with no file; or a fixed `GkMemoryBudget`. Builder: `memory`, `reader_memory`, `writer_memory`. See [Memory](#memory-mmap-and-page-cache). |
@@ -547,7 +547,66 @@ Small gaps that are noted rather than closed:
 
 All figures are `--release`, WAL and `synchronous=NORMAL` on both sides, the same 64 MB cache and 256 MB mmap on every connection. They show the shape, not guarantees: run them on your own hardware.
 
-### Current figures: Ryzen 5 7520U laptop (2026-12-11)
+### Current figures: Ryzen 5 4600G desktop (2026-12-30)
+
+Testing rig:
+- **CPU:** AMD Ryzen 5 4600G, 6 cores / 12 threads (boost up to about 4.3 GHz), 8 MiB L3.
+- **Memory:** 38 GiB.
+- **Storage:** NVMe SSD, ext4. The benchmark's temporary databases are under `/tmp`, on that disk, not tmpfs.
+- **OS and toolchain:** Linux Mint 22.3, kernel 7.0.0-56-generic, rustc 1.100.0.
+- **Setup:** WAL and `synchronous=NORMAL` on both sides. The 1-minute load average was 1.6 to 3.0 during the runs, so this is not a quiet machine. Each benchmark was run once: within a run, the benchmark takes the median of 3 for reads and writes, while its mixed rows are a single 3-second measurement. Ratios are that run's own, so they compare the two sides under the same load.
+
+#### This crate vs plain `rusqlite`
+
+`cargo test --release --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`. The rusqlite baseline is the usual lock-free pattern, one connection per thread; neither side takes a lock. Ratio is this crate divided by rusqlite (above 1.0 means this crate is faster).
+
+| Scenario | This crate | rusqlite | Ratio |
+|---|---:|---:|---:|
+| Point reads, 1 thread | 308k reads/s | 315k | 0.98x |
+| Point reads, 4 threads | 909k | 1.62M | 0.56x |
+| Point reads, 8 threads | 1.82M | 2.11M | 0.86x |
+| Writes, 1 client, every insert committed and acknowledged | 69.2k txn/s | 71.3k | 0.97x |
+| Writes, 4 clients, each acknowledged (rusqlite connections busy-wait for the write lock) | 68.6k txn/s | 45.5k | **1.51x** |
+| Writes, 8 clients, each acknowledged (as above) | 76.8k txn/s | 39.9k | **1.92x** |
+| Mixed, 1 writer + 1 reader: reads / writes | 101k / 57.7k | 117k / 59.0k | 0.86x / 0.98x |
+| Mixed, 1 writer + 4 readers: reads / writes | 276k / 46.8k | 371k / 49.4k | **0.75x** / 0.95x |
+| Mixed, 3 writers + 4 readers: reads / writes | 326k / 51.7k | 357k / 29.8k | 0.91x / **1.73x** |
+
+What this says, on this machine:
+- **Concurrent acknowledged writers win:** 1.51x with 4 clients, 1.92x with 8, and 1.73x for three writers beside four readers. The writer commits what queued up together; rusqlite's connections wait for one another in SQLite's busy handler.
+- **One writing client matches plain rusqlite** (0.97x): with the writer idle, a plain `execute` runs on the calling thread.
+- **Three writers beside four readers are ahead on writes** (1.73x) in this run and slightly behind on reads (0.91x). See [RUSQLITE_PARITY.md](RUSQLITE_PARITY.md#where-the-code-misses-the-goals-today).
+- **Reads are behind with four threads** (0.56x alone, 0.75x beside one busy writer), close with one (0.98x) and eight (0.86x). They are listed as goal misses in RUSQLITE_PARITY.md and have not been investigated.
+- Batching 1000 inserts per explicit transaction in rusqlite reaches about 1.61M inserts/s in this run, but those inserts are not individually acknowledged: it is a ceiling, not a like-for-like comparison. Use `execute_many` or `transaction` for that pattern here.
+
+#### Spinning off
+
+The last section of the same benchmark runs the writing scenarios with spinning on (the default), with `GkSpinOptions::OFF`, and with rusqlite, beside the CPU cores each kept busy on average (process CPU time over wall time). Ratio is spinning off divided by rusqlite.
+
+| Scenario | Spinning on | cores | Spinning off | cores | rusqlite | cores | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Writes, 1 client | 42.9k txn/s | 0.5 | 65.7k | 0.7 | 70.4k | 0.7 | 0.93x |
+| Writes, 4 clients | 66.0k txn/s | 1.3 | 58.7k | 1.1 | 41.2k | 0.5 | 1.42x |
+| Writes, 8 clients | 77.1k txn/s | 1.2 | 74.9k | 1.2 | 45.0k | 0.9 | 1.67x |
+| Mixed, 1 writer + 1 reader: reads / writes | 105k / 58.1k | 1.7 | 112k / 56.5k | 1.7 | 113k / 59.5k | 1.6 | 0.99x / 0.95x |
+| Mixed, 1 writer + 4 readers: reads / writes | 283k / 46.6k | 3.4 | 285k / 46.2k | 3.5 | 381k / 49.5k | 3.4 | 0.75x / 0.93x |
+| Mixed, 3 writers + 4 readers: reads / writes | 330k / 51.5k | 3.8 | 299k / 44.6k | 3.7 | 324k / 38.6k | 3.3 | 0.92x / 1.15x |
+
+Spinning off costs concurrent writers here (8 clients: 74.9k against 77.1k txn/s; three writers beside four readers: 44.6k against 51.5k) and saves little CPU; the single one-client spinning-on figure (42.9k) is well below the main table's 69.2k for the same scenario, showing the noise of a single run. This section runs right after the first one, so the figures of the two do not compare with each other.
+
+#### Reads through a pool
+
+`cargo test --release --manifest-path pool-tests/Cargo.toml --test sqlite_bench_read_pool -- --ignored --nocapture`: point reads through a `GkReadPool` of 4 threads (`query_row_on`), beside reads on the calling thread and plain rusqlite. "Pipelined" clients keep 32 reads in flight.
+
+| Clients | Pooled, one at a time | This thread | rusqlite | Pooled, pipelined |
+|---|---:|---:|---:|---:|
+| 1 | 121k reads/s | 309k | 327k | 541k |
+| 4 | 312k | 1.23M | 1.32M | 637k |
+| 8 | 450k | 1.85M | 1.96M | 568k |
+
+A read handed to a pool pays two thread hand-offs: it is for keeping a thread free, not for speed. Pipelined, the pool's 4 threads serve about 0.54M to 0.64M reads/s.
+
+### Earlier figures: Ryzen 5 7520U laptop (2026-12-11)
 
 Testing rig:
 - **CPU:** AMD Ryzen 5 7520U (Zen 2), 4 cores / 8 threads, up to 4.39 GHz, 4 MiB L3; `performance` governor.

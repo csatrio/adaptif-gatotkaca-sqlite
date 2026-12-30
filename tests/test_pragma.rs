@@ -30,7 +30,7 @@ fn fresh() -> (TempDir, String, Connection) {
 }
 
 fn name(s: &str) -> GkCompactStr {
-    GkCompactStr::new(s)
+    s.to_owned()
 }
 
 // ============================================================================

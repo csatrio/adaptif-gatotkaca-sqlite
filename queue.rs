@@ -6,7 +6,7 @@
 //! # Senders
 //!
 //! The gatotkaca channel wants one `GkSender` per producing thread (a slab of `capacity` nodes each; with the
-//! crate's 248-byte `GkSqliteMsg` that is about 261 KiB at the default capacity of 1024). [`GkWriterTx`] hides that
+//! crate's 96-byte `GkSqliteMsg` that is about 104 KiB at the default capacity of 1024). [`GkWriterTx`] hides that
 //! behind a thread-local map keyed by the queue id:
 //!
 //! - the first `send` from a thread allocates that thread's sender (the only allocation on the send path, once per

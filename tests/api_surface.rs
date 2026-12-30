@@ -3,7 +3,6 @@
 // ============================================================================
 
 use adaptif_gatotkaca_sqlite::Backoff;
-use adaptif_gatotkaca_sqlite::smallvec::SmallVec;
 use adaptif_gatotkaca_sqlite::{
     FastU64Map, GkArc, GkBuildU64Hasher, GkCompactStr, GkCount, GkSavepointAction, GkSqliteConfig,
     GkSqliteDb, GkSqliteErrorEnum, GkSqliteMsg, GkSqliteParams, GkSqliteReader, GkSqliteRowRecord,
@@ -69,10 +68,8 @@ fn public_paths_used_by_the_python_glue_resolve() {
     let wrap: fn(rusqlite::Error) -> GkSqliteErrorEnum = GkSqliteErrorEnum::SqliteError;
     let _ = wrap;
 
-    // BRANCH: Backoff, smallvec and rusqlite are re-exported
+    // BRANCH: Backoff and rusqlite are re-exported
     let _backoff = Backoff::new();
-    let sv: SmallVec<[u8; 4]> = SmallVec::new();
-    assert!(sv.is_empty());
     assert!(!rusqlite::version().is_empty());
 }
 

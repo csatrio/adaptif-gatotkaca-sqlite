@@ -42,7 +42,7 @@ fn apply_memory(pragmas: &crate::GkSqlitePragmas, conn: &Connection) -> rusqlite
 /// implementation for each encoding, so that one registered for another encoding replaces nothing.
 #[cfg(feature = "functions")]
 fn function_key(name: &str, n_arg: std::ffi::c_int, encoding: &str) -> GkCompactStr {
-    compact_str::format_compact!("function:{}/{n_arg}/{encoding}", name.to_ascii_lowercase())
+    format!("function:{}/{n_arg}/{encoding}", name.to_ascii_lowercase())
 }
 
 /// The encodings a function is registered for, as [`function_key`] names them; `"any"` is SQLite's `SQLITE_ANY`, which
@@ -84,7 +84,7 @@ fn function_keys(
 /// The key of a collation's registrations.
 #[cfg(feature = "collation")]
 fn collation_key(name: &str) -> GkCompactStr {
-    compact_str::format_compact!("collation:{}", name.to_ascii_lowercase())
+    format!("collation:{}", name.to_ascii_lowercase())
 }
 
 // ============================================================================
@@ -212,7 +212,7 @@ impl GkSqliteDb {
     where
         F: Fn(&mut Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
     {
-        let key = compact_str::format_compact!("user:{key}");
+        let key = format!("user:{key}");
         self.apply_keyed(key, f)
     }
 
@@ -462,10 +462,7 @@ impl GkSqliteDb {
         let kept: String = self.query_row(&sql, (), |row| row.get(0))?;
         // BRANCH: SQLite kept another mode
         if !kept.eq_ignore_ascii_case(requested.as_str()) {
-            return Err(GkSqliteErrorEnum::JournalModeRefused {
-                kept: kept.into(),
-                requested,
-            });
+            return Err(GkSqliteErrorEnum::JournalModeRefused { kept, requested });
         }
         Ok(())
     }
@@ -730,7 +727,7 @@ impl GkSqliteDb {
     ) -> Result<(), GkSqliteErrorEnum> {
         budget.validate()?;
         let pragmas = budget.pragmas();
-        self.apply_keyed(GkCompactStr::new("memory:reader"), move |conn, role| {
+        self.apply_keyed("memory:reader".to_owned(), move |conn, role| {
             if role == GkConnectionRole::Reader {
                 apply_memory(&pragmas, conn)?;
             } else {
@@ -772,7 +769,7 @@ impl GkSqliteDb {
     pub fn busy_timeout(&self, timeout: Duration) -> Result<(), GkSqliteErrorEnum> {
         check_busy_timeout(timeout)?;
         let flags = self.writer.flags().clone();
-        self.apply_keyed(GkCompactStr::new("busy"), move |conn, role| {
+        self.apply_keyed("busy".to_owned(), move |conn, role| {
             conn.busy_timeout(timeout)?;
             // BRANCH: on the writer, which also bounds how long queued work waits
             if role == GkConnectionRole::Writer {
@@ -788,7 +785,7 @@ impl GkSqliteDb {
     where
         F: FnMut(i32) -> bool + Clone + Send + Sync + 'static,
     {
-        self.apply_keyed(GkCompactStr::new("busy"), move |conn, _| {
+        self.apply_keyed("busy".to_owned(), move |conn, _| {
             conn.busy_handler(handler.clone())
         })
     }
@@ -798,18 +795,15 @@ impl GkSqliteDb {
         &self,
         capacity: usize,
     ) -> Result<(), GkSqliteErrorEnum> {
-        self.apply_keyed(
-            GkCompactStr::new("statement_cache_capacity"),
-            move |conn, _| {
-                conn.set_prepared_statement_cache_capacity(capacity);
-                Ok(())
-            },
-        )
+        self.apply_keyed("statement_cache_capacity".to_owned(), move |conn, _| {
+            conn.set_prepared_statement_cache_capacity(capacity);
+            Ok(())
+        })
     }
 
     /// Empties the statement cache of every connection, as rusqlite's `flush_prepared_statement_cache`.
     pub fn flush_prepared_statement_cache(&self) -> Result<(), GkSqliteErrorEnum> {
-        self.apply_keyed(GkCompactStr::new("statement_cache_flush"), |conn, _| {
+        self.apply_keyed("statement_cache_flush".to_owned(), |conn, _| {
             conn.flush_prepared_statement_cache();
             Ok(())
         })
@@ -823,10 +817,9 @@ impl GkSqliteDb {
     /// Sets a database configuration option on every connection, as rusqlite's `set_db_config`. Returns the writer's
     /// new value.
     pub fn set_db_config(&self, config: DbConfig, on: bool) -> Result<bool, GkSqliteErrorEnum> {
-        self.apply_keyed(
-            compact_str::format_compact!("db_config:{}", config as i32),
-            move |conn, _| conn.set_db_config(config, on).map(drop),
-        )?;
+        self.apply_keyed(format!("db_config:{}", config as i32), move |conn, _| {
+            conn.set_db_config(config, on).map(drop)
+        })?;
         self.db_config(config)
     }
 }
@@ -965,7 +958,7 @@ impl GkSqliteDb {
         &self,
         needed: fn(&Connection, &str) -> rusqlite::Result<()>,
     ) -> Result<(), GkSqliteErrorEnum> {
-        self.apply_keyed(GkCompactStr::new("collation_needed"), move |conn, _| {
+        self.apply_keyed("collation_needed".to_owned(), move |conn, _| {
             conn.collation_needed(needed)
         })
     }
@@ -997,10 +990,9 @@ impl GkSqliteDb {
         value: i32,
     ) -> Result<i32, GkSqliteErrorEnum> {
         let earlier = self.limit(limit)?;
-        self.apply_keyed(
-            compact_str::format_compact!("limit:{}", limit as i32),
-            move |conn, _| conn.set_limit(limit, value).map(drop),
-        )?;
+        self.apply_keyed(format!("limit:{}", limit as i32), move |conn, _| {
+            conn.set_limit(limit, value).map(drop)
+        })?;
         Ok(earlier)
     }
 }
@@ -1021,7 +1013,7 @@ impl GkSqliteDb {
         let path = path.as_ref().to_owned();
         let entry_point = entry_point.map(str::to_owned);
         self.apply_keyed(
-            compact_str::format_compact!(
+            format!(
                 "extension:{}:{}",
                 path.display(),
                 entry_point.as_deref().unwrap_or("")
@@ -1049,7 +1041,7 @@ impl GkSqliteDb {
     where
         F: FnMut(rusqlite::trace::TraceEvent<'_>) + Clone + Send + Sync + 'static,
     {
-        self.apply_keyed(GkCompactStr::new("trace"), move |conn, _| {
+        self.apply_keyed("trace".to_owned(), move |conn, _| {
             conn.trace_v2(mask, trace.clone())
         })
     }
@@ -1123,7 +1115,7 @@ impl GkSqliteDb {
     where
         F: FnMut() -> bool + Clone + Send + Sync + 'static,
     {
-        self.apply_keyed(GkCompactStr::new("progress"), move |conn, _| {
+        self.apply_keyed("progress".to_owned(), move |conn, _| {
             // Not asked during the statements the writer issues for itself: see `runs_own_statement`.
             let handler = handler
                 .clone()
@@ -1146,7 +1138,7 @@ impl GkSqliteDb {
             + Sync
             + 'static,
     {
-        self.apply_keyed(GkCompactStr::new("authorizer"), move |conn, _| {
+        self.apply_keyed("authorizer".to_owned(), move |conn, _| {
             conn.authorizer(hook.clone())
         })
     }

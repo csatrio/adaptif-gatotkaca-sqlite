@@ -19,7 +19,7 @@ thread_local! {
     /// Read-only classification per SQL text. Whether a statement is read-only depends on its text
     /// alone, so one parse on this thread answers every later call without touching SQLite. Hashed with foldhash,
     /// several times as fast as the standard library's SipHash on SQL text (the keys are the application's own SQL,
-    /// so SipHash's resistance to chosen keys buys nothing), and keyed inline up to 24 bytes.
+    /// so SipHash's resistance to chosen keys buys nothing).
     static READONLY_CACHE: RefCell<HashMap<GkCompactStr, bool, RandomState>> =
         RefCell::new(HashMap::with_hasher(RandomState::default()));
 }
@@ -562,8 +562,7 @@ fn remember_readonly(sql: &str, readonly: bool) {
         if map.len() >= READONLY_CACHE_LIMIT {
             map.clear();
         }
-        // Inline up to 24 bytes: no allocation for a short statement.
-        map.insert(GkCompactStr::new(sql), readonly);
+        map.insert(sql.to_owned(), readonly);
     });
 }
 
