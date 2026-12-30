@@ -5,7 +5,6 @@ Scope: `src/sql/`, the implementation of `contracts/sql/`. Above it: [src](../AG
 | File | Holds |
 |---|---|
 | `router.rs` | read or write: classification by text and by SQLite |
-| `sqltext.rs` | `GkSqlText`, `GkSqlString` |
 | `counter.rs` | values, parameters, the write outcome, the commit counter |
 | `rows.rs` | the rows a statement gives |
 

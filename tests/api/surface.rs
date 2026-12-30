@@ -184,10 +184,10 @@ fn every_type_keeps_its_contracts() {
         GkAsyncSavepoint, GkAsyncTransaction, GkBackgroundErrors, GkCallerId, GkColumnNames,
         GkConnectionHook, GkConnectionOptions, GkJournalMode, GkLockingMode, GkMemoryBudget,
         GkPragmaError, GkQueueError, GkReadPool, GkReplyError, GkReplyReceiver, GkReplySender,
-        GkSavepoint, GkSqlString, GkSqlText, GkSqliteCommitCounter, GkSqliteConfigBuilder,
-        GkSqliteError, GkSqliteErrorCode, GkSqlitePragmas, GkSqliteWriterHandle, GkSynchronous,
-        GkTempStore, GkThreadOptions, GkTransaction, GkTransactionBody, GkWriterQueueConfig,
-        GkWriterRx, GkWriterTx, contracts,
+        GkSavepoint, GkSqliteCommitCounter, GkSqliteConfigBuilder, GkSqliteError,
+        GkSqliteErrorCode, GkSqlitePragmas, GkSqliteWriterHandle, GkSynchronous, GkTempStore,
+        GkThreadOptions, GkTransaction, GkTransactionBody, GkWriterQueueConfig, GkWriterRx,
+        GkWriterTx, contracts,
     };
 
     fn database<T>()
@@ -276,10 +276,6 @@ fn every_type_keeps_its_contracts() {
     iterator::<Vec<i64>>();
     fn columns<T: contracts::GkColumns>() {}
     columns::<GkColumnNames>();
-    fn shared<T: contracts::GkSharedSql>() {}
-    shared::<GkSqlString>();
-    fn text<T: contracts::GkSqlSource>() {}
-    text::<GkSqlText>();
     fn sql<T: contracts::GkSqlClassification + ?Sized>() {}
     sql::<str>();
     fn readers<T: contracts::GkReaders>() {}

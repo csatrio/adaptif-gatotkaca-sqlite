@@ -22,8 +22,8 @@ Why it is built this way is in [DESIGN.md](DESIGN.md); how it compares with rusq
 ## Key Architectural Principles
 
 - **Zero Lock Primitives**: Strictly no `Mutex`, `RwLock`, `Condvar`, `parking_lot`, or `once_cell`. All concurrency is orchestrated via atomic counters, the lock-free writer queue (`GkTreiberChannel`, many producers and one consumer) and a lock-free reply oneshot (the `adaptif-gatotkaca-utils` oneshot).
-- **Low-Allocation Hot Path** (a write still allocates its shared copy of the SQL; a `&'static str` SQL through the async API skips the copy):
-  - Statements use structured command enums (`GkSqliteWriteCommand`, `GkSqliteReadCommand`) rather than arbitrary heap-boxed closures; the closure-based path is `transaction`. SQL text travels as `GkSqlText`: a `&'static str` is carried without a copy.
+- **Low-Allocation Hot Path** (a write still allocates its copy of the SQL; a `&'static str` SQL through the async API skips the copy):
+  - Statements use structured command enums (`GkSqliteWriteCommand`, `GkSqliteReadCommand`) rather than arbitrary heap-boxed closures; the closure-based path is `transaction`. SQL text travels as `Cow<'static, str>`: a `&'static str` is carried without a copy. `execute_many` sends its SQL once, with a list of rows.
   - Replies to the writer protocol use oneshot nodes from a per-thread `GkTreiberPool` (64 per thread and reply type, then the heap).
   - Parameters are held in `GkSqliteParams` (`Vec<GkSqliteValue>`), and text values in `String`.
 - **Writes on the Calling Thread When the Writer Is Idle**: a synchronous `execute` of one plain statement, while the writer thread sleeps with nothing to do (no transaction, session or batch open, nothing queued, autocommit mode), runs on the calling thread, as rusqlite would. The writer thread lends its connection through an atomic flag and takes it back before its next message; a write queued earlier by the same thread always runs first. This saves the two thread hand-offs of a write, which cost more than the statement on a machine whose cores are busy. Under load the writer never sleeps, so writes queue and share commits as before. Transaction control, statements about the connection, batches, `execute_many`, closures, sessions and the async API always use the queue.
@@ -127,7 +127,7 @@ fn add_user(to: &impl GkStatements, name: &str) -> std::io::Result<i64> {
 | `GkSqlFunctions`, `GkWindowFunctions`, `GkCollations`, `GkLimits`, `GkExtensions`, `GkTracing`, `GkHooks`, `GkBackups`, `GkBlobs`, `GkSerialization` | the same, behind their cargo features |
 | `GkGuard`, `GkTransactionGuard`, `GkSavepointGuard`, and `GkAsync...` of each | the guards |
 | `GkConfiguration`, `GkConfigurationBuilder`, `GkBudget`, `GkPragmaSet`, `GkThreadSettings`, ... | the settings |
-| `GkParams`, `GkParam`, `GkIntoParams`, `GkParamList`, `GkSqlSource`, `GkSqlClassification`, ... | parameters and SQL text |
+| `GkParams`, `GkParam`, `GkIntoParams`, `GkParamList`, `GkSqlClassification`, ... | parameters and SQL text |
 | `GkDbAsyncRead`, `GkPooling` | a pool that takes reads |
 
 ### Parameters

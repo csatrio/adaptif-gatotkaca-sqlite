@@ -4,7 +4,6 @@ mod classification;
 mod outcome;
 mod params;
 mod rows;
-mod text;
 mod value;
 
 pub use classification::GkSqlClassification;
@@ -14,5 +13,4 @@ pub use params::{
     GkIntoParams, GkParam, GkParamList, GkParams, GkParamsFromIter, GkSqliteParams, GkToSql,
 };
 pub use rows::{GkColumnNames, GkColumns, GkSqliteRowRecord, GkSqliteRows};
-pub use text::{GkSharedSql, GkSqlSource, GkSqlString, GkSqlText};
 pub use value::{GkFromToSql, GkSqliteValue};

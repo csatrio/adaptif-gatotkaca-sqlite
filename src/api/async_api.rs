@@ -10,6 +10,7 @@ use crate::contracts::*;
 use crate::error;
 use crate::{helpers::contain::contain_message, reader, writer::records_from_conn};
 use rusqlite::{Connection, Row};
+use std::borrow::Cow;
 use std::io;
 use std::{
     future::Future,
@@ -237,10 +238,10 @@ impl GkAsyncDatabase for GkSqliteDb {
 
     fn execute_async(
         &self,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
     ) -> GkSqliteFuture<GkSqliteWriteOutcome> {
-        let sql: GkSqlText = sql.into();
+        let sql: Cow<'static, str> = sql.into();
         let params = statement_args!(params);
         if let Err(e) = self.tell_owed_before(&sql) {
             return GkSqliteFuture::ready(Err(e));
@@ -270,7 +271,7 @@ impl GkAsyncDatabase for GkSqliteDb {
 
     fn query_row_async<T, F>(
         &self,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
         f: F,
     ) -> GkSqliteFuture<T>
@@ -278,7 +279,7 @@ impl GkAsyncDatabase for GkSqliteDb {
         T: Send,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
-        let sql: GkSqlText = sql.into();
+        let sql: Cow<'static, str> = sql.into();
         let params = statement_args!(params);
         // BRANCH: only read-only statements run on readers
         if let Err(e) = self.require_readonly(&sql) {
@@ -289,7 +290,7 @@ impl GkAsyncDatabase for GkSqliteDb {
 
     fn query_map_async<T, F>(
         &self,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
         f: F,
     ) -> GkSqliteFuture<Vec<T>>
@@ -297,7 +298,7 @@ impl GkAsyncDatabase for GkSqliteDb {
         T: Send,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
     {
-        let sql: GkSqlText = sql.into();
+        let sql: Cow<'static, str> = sql.into();
         let params = statement_args!(params);
         // BRANCH: only read-only statements run on readers
         if let Err(e) = self.require_readonly(&sql) {
@@ -308,10 +309,10 @@ impl GkAsyncDatabase for GkSqliteDb {
 
     fn query_records_async(
         &self,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
     ) -> GkSqliteFuture<Vec<GkSqliteRowRecord>> {
-        let sql: GkSqlText = sql.into();
+        let sql: Cow<'static, str> = sql.into();
         let params = statement_args!(params);
         if let Err(e) = self.tell_owed() {
             return GkSqliteFuture::ready(Err(e));
@@ -354,7 +355,7 @@ impl GkPooledReads for GkSqliteDb {
     fn query_row_on<P, T, F>(
         &self,
         pool: &P,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
         f: F,
     ) -> impl Future<Output = io::Result<T>> + Send + 'static
@@ -363,7 +364,7 @@ impl GkPooledReads for GkSqliteDb {
         T: Send + 'static,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
     {
-        let sql: GkSqlText = sql.into();
+        let sql: Cow<'static, str> = sql.into();
         let params = params.into_params();
         self.pooled(pool, params, move |db, params| {
             db.query_row(&sql, params, f)
@@ -373,7 +374,7 @@ impl GkPooledReads for GkSqliteDb {
     fn query_map_on<P, T, F>(
         &self,
         pool: &P,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
         f: F,
     ) -> impl Future<Output = io::Result<Vec<T>>> + Send + 'static
@@ -382,7 +383,7 @@ impl GkPooledReads for GkSqliteDb {
         T: Send + 'static,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
     {
-        let sql: GkSqlText = sql.into();
+        let sql: Cow<'static, str> = sql.into();
         let params = params.into_params();
         self.pooled(pool, params, move |db, params| {
             db.query_map(&sql, params, f)
@@ -392,13 +393,13 @@ impl GkPooledReads for GkSqliteDb {
     fn query_records_on<P>(
         &self,
         pool: &P,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
     ) -> impl Future<Output = io::Result<Vec<GkSqliteRowRecord>>> + Send + 'static
     where
         P: GkDbAsyncRead,
     {
-        let sql: GkSqlText = sql.into();
+        let sql: Cow<'static, str> = sql.into();
         let params = params.into_params();
         self.pooled(pool, params, move |db, params| {
             db.query_records(&sql, params)

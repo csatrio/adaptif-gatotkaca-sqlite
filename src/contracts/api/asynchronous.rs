@@ -8,10 +8,10 @@ use crate::GkArc;
 use crate::async_api::GkFutureState;
 use crate::async_transaction::{GkAsyncSession, GkBeginState};
 use crate::contracts::{
-    GkDbAsyncRead, GkParams, GkSqlText, GkSqliteDb, GkSqliteError, GkSqliteRowRecord,
-    GkSqliteWriteOutcome,
+    GkDbAsyncRead, GkParams, GkSqliteDb, GkSqliteError, GkSqliteRowRecord, GkSqliteWriteOutcome,
 };
 use rusqlite::{Connection, Row, TransactionBehavior};
+use std::borrow::Cow;
 use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
@@ -112,7 +112,7 @@ pub trait GkAsyncDatabase {
     /// thread share the transaction. Use a session where that matters.
     fn execute_async(
         &self,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
     ) -> GkSqliteFuture<GkSqliteWriteOutcome>;
 
@@ -120,7 +120,7 @@ pub trait GkAsyncDatabase {
     /// `query_records_async` for `INSERT ... RETURNING`).
     fn query_row_async<T, F>(
         &self,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
         f: F,
     ) -> GkSqliteFuture<T>
@@ -131,7 +131,7 @@ pub trait GkAsyncDatabase {
     /// Async multi-row query. The statement must be read-only.
     fn query_map_async<T, F>(
         &self,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
         f: F,
     ) -> GkSqliteFuture<Vec<T>>
@@ -143,7 +143,7 @@ pub trait GkAsyncDatabase {
     /// write statement with `RETURNING` goes to the writer thread.
     fn query_records_async(
         &self,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
     ) -> GkSqliteFuture<Vec<GkSqliteRowRecord>>;
 }
@@ -175,7 +175,7 @@ pub trait GkPooledReads {
     fn query_row_on<P, T, F>(
         &self,
         pool: &P,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
         f: F,
     ) -> impl Future<Output = io::Result<T>> + Send + 'static
@@ -189,7 +189,7 @@ pub trait GkPooledReads {
     fn query_map_on<P, T, F>(
         &self,
         pool: &P,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
         f: F,
     ) -> impl Future<Output = io::Result<Vec<T>>> + Send + 'static
@@ -203,7 +203,7 @@ pub trait GkPooledReads {
     fn query_records_on<P>(
         &self,
         pool: &P,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
     ) -> impl Future<Output = io::Result<Vec<GkSqliteRowRecord>>> + Send + 'static
     where
@@ -236,24 +236,27 @@ pub trait GkAsyncStatements {
     /// Runs a statement in the transaction, as rusqlite's `execute`.
     fn execute(
         &mut self,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
     ) -> GkSqliteFuture<GkSqliteWriteOutcome>;
 
     /// Runs a batch of statements in the transaction, as rusqlite's `execute_batch`.
-    fn execute_batch(&mut self, sql: impl Into<GkSqlText>) -> GkSqliteFuture<GkSqliteWriteOutcome>;
+    fn execute_batch(
+        &mut self,
+        sql: impl Into<Cow<'static, str>>,
+    ) -> GkSqliteFuture<GkSqliteWriteOutcome>;
 
     /// Runs an `INSERT` of one row in the transaction, and gives its rowid.
     fn execute_insert(
         &mut self,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
     ) -> GkSqliteFuture<i64>;
 
     /// Every row of a query as values, inside the transaction.
     fn query_records(
         &mut self,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
     ) -> GkSqliteFuture<Vec<GkSqliteRowRecord>>;
 
@@ -261,7 +264,7 @@ pub trait GkAsyncStatements {
     /// back, in the task that polls the future.
     fn query_row<T, F>(
         &mut self,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
         f: F,
     ) -> GkRowFuture<T, F>
@@ -273,7 +276,7 @@ pub trait GkAsyncStatements {
     /// are back, in the task that polls the future.
     fn query_map<T, F>(
         &mut self,
-        sql: impl Into<GkSqlText>,
+        sql: impl Into<Cow<'static, str>>,
         params: impl GkParams,
         f: F,
     ) -> GkRowsFuture<T, F>

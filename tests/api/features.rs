@@ -887,6 +887,22 @@ fn transaction_closures_and_execute_many_nest_in_a_transaction() {
 }
 
 #[test]
+fn execute_many_without_a_row_runs_and_refuses_nothing() {
+    let (_dir, db) = open_seeded();
+    for sql in [
+        "INSERT INTO t VALUES (?1)",
+        "CREATE TEMP TABLE never(a)",
+        "COMMIT",
+        "not SQL",
+    ] {
+        let outcome = db.execute_many(sql, Vec::<(i64,)>::new()).unwrap();
+        assert_eq!(outcome.rows, 0, "{sql}");
+    }
+    assert_eq!(ids(&db), [1]);
+    assert!(db.query_records("SELECT * FROM never", ()).is_err());
+}
+
+#[test]
 fn an_idle_transaction_is_rolled_back_and_its_thread_is_told() {
     let config = GkSqliteConfig::builder()
         .idle_transaction_timeout(Duration::from_millis(300))

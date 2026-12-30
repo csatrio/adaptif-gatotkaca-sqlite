@@ -17,7 +17,7 @@ Scope: `src/contracts/`, the crate's public API and what its parts share. Above 
 | `settings/` | `config.rs`, `memory.rs`, `thread.rs` | configuration and builder, memory budget, writer thread |
 | | `connection.rs`, `pragma.rs` | what a connection is opened with; pragmas and their values |
 | `reading/` | `readers.rs`, `pool.rs` | the thread's own readers; reads on a pool |
-| `sql/` | `text.rs`, `params.rs`, `value.rs` | what a statement is given |
+| `sql/` | `params.rs`, `value.rs` | what a statement is given |
 | | `rows.rs`, `outcome.rs` | what it gives back; the commit counter |
 | | `classification.rs` | what its text says of it |
 | `writing/` | `message.rs`, `caller.rs`, `reply.rs` | what the writer is sent, by whom, how it answers |

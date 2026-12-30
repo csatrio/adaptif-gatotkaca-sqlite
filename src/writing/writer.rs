@@ -26,8 +26,8 @@ use crate::{
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use adaptif_gatotkaca_utils::{Backoff, gk_allow_blocking};
 use rusqlite::{
-    Batch, CachedStatement, Connection, InterruptHandle, OpenFlags, Row, Statement,
-    TransactionBehavior, fallible_iterator::FallibleIterator,
+    Batch, Connection, InterruptHandle, OpenFlags, Row, Statement, TransactionBehavior,
+    fallible_iterator::FallibleIterator,
 };
 use std::io;
 use std::{
@@ -261,7 +261,7 @@ fn write_text(cmd: &GkSqliteWriteCommand) -> &str {
         GkSqliteWriteCommand::Execute { sql, .. } | GkSqliteWriteCommand::ExecuteBatch { sql } => {
             sql
         }
-        GkSqliteWriteCommand::TransactionStatements { .. } => "",
+        GkSqliteWriteCommand::ExecuteMany { .. } => "",
     }
 }
 
@@ -1514,13 +1514,9 @@ impl GkWriter {
         let creates = match cmd {
             GkSqliteWriteCommand::Execute { sql, .. } => creates_private_schema(sql),
             GkSqliteWriteCommand::ExecuteBatch { sql } => batch_may_create_private_schema(sql),
-            // `execute_many` repeats one text: it is looked at once, not once per row.
-            GkSqliteWriteCommand::TransactionStatements { statements } => {
-                let mut last: Option<&str> = None;
-                statements.iter().any(|(sql, _)| {
-                    let seen = last.replace(sql).is_some_and(|l| std::ptr::eq(l, &**sql));
-                    !seen && creates_private_schema(sql)
-                })
+            // Without a row it did not run.
+            GkSqliteWriteCommand::ExecuteMany { sql, rows } => {
+                !rows.is_empty() && creates_private_schema(sql)
             }
         };
         if creates {
@@ -2806,27 +2802,19 @@ fn execute_write_command(
             }
             Ok((changes_since(conn, before), conn.last_insert_rowid()))
         }
-        GkSqliteWriteCommand::TransactionStatements { statements } => {
+        GkSqliteWriteCommand::ExecuteMany { sql, rows } => {
             let mut total_rows = 0;
-            // `execute_many` repeats one SQL text: it is checked and looked up once, not once per row.
-            let mut last: Option<(&str, CachedStatement<'_>)> = None;
-            for (sql, params) in statements {
-                let sql: &str = sql;
-                let stmt = match &mut last {
-                    // BRANCH: the very text of the row before
-                    Some((text, stmt)) if std::ptr::eq(*text, sql) => stmt,
-                    _ => {
-                        refuse_transaction_control(sql)?;
-                        // Back to the cache first, where the next lookup may find it.
-                        last = None;
-                        &mut last.insert((sql, conn.prepare_cached(sql)?)).1
-                    }
-                };
-                let bound = params.bound_to(stmt)?;
-                // As `run_statement`: a statement that changes no row is not given an earlier one's count.
-                let before = conn.total_changes();
-                stmt.execute(bound)?;
-                total_rows += changes_since(conn, before);
+            // BRANCH: without a row nothing runs, so the statement is not looked at either
+            if !rows.is_empty() {
+                refuse_transaction_control(sql)?;
+                let mut stmt = conn.prepare_cached(sql)?;
+                for params in rows {
+                    let bound = params.bound_to(&stmt)?;
+                    // As `run_statement`: a statement that changes no row is not given an earlier one's count.
+                    let before = conn.total_changes();
+                    stmt.execute(bound)?;
+                    total_rows += changes_since(conn, before);
+                }
             }
             Ok((total_rows, conn.last_insert_rowid()))
         }
@@ -2912,9 +2900,7 @@ fn execute_native(
             Ok((changes_since(conn, before), conn.last_insert_rowid()))
         }
         // One atomic unit of its own: a savepoint holds it, inside a transaction or not.
-        GkSqliteWriteCommand::TransactionStatements { .. } => {
-            execute_write_isolated(conn, cmd, errors)
-        }
+        GkSqliteWriteCommand::ExecuteMany { .. } => execute_write_isolated(conn, cmd, errors),
     }
 }
 

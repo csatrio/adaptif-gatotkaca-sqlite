@@ -2,7 +2,7 @@
 
 Pending across the repository, one item per line, with what it waits on.
 
-- Benchmark the change to the text helpers, constants and messages, and the simplification pass after it (named parameters that copy no name, the writer), against commit 944359c (`sqlite_bench_vs_rusqlite`, `sqlite_bench_write_path`), and report both: `AGENTS.md` asks it of a change to the read or write path. Waits on the owner's word.
+- Benchmark the change to the text helpers, constants and messages, and the simplification pass after it (named parameters that copy no name, the writer, `execute_many` that sends its SQL once), against commit 944359c (`sqlite_bench_vs_rusqlite`, `sqlite_bench_write_path`), and report both: `AGENTS.md` asks it of a change to the read or write path. Waits on the owner's word.
 - Measure the move of the public API and of the types into `src/contracts/` in the same comparison: every call is still resolved at compile time and no body changed, so no difference is expected, and none is measured. Waits on the owner's word.
 - Measure the stored closures as `Box<dyn ..>` in the same comparison (`transaction`, and the setup of a connection): one box and one call through a pointer, as before, so no difference is expected, and none is measured. Waits on the owner's word.
 - Measure the copied foldhash in the same comparison: the hashes are the crate's, and a lookup alone took as long (11.3 against 11.2 ns). Waits on the owner's word.

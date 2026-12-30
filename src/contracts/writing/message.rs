@@ -6,11 +6,11 @@
 
 use crate::GkCount;
 use crate::contracts::{
-    GkCallerId, GkReplySender, GkSqlText, GkSqliteError, GkSqliteParams, GkSqliteRows,
-    GkSqliteWriteOutcome,
+    GkCallerId, GkReplySender, GkSqliteError, GkSqliteParams, GkSqliteRows, GkSqliteWriteOutcome,
 };
 use crate::writer::GkInternal;
 use rusqlite::{Connection, TransactionBehavior};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, AtomicU64};
 
 // ============================================================================
@@ -45,19 +45,21 @@ pub enum GkSqliteWriteCommand {
     /// Single parameterized execution
     Execute {
         /// The statement.
-        sql: GkSqlText,
+        sql: Cow<'static, str>,
         /// Its parameters.
         params: GkSqliteParams,
     },
     /// Raw batch execution
     ExecuteBatch {
         /// The statement.
-        sql: GkSqlText,
+        sql: Cow<'static, str>,
     },
-    /// Multi-statement batch transaction
-    TransactionStatements {
-        /// The statements in order, each with its parameters.
-        statements: Vec<(GkSqlText, GkSqliteParams)>,
+    /// One statement run for each row of parameters: all of them or none. Nothing runs without a row.
+    ExecuteMany {
+        /// The statement.
+        sql: Cow<'static, str>,
+        /// The parameters of each run, in order.
+        rows: Vec<GkSqliteParams>,
     },
 }
 
@@ -67,14 +69,14 @@ pub enum GkSqliteReadCommand {
     /// The first row only.
     QueryRow {
         /// The statement.
-        sql: GkSqlText,
+        sql: Cow<'static, str>,
         /// Its parameters.
         params: GkSqliteParams,
     },
     /// Every row.
     QueryAll {
         /// The statement.
-        sql: GkSqlText,
+        sql: Cow<'static, str>,
         /// Its parameters.
         params: GkSqliteParams,
     },

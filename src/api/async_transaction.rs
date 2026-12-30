@@ -25,6 +25,7 @@ use crate::sync_api::inserted_rowid;
 use adaptif_gatotkaca_arc::GkArc;
 use adaptif_gatotkaca_utils::gk_allow_blocking;
 use rusqlite::{Row, TransactionBehavior};
+use std::borrow::Cow;
 use std::io;
 use std::{
     future::Future,
@@ -148,7 +149,7 @@ macro_rules! async_statements {
     () => {
         fn execute(
             &mut self,
-            sql: impl Into<GkSqlText>,
+            sql: impl Into<Cow<'static, str>>,
             params: impl GkParams,
         ) -> GkSqliteFuture<GkSqliteWriteOutcome> {
             let params = statement_args!(params);
@@ -160,7 +161,7 @@ macro_rules! async_statements {
 
         fn execute_batch(
             &mut self,
-            sql: impl Into<GkSqlText>,
+            sql: impl Into<Cow<'static, str>>,
         ) -> GkSqliteFuture<GkSqliteWriteOutcome> {
             self.session
                 .execute(GkSqliteWriteCommand::ExecuteBatch { sql: sql.into() })
@@ -168,7 +169,7 @@ macro_rules! async_statements {
 
         fn execute_insert(
             &mut self,
-            sql: impl Into<GkSqlText>,
+            sql: impl Into<Cow<'static, str>>,
             params: impl GkParams,
         ) -> GkSqliteFuture<i64> {
             GkSqliteFuture::from_outcome(self.execute(sql, params), inserted_rowid)
@@ -176,7 +177,7 @@ macro_rules! async_statements {
 
         fn query_records(
             &mut self,
-            sql: impl Into<GkSqlText>,
+            sql: impl Into<Cow<'static, str>>,
             params: impl GkParams,
         ) -> GkSqliteFuture<Vec<GkSqliteRowRecord>> {
             let params = statement_args!(params);
@@ -188,7 +189,7 @@ macro_rules! async_statements {
 
         fn query_row<T, F>(
             &mut self,
-            sql: impl Into<GkSqlText>,
+            sql: impl Into<Cow<'static, str>>,
             params: impl GkParams,
             f: F,
         ) -> GkRowFuture<T, F>
@@ -205,7 +206,7 @@ macro_rules! async_statements {
 
         fn query_map<T, F>(
             &mut self,
-            sql: impl Into<GkSqlText>,
+            sql: impl Into<Cow<'static, str>>,
             params: impl GkParams,
             f: F,
         ) -> GkRowsFuture<T, F>

@@ -16,6 +16,7 @@ use crate::{
     writer::records_from_conn,
 };
 use rusqlite::{Connection, Row};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::io;
 
@@ -34,7 +35,7 @@ impl GkSqliteDb {
     ) -> Result<GkSqliteWriteOutcome, GkSqliteError> {
         let GkSqliteRows { write, records } =
             self.query_on_writer(GkSqliteReadCommand::QueryAll {
-                sql: GkSqlText::from_copy(sql),
+                sql: Cow::Owned(sql.to_owned()),
                 params,
             })?;
         match write {
@@ -159,7 +160,7 @@ impl GkSqliteDb {
             }
             Some(false) => {
                 return self.send_write(GkSqliteWriteCommand::Execute {
-                    sql: GkSqlText::from_copy(sql),
+                    sql: Cow::Owned(sql.to_owned()),
                     params,
                 });
             }
@@ -198,7 +199,7 @@ impl GkSqliteDb {
         // may only have read, and is then not the thread's last write.
         let before = (!known).then(|| self.last_write());
         let outcome = self.send_write(GkSqliteWriteCommand::ExecuteBatch {
-            sql: GkSqlText::from_copy(sql),
+            sql: Cow::Owned(sql.to_owned()),
         })?;
         if let Some((last_insert_rowid, changes)) = before
             && outcome.rows == 0
@@ -235,7 +236,7 @@ impl GkStatements for GkSqliteDb {
         // BRANCH: Write statement returning data (e.g. INSERT ... RETURNING) -> route to writer
         if !self.classify_statement(sql)? {
             let cmd = GkSqliteReadCommand::QueryRow {
-                sql: GkSqlText::from_copy(sql),
+                sql: Cow::Owned(sql.to_owned()),
                 params,
             };
             let records = self.query_on_writer(cmd)?.records;
@@ -256,7 +257,7 @@ impl GkStatements for GkSqliteDb {
 
         if !self.classify_statement(sql)? {
             let cmd = GkSqliteReadCommand::QueryAll {
-                sql: GkSqlText::from_copy(sql),
+                sql: Cow::Owned(sql.to_owned()),
                 params,
             };
             let records = self.query_on_writer(cmd)?.records;
@@ -277,7 +278,7 @@ impl GkStatements for GkSqliteDb {
         // BRANCH: Write statement returning data (e.g. INSERT RETURNING) routes to writer
         if !self.classify_statement(sql)? {
             let cmd = GkSqliteReadCommand::QueryAll {
-                sql: GkSqlText::from_copy(sql),
+                sql: Cow::Owned(sql.to_owned()),
                 params,
             };
             return Ok(self.query_on_writer(cmd)?.records);
@@ -312,14 +313,15 @@ impl GkDatabaseStatements for GkSqliteDb {
         params: impl IntoIterator<Item = P>,
     ) -> io::Result<GkSqliteWriteOutcome> {
         self.tell_owed()?;
-        // One text for every row: shared, so that a clone is a count, and the writer sees the same text each time.
-        let shared = GkSqlText::shared(sql);
-        let statements = params
+        let rows = params
             .into_iter()
-            .map(|p| Ok((shared.clone(), p.into_params()?)))
+            .map(GkParams::into_params)
             .collect::<rusqlite::Result<_>>()
             .map_err(GkSqliteError::from)?;
-        Ok(self.send_write(GkSqliteWriteCommand::TransactionStatements { statements })?)
+        Ok(self.send_write(GkSqliteWriteCommand::ExecuteMany {
+            sql: Cow::Owned(sql.to_owned()),
+            rows,
+        })?)
     }
 
     fn query_row_and_then<T, E, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, E>
@@ -466,7 +468,7 @@ impl GkSessions for GkSqliteDb {
         params: impl GkParams,
     ) -> io::Result<GkSqliteWriteOutcome> {
         let cmd = GkSqliteWriteCommand::Execute {
-            sql: GkSqlText::from_copy(sql),
+            sql: Cow::Owned(sql.to_owned()),
             params: params.into_params().map_err(GkSqliteError::from)?,
         };
         Ok(self.session_write(session_id, cmd)?)
@@ -489,7 +491,7 @@ impl GkSessions for GkSqliteDb {
         sql: &str,
     ) -> io::Result<GkSqliteWriteOutcome> {
         let cmd = GkSqliteWriteCommand::ExecuteBatch {
-            sql: GkSqlText::from_copy(sql),
+            sql: Cow::Owned(sql.to_owned()),
         };
         Ok(self.session_write(session_id, cmd)?)
     }
@@ -506,7 +508,7 @@ impl GkSessions for GkSqliteDb {
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
     {
         let cmd = GkSqliteReadCommand::QueryAll {
-            sql: GkSqlText::from_copy(sql),
+            sql: Cow::Owned(sql.to_owned()),
             params: params.into_params().map_err(GkSqliteError::from)?,
         };
         let records = self.session_query(session_id, cmd)?;
@@ -520,7 +522,7 @@ impl GkSessions for GkSqliteDb {
         params: impl GkParams,
     ) -> io::Result<Vec<GkSqliteRowRecord>> {
         let cmd = GkSqliteReadCommand::QueryAll {
-            sql: GkSqlText::from_copy(sql),
+            sql: Cow::Owned(sql.to_owned()),
             params: params.into_params().map_err(GkSqliteError::from)?,
         };
         Ok(self.session_query(session_id, cmd)?)
@@ -538,7 +540,7 @@ impl GkSessions for GkSqliteDb {
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
         let cmd = GkSqliteReadCommand::QueryRow {
-            sql: GkSqlText::from_copy(sql),
+            sql: Cow::Owned(sql.to_owned()),
             params: params.into_params().map_err(GkSqliteError::from)?,
         };
         let records = self.session_query(session_id, cmd)?;

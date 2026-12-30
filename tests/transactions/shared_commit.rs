@@ -4,9 +4,8 @@
 use crate::fixtures::open;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkCallerId, GkReplySender, GkSqlText, GkSqliteConfig, GkSqliteDb, GkSqliteErrorCode,
-    GkSqliteMsg, GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome, GkThreadOptions,
-    rusqlite,
+    GkArc, GkCallerId, GkReplySender, GkSqliteConfig, GkSqliteDb, GkSqliteErrorCode, GkSqliteMsg,
+    GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome, GkThreadOptions, rusqlite,
 };
 use rusqlite::Connection;
 use std::{
@@ -52,7 +51,7 @@ fn in_one_batch(
             .map(|sql| {
                 let (reply, answer) = GkReplySender::channel();
                 let cmd = GkSqliteWriteCommand::Execute {
-                    sql: GkSqlText::from_copy(sql),
+                    sql: String::from(*sql).into(),
                     params: GkSqliteParams::new(),
                 };
                 let sent = sender.send(GkSqliteMsg::Write { caller, cmd, reply });
