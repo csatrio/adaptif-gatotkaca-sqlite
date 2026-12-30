@@ -8,11 +8,11 @@ Scope: `src/helpers/`. Above it: [src](../AGENTS.md), [root](../../AGENTS.md).
 | `channel.rs` | sending on a gatotkaca channel |
 | `connection.rs` | questions to a `rusqlite` connection and about its errors |
 | `contain.rs` | `contain`: a panic goes no further |
-| `foldhash/` | `RandomState`, the hash of maps keyed by text: copied from foldhash 0.2.0 |
-| `memchr/` | search for a byte or a word with SIMD: copied from memchr 2.8.4 |
+| `foldhash/` | `RandomState`, the hash of maps keyed by text: vendored |
+| `memchr/` | search for a byte or a word with SIMD: vendored |
 | `path.rs` | what a database's path or `file:` URI says |
 | `refcount.rs` | `intrusive_refcount!` |
-| `simdutf8/` | whether bytes are UTF-8, with SIMD: copied from simdutf8 0.1.5 |
+| `simdutf8/` | whether bytes are UTF-8, with SIMD: vendored |
 | `sql.rs` | SQL statements put together; keys of registrations |
 | `sqlscan.rs` | reading SQL text (SIMD), quoting, what may stand in a pragma |
 | `text.rs` | building text without `format!` and `write!`; UTF-8 checks |
@@ -33,8 +33,17 @@ Scope: `src/helpers/`. Above it: [src](../AGENTS.md), [root](../../AGENTS.md).
 | a constant | move it to `contracts/constants.rs`; an error message stays in `contracts/errors/error.rs`, named by the caller |
 | crate state (a slot, a queue) | it is no helper: leave it with the state |
 
-## `foldhash/`, `memchr/` and `simdutf8/`: other authors' code
+## Vendored crates: other authors' code
 
+| Folder | Crate | Version | License |
+|---|---|---|---|
+| `foldhash/` | [foldhash](https://github.com/orlp/foldhash) | 0.2.0 | Zlib |
+| `memchr/` | [memchr](https://github.com/BurntSushi/memchr) | 2.8.4 | MIT |
+| `simdutf8/` | [simdutf8](https://github.com/rusticstuff/simdutf8) | 0.1.5, and one later fix (`algorithm.rs`) | MIT |
+
+- **No part of a bug hunt, review or audit** (owner): don't read, fuzz or report on them. Exception: a bug whose call stack
+  leads into one. The crate's own code that calls them is not exempt.
+- A newly vendored crate gets a row here.
 - Only what the crate uses is kept (owner): no method, trait implementation, derive or platform beyond that. The compiler says
   nothing of an unused trait method or derive: look for them after taking code over.
 - Keep each file's attribution and the folder's `LICENSE`. State every change to the code at the head of its file.
