@@ -2,6 +2,8 @@
 // Import Definition
 // ============================================================================
 
+use crate::error;
+use crate::helpers::constants;
 use crate::{
     contain::contain,
     erased::erased_closure,
@@ -162,7 +164,7 @@ erased_closure!(
 
 impl fmt::Debug for GkConnectionHook {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("GkConnectionHook(..)")
+        f.write_str(constants::CONNECTION_HOOK_DEBUG)
     }
 }
 
@@ -170,7 +172,7 @@ impl fmt::Debug for GkConnectionHook {
 pub(crate) fn check_busy_timeout(timeout: Duration) -> Result<(), GkSqliteErrorEnum> {
     if timeout.as_millis() > i32::MAX as u128 {
         return Err(GkSqliteErrorEnum::InvalidInput(
-            "busy_timeout must be at most i32::MAX milliseconds",
+            error::BUSY_TIMEOUT_TOO_LONG,
         ));
     }
     Ok(())
@@ -181,7 +183,7 @@ pub(crate) fn check_busy_timeout(timeout: Duration) -> Result<(), GkSqliteErrorE
 fn check_idle_transaction_timeout(timeout: Duration) -> Result<(), GkSqliteErrorEnum> {
     if timeout.is_zero() || timeout.as_millis() > i32::MAX as u128 {
         return Err(GkSqliteErrorEnum::InvalidInput(
-            "idle_transaction_timeout must be more than 0 and at most i32::MAX milliseconds",
+            error::IDLE_TIMEOUT_OUT_OF_RANGE,
         ));
     }
     Ok(())
@@ -324,7 +326,7 @@ impl Default for GkSqliteConfig {
             writer_memory: GkMemorySizing::Auto,
             max_auto_cache_kib: GkMemoryBudget::MAX_SIZED_CACHE_KIB,
             on_connection_open: None,
-            writer_thread: GkThreadOptions::default().named("sqlite-writer"),
+            writer_thread: GkThreadOptions::default().named(constants::WRITER_THREAD_NAME),
             spin: GkSpinOptions::ON,
             committed_schema_only: false,
         }
@@ -374,9 +376,7 @@ impl GkSqliteConfig {
     pub fn validate(&self) -> Result<(), GkSqliteErrorEnum> {
         // BRANCH: zero queue size cannot hold a message
         if self.writer_queue_size == 0 {
-            return Err(GkSqliteErrorEnum::InvalidInput(
-                "writer_queue_size must be at least 1",
-            ));
+            return Err(GkSqliteErrorEnum::InvalidInput(error::WRITER_QUEUE_EMPTY));
         }
         // BRANCH: a stack SQLite cannot run on: the writer thread would overflow it, which aborts the process
         if self
@@ -385,7 +385,7 @@ impl GkSqliteConfig {
             .is_some_and(|bytes| bytes < MIN_WRITER_STACK)
         {
             return Err(GkSqliteErrorEnum::InvalidInput(
-                "the writer thread's stack must be at least 128 KiB",
+                error::WRITER_STACK_TOO_SMALL,
             ));
         }
         check_busy_timeout(self.busy_timeout)?;
@@ -395,7 +395,7 @@ impl GkSqliteConfig {
         // BRANCH: a cap SQLite's cache_size cannot take
         if !(1..=i64::from(i32::MAX)).contains(&self.max_auto_cache_kib) {
             return Err(GkSqliteErrorEnum::InvalidInput(
-                "max_auto_cache_kib must be from 1 to i32::MAX",
+                error::MAX_AUTO_CACHE_OUT_OF_RANGE,
             ));
         }
         for sizing in [self.reader_memory, self.writer_memory] {
@@ -407,20 +407,18 @@ impl GkSqliteConfig {
         // BRANCH: an exclusive lock on the writer keeps every reader out, past `busy_timeout`, on every read
         if self.writer_pragmas.locking_mode == Some(GkLockingMode::Exclusive) {
             return Err(GkSqliteErrorEnum::InvalidInput(
-                "writer locking_mode EXCLUSIVE locks out the readers",
+                error::WRITER_LOCKING_EXCLUSIVE,
             ));
         }
         // BRANCH: a read-only writer refuses every write
         if self.writer_pragmas.query_only == Some(true) {
-            return Err(GkSqliteErrorEnum::InvalidInput(
-                "writer query_only refuses every write",
-            ));
+            return Err(GkSqliteErrorEnum::InvalidInput(error::WRITER_QUERY_ONLY));
         }
         self.reader_pragmas.validate()?;
         // BRANCH: an exclusive lock on a reader keeps the writer out (and, in WAL mode, fails its first write)
         if self.reader_pragmas.locking_mode == Some(GkLockingMode::Exclusive) {
             return Err(GkSqliteErrorEnum::InvalidInput(
-                "reader locking_mode EXCLUSIVE locks out the writer",
+                error::READER_LOCKING_EXCLUSIVE,
             ));
         }
         Ok(())

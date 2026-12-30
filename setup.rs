@@ -20,6 +20,7 @@ use crate::GkConnectionRole;
 use crate::contain::contain;
 use crate::counter::GkCompactStr;
 use crate::erased::erased_closure;
+use crate::error;
 use crate::refcount::intrusive_refcount;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::Connection;
@@ -259,7 +260,7 @@ impl GkSetupList {
                 let node = unsafe { Box::from_raw(node) };
                 // What a registration captured may panic when dropped, and this is the writer thread.
                 if contain(|| drop(node)).is_none() {
-                    log::error!("a replaced SQLite registration panicked while it was dropped");
+                    log::error!("{}", error::REGISTRATION_DROP_PANICKED);
                 }
             }
             // BRANCH: nothing retired in this epoch: no need to move on

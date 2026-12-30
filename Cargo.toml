@@ -12,7 +12,7 @@ keywords = ["sqlite", "database", "lock-free", "async", "wal"]
 categories = ["database", "concurrency"]
 autotests = false
 # What goes to crates.io. A list of what to take, so that repo tooling and anything else lying in the tree stays out.
-include = ["/*.rs", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
+include = ["/*.rs", "/helpers/*.rs", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 # docs.rs documents every feature, so the methods behind the rusqlite features are on the page.
 [package.metadata.docs.rs]

@@ -2,6 +2,8 @@
 // Import Definition
 // ============================================================================
 
+use crate::error;
+use crate::helpers::constants;
 use crate::reader::{GkSlotRegistry, GkThreadSlot};
 use crate::refcount::intrusive_refcount;
 use crate::reply::{GkPooledReply, GkReplyReceiver, GkReplySender, reply_channel};
@@ -48,25 +50,15 @@ use std::{
 // Control Constants Definition
 // ============================================================================
 
-// The statements the writer issues itself. Constant text, so the statement cache finds them by the same key each time.
-const SQL_BEGIN_IMMEDIATE: &str = "BEGIN IMMEDIATE";
-const SQL_BEGIN_EXCLUSIVE: &str = "BEGIN EXCLUSIVE";
-const SQL_COMMIT: &str = "COMMIT";
-const SQL_ROLLBACK: &str = "ROLLBACK";
-const SQL_SAVEPOINT: &str = "SAVEPOINT _gk_writer";
-const SQL_RELEASE: &str = "RELEASE _gk_writer";
-const SQL_ROLLBACK_TO: &str = "ROLLBACK TO _gk_writer";
-const SQL_CHECKPOINT: &str = "PRAGMA wal_checkpoint(PASSIVE)";
-
 /// The statement that starts a transaction of `behavior`.
 pub(crate) fn begin_sql(behavior: TransactionBehavior) -> &'static str {
     match behavior {
         // `Deferred` too: a transaction that reads and then writes can lose the write lock to another connection in
         // between, and SQLite answers that `SQLITE_BUSY` without waiting.
-        TransactionBehavior::Deferred => SQL_BEGIN_IMMEDIATE,
-        TransactionBehavior::Exclusive => SQL_BEGIN_EXCLUSIVE,
+        TransactionBehavior::Deferred => constants::SQL_BEGIN_IMMEDIATE,
+        TransactionBehavior::Exclusive => constants::SQL_BEGIN_EXCLUSIVE,
         // A future kind starts as the writer's own transactions do.
-        _ => SQL_BEGIN_IMMEDIATE,
+        _ => constants::SQL_BEGIN_IMMEDIATE,
     }
 }
 
@@ -251,9 +243,9 @@ pub struct GkSqliteRowRecord {
 
 impl fmt::Debug for GkSqliteRowRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GkSqliteRowRecord")
-            .field("column_names", &*self.column_names)
-            .field("values", &self.values)
+        f.debug_struct(constants::GK_SQLITE_ROW_RECORD)
+            .field(constants::COLUMN_NAMES, &*self.column_names)
+            .field(constants::VALUES, &self.values)
             .finish()
     }
 }
@@ -411,7 +403,7 @@ fn run_body(
 /// Drops a body that will not run. What it captured may panic when dropped.
 fn discard(body: GkTransactionBody) {
     if contain(|| drop(body)).is_none() {
-        log::error!("SQLite transaction body panicked while it was dropped");
+        log::error!("{}", error::TRANSACTION_BODY_DROP_PANICKED);
     }
 }
 
@@ -629,7 +621,10 @@ impl GkWriterSeat {
     ///
     /// # Safety
     /// Called by the writer thread after `lend`; a reference to the state it had before is not used again.
-    unsafe fn reclaim(&self, spin: bool) -> NonNull<GkWriter> {
+    ///
+    /// `None`: the seat is empty, and the writer has nothing left to run. It does not happen: `install` filled the seat
+    /// before the first `lend`, and only `close` empties it.
+    unsafe fn reclaim(&self, spin: bool) -> Option<NonNull<GkWriter>> {
         let backoff = Backoff::new();
         while let Err(held) = self.owner.compare_exchange(
             SEAT_IDLE,
@@ -658,9 +653,7 @@ impl GkWriterSeat {
             }
         }
         // SAFETY: this thread holds the seat again, and the `Acquire` above orders it after the caller's last touch.
-        let writer = unsafe { (*self.writer.get()).as_mut() };
-        // `install` filled the seat before the first `lend`, and only `close` empties it.
-        NonNull::from(writer.expect("the writer's state is in its seat until it closes"))
+        unsafe { (*self.writer.get()).as_mut() }.map(NonNull::from)
     }
 
     /// A caller takes the seat if the writer thread has lent it. `None`: the writer thread holds it, or another caller.
@@ -802,7 +795,7 @@ impl GkSqliteWriterHandle {
             // BRANCH: the writer thread ended without answering, which only a panic does: record it
             Err(_) => {
                 if thread_handle.join().is_err() {
-                    log::error!("SQLite writer thread panicked while opening the database");
+                    log::error!("{}", error::WRITER_OPEN_PANICKED);
                     return Err(GkSqliteErrorEnum::Panic(GkPanicError::WRITER_START));
                 }
                 return Err(GkSqliteErrorEnum::WriterDead);
@@ -1007,7 +1000,7 @@ impl GkSqliteWriterHandle {
         // BRANCH: it would wait for the end of the caller's own transaction
         if self.holds_transaction() {
             return Err(GkSqliteErrorEnum::InvalidInput(
-                "this thread holds a transaction; end it before a checkpoint",
+                error::CHECKPOINT_IN_TRANSACTION,
             ));
         }
         self.control(CTL_CHECKPOINT, 0)
@@ -1029,7 +1022,7 @@ impl GkSqliteWriterHandle {
             && handle.thread().id() != std::thread::current().id()
             && handle.join().is_err()
         {
-            log::error!("SQLite writer thread panicked");
+            log::error!("{}", error::WRITER_PANICKED);
             result = Err(GkSqliteErrorEnum::WriterDead);
         }
         // The writer is gone; free this thread's now-useless sender slab.
@@ -1097,24 +1090,24 @@ pub(crate) fn runs_own_statement() -> bool {
 /// fixed name is enough (and keeps the SQL text constant, hence cacheable).
 #[inline]
 fn sp_begin(conn: &Connection) -> rusqlite::Result<()> {
-    exec_cached(conn, SQL_SAVEPOINT)
+    exec_cached(conn, constants::SQL_SAVEPOINT)
 }
 
 #[inline]
 fn sp_release(conn: &Connection) -> rusqlite::Result<()> {
-    exec_cached(conn, SQL_RELEASE)
+    exec_cached(conn, constants::SQL_RELEASE)
 }
 
 /// Undoes the writes since `sp_begin`. `false`: that could not be done on its own, and the whole transaction is gone:
 /// rolled back here (or by SQLite already), rather than committing a write that is reported as failed.
 fn sp_rollback(conn: &Connection) -> bool {
-    let undone = exec_cached(conn, SQL_ROLLBACK_TO).and_then(|()| sp_release(conn));
+    let undone = exec_cached(conn, constants::SQL_ROLLBACK_TO).and_then(|()| sp_release(conn));
     // BRANCH: still in a transaction that holds the failed write (SQLite may have ended it itself)
     if let Err(e) = undone
         && !conn.is_autocommit()
     {
         log::error!("SQLite savepoint rollback failed: {e:?}; rolling the batch back");
-        if let Err(e) = exec_cached(conn, SQL_ROLLBACK) {
+        if let Err(e) = exec_cached(conn, constants::ROLLBACK) {
             log::error!("SQLite ROLLBACK failed: {e:?}");
         }
         return false;
@@ -1175,11 +1168,11 @@ fn open_writer_connection(
     options.initialise(&conn)?;
     // BRANCH: the hook left a transaction open: every write would run inside it, answered and never committed
     if !conn.is_autocommit() {
-        if let Err(e) = conn.execute_batch(SQL_ROLLBACK) {
+        if let Err(e) = conn.execute_batch(constants::ROLLBACK) {
             log::error!("SQLite ROLLBACK of what the connection hook left open failed: {e:?}");
         }
         return Err(GkSqliteErrorEnum::InvalidInput(
-            "the on_connection_open hook must not leave a transaction open",
+            error::HOOK_LEFT_TRANSACTION_OPEN,
         ));
     }
     Ok(conn)
@@ -1248,7 +1241,7 @@ impl GkWriter {
         }
         // BRANCH: the first write of a batch
         if self.batch_len == 0 {
-            if let Err(e) = exec_cached(&self.conn, SQL_BEGIN_IMMEDIATE) {
+            if let Err(e) = exec_cached(&self.conn, constants::SQL_BEGIN_IMMEDIATE) {
                 // A `BEGIN` that fails after it began (interrupted) must not leave a transaction nobody holds.
                 self.rollback();
                 return Err(e);
@@ -1296,7 +1289,7 @@ impl GkWriter {
         {
             let gone = GkSqliteErrorEnum::from(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-                Some(format!("no such savepoint: {name}")),
+                Some([error::NO_SUCH_SAVEPOINT_PREFIX, name].concat()),
             ));
             if let Some(job) = self.admit(caller, job) {
                 job.fail(gone);
@@ -1321,11 +1314,7 @@ impl GkWriter {
             if !self.conn.is_autocommit() {
                 return job.fail(GkSqliteErrorEnum::from(rusqlite::Error::SqliteFailure(
                     rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-                    Some(
-                        "the writer could not roll back a failed transaction (an authorizer or a progress \
-                         handler refused its ROLLBACK), and runs nothing until it can"
-                            .to_owned(),
-                    ),
+                    Some(error::WRITER_ROLLBACK_REFUSED.to_owned()),
                 )));
             }
         }
@@ -1375,14 +1364,14 @@ impl GkWriter {
         if !was_open && !self.conn.is_autocommit() {
             self.rollback();
             result = result.and(Err(GkSqliteErrorEnum::InvalidInput(
-                "a connection setting left a transaction open; it was rolled back",
+                error::SETTING_LEFT_TRANSACTION_OPEN,
             )));
         }
         // BRANCH: the closure ended the held transaction, which a setting must not
         if was_open && self.conn.is_autocommit() {
             self.end_if_closed();
             result = result.and(Err(GkSqliteErrorEnum::InvalidInput(
-                "a connection setting ended the open transaction",
+                error::SETTING_ENDED_TRANSACTION,
             )));
         }
         reply.send(result.map(|()| self.committed.load(Ordering::Acquire)));
@@ -1406,14 +1395,14 @@ impl GkWriter {
                 // BRANCH: not released (refused, interrupted), with the transaction still open: the caller is told
                 // the closure failed, so what it wrote goes, as a `Savepoint` that could not commit is rolled back
                 if !self.conn.is_autocommit() {
-                    let _ = exec_cached(&self.conn, SQL_ROLLBACK_TO)
+                    let _ = exec_cached(&self.conn, constants::SQL_ROLLBACK_TO)
                         .and_then(|()| sp_release(&self.conn));
                 }
             }),
             Err(_) => {
                 // As a dropped `Savepoint`: if the savepoint is gone, what is open stays as the closure left it.
-                let _ =
-                    exec_cached(&self.conn, SQL_ROLLBACK_TO).and_then(|()| sp_release(&self.conn));
+                let _ = exec_cached(&self.conn, constants::SQL_ROLLBACK_TO)
+                    .and_then(|()| sp_release(&self.conn));
                 Ok(())
             }
         };
@@ -1438,7 +1427,7 @@ impl GkWriter {
                 if caller == GkCallerId::NOBODY {
                     self.rollback();
                     result = result.and(Err(GkSqliteErrorEnum::InvalidInput(
-                        "the closure left a transaction open; it was rolled back",
+                        error::CLOSURE_LEFT_TRANSACTION_OPEN,
                     )));
                 } else if let Err(e) = self.hold_for(caller) {
                     result = result.and(Err(e));
@@ -1661,7 +1650,7 @@ impl GkWriter {
         let found = self.conn.db_name(2).is_ok() || {
             let temporary = self
                 .conn
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema)")
+                .prepare_cached(constants::SQL_HAS_TEMP_SCHEMA)
                 .and_then(|mut stmt| stmt.query_row([], |row| row.get(0)));
             // An answer that cannot be had counts as yes: the cost is a trip to the writer.
             temporary.unwrap_or(true)
@@ -1697,10 +1686,10 @@ impl GkWriter {
     /// yes: nothing is then refused for it.
     fn read_journal_mode(&mut self) {
         self.journal_mode_set = false;
-        let mode = self
-            .conn
-            .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0));
-        let wal = mode.map_or(true, |mode| mode.eq_ignore_ascii_case("wal"));
+        let mode = self.conn.query_row(constants::SQL_JOURNAL_MODE, [], |row| {
+            row.get::<_, String>(0)
+        });
+        let wal = mode.map_or(true, |mode| mode.eq_ignore_ascii_case(constants::WAL_LOWER));
         self.flags.wal.store(u8::from(wal), Ordering::Release);
     }
 
@@ -1716,7 +1705,7 @@ impl GkWriter {
         self.busy_timeout_set = false;
         match self
             .conn
-            .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+            .query_row(constants::SQL_BUSY_TIMEOUT, [], |row| row.get::<_, i64>(0))
         {
             Ok(millis) => self
                 .flags
@@ -1778,7 +1767,7 @@ impl GkWriter {
                 reply.send(Err(GkSqliteErrorEnum::from(
                     rusqlite::Error::SqliteFailure(
                         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
-                        Some("FOREIGN KEY constraint failed".to_owned()),
+                        Some(error::FOREIGN_KEY_FAILED.to_owned()),
                     ),
                 )));
                 self.rollback();
@@ -1806,7 +1795,7 @@ impl GkWriter {
     /// back when it fails. The `COMMIT`'s own error is the caller's: a closure that ended the transaction itself is
     /// told that there is none to commit, and what it committed stands.
     fn transaction(&mut self, body: GkTransactionBody, reply: GkWriteReply) {
-        if let Err(e) = exec_cached(&self.conn, SQL_BEGIN_IMMEDIATE) {
+        if let Err(e) = exec_cached(&self.conn, constants::SQL_BEGIN_IMMEDIATE) {
             self.rollback();
             discard(body);
             reply.send(Err(GkSqliteErrorEnum::from(e)));
@@ -1817,7 +1806,7 @@ impl GkWriter {
         self.look_for_private_schema();
         // The closure ended the transaction itself, by a commit perhaps: published, in case.
         let ended = self.conn.is_autocommit();
-        let result = result.and_then(|()| Ok(exec_cached(&self.conn, SQL_COMMIT)?));
+        let result = result.and_then(|()| Ok(exec_cached(&self.conn, constants::COMMIT)?));
         let rows = changes_since(&self.conn, before);
         // As a dropped `Transaction`: what is still open is rolled back.
         self.rollback();
@@ -1886,7 +1875,7 @@ impl GkWriter {
         if self.batch_len == 0 {
             return;
         }
-        match exec_cached(&self.conn, SQL_COMMIT) {
+        match exec_cached(&self.conn, constants::COMMIT) {
             Ok(()) => self.acknowledge(),
             Err(e) => {
                 log::error!("SQLite COMMIT failed: {:?}; rolling back", e);
@@ -1948,14 +1937,14 @@ impl GkWriter {
     fn rollback(&mut self) {
         // BRANCH: still in a transaction
         if !self.conn.is_autocommit()
-            && let Err(e) = exec_cached(&self.conn, SQL_ROLLBACK)
+            && let Err(e) = exec_cached(&self.conn, constants::ROLLBACK)
         {
             log::error!("SQLite ROLLBACK failed: {:?}", e);
             // BRANCH: still open. An `interrupt()` meant for the statement before it cancels the `ROLLBACK` once: the
             // second goes through. One that fails again (an authorizer refuses it) is tried before the next job
             // (`run_free`), and nothing runs until it works.
             if !self.conn.is_autocommit()
-                && let Err(e) = exec_cached(&self.conn, SQL_ROLLBACK)
+                && let Err(e) = exec_cached(&self.conn, constants::ROLLBACK)
             {
                 log::error!("SQLite ROLLBACK failed again: {:?}", e);
             }
@@ -1993,15 +1982,12 @@ impl GkWriter {
         if self.lease_slot.is_some() {
             return Ok(());
         }
-        log::warn!("SQLite transaction of a thread with no slot (it exited); rolling back");
+        log::warn!("{}", error::SLOTLESS_TRANSACTION_ROLLED_BACK);
         remember_departed(&mut self.departed, caller);
         self.release(false);
         // What it queued behind its own transaction fails now, as `departed`.
         self.drain_pending();
-        Err(GkSqliteErrorEnum::InvalidInput(
-            "the transaction this left open was rolled back: its thread is exiting, or has never used this database, \
-             and could not be followed",
-        ))
+        Err(GkSqliteErrorEnum::InvalidInput(error::SLOTLESS_TRANSACTION))
     }
 
     /// The held transaction is idle from now on: from the end of its last statement, so that a long one is not
@@ -2047,9 +2033,7 @@ impl GkWriter {
                     self.count_lost();
                 }
                 // BRANCH: a thread this database has no slot of (a message built by hand): it cannot be followed
-                None if lost => log::warn!(
-                    "SQLite transaction of a thread with no slot was lost; its next writes are not refused"
-                ),
+                None if lost => log::warn!("{}", error::SLOTLESS_TRANSACTION_LOST),
                 _ => {}
             },
             _ => {}
@@ -2080,7 +2064,7 @@ impl GkWriter {
         if self.holder_exited()
             && let Some((GkHolder::Caller(caller), _)) = self.lease
         {
-            log::warn!("SQLite transaction of a thread that exited; rolling back");
+            log::warn!("{}", error::DEPARTED_TRANSACTION_ROLLED_BACK);
             remember_departed(&mut self.departed, caller);
             self.release(false);
             // What it queued behind its own transaction fails now, as `departed`.
@@ -2154,7 +2138,7 @@ impl GkWriter {
             return;
         }
         for name in names {
-            let undone = ["ROLLBACK TO ", "RELEASE "]
+            let undone = [constants::ROLLBACK_TO_PREFIX, constants::RELEASE_PREFIX]
                 .into_iter()
                 .try_for_each(|verb| self.conn.execute_batch(&savepoint_sql(verb, name)));
             if let Err(e) = undone {
@@ -2176,7 +2160,7 @@ impl GkWriter {
         // BRANCH: waiting for a transaction the caller holds would never end
         if matches!(self.lease, Some((GkHolder::Caller(id), _)) if id == caller) {
             reply.send(Err(GkSqliteErrorEnum::InvalidInput(
-                "this thread holds a transaction; end it before beginning a session",
+                error::SESSION_IN_TRANSACTION,
             )));
             return;
         }
@@ -2366,7 +2350,7 @@ impl GkWriter {
         }
         let last_insert_rowid = self.conn.last_insert_rowid();
         let outcome = if commit {
-            match exec_cached(&self.conn, SQL_COMMIT) {
+            match exec_cached(&self.conn, constants::COMMIT) {
                 Ok(()) => {
                     self.publish_commit();
                     Ok(GkSqliteWriteOutcome {
@@ -2420,11 +2404,11 @@ impl GkWriter {
             // Cached: parsed once, not on every checkpoint. It returns one row, which is stepped and dropped.
             CTL_CHECKPOINT => self
                 .conn
-                .prepare_cached(SQL_CHECKPOINT)
+                .prepare_cached(constants::SQL_CHECKPOINT)
                 .and_then(|mut stmt| stmt.raw_query().next().map(|_| ()))
                 .map(|()| self.committed.load(Ordering::Acquire))
                 .map_err(GkSqliteErrorEnum::from),
-            _ => Err(GkSqliteErrorEnum::InvalidInput("Unknown control command")),
+            _ => Err(GkSqliteErrorEnum::InvalidInput(error::CONTROL_UNKNOWN)),
         };
         if let Some(reply) = reply {
             reply.send(result);
@@ -2450,20 +2434,20 @@ fn remember_departed(departed: &mut VecDeque<GkCallerId>, caller: GkCallerId) {
 }
 
 fn invalid_session() -> GkSqliteErrorEnum {
-    GkSqliteErrorEnum::InvalidInput("Invalid or expired session ID")
+    GkSqliteErrorEnum::InvalidInput(error::SESSION_INVALID)
 }
 
 /// The answer to a future that gave up on the session it began: nobody reads it.
 fn abandoned_session() -> GkSqliteErrorEnum {
-    GkSqliteErrorEnum::InvalidInput("the session was abandoned before it started")
+    GkSqliteErrorEnum::InvalidInput(error::SESSION_ABANDONED)
 }
 
 /// SQLite's own answer to `COMMIT` or `ROLLBACK` with no transaction.
 fn no_transaction(verb: GkTxnVerb) -> GkSqliteErrorEnum {
     let message = if verb == GkTxnVerb::Commit {
-        "cannot commit - no transaction is active"
+        error::COMMIT_WITHOUT_TRANSACTION
     } else {
-        "cannot rollback - no transaction is active"
+        error::ROLLBACK_WITHOUT_TRANSACTION
     };
     GkSqliteErrorEnum::SqliteError(rusqlite::Error::SqliteFailure(
         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
@@ -2606,8 +2590,8 @@ fn run_writer_loop(
                     let idle = now.saturating_duration_since(used);
                     if idle >= writer.idle_limit {
                         let who = match holder {
-                            GkHolder::Session(_) => "session",
-                            GkHolder::Caller(_) => "transaction",
+                            GkHolder::Session(_) => constants::SESSION,
+                            GkHolder::Caller(_) => constants::TRANSACTION_LOWER,
                         };
                         log::warn!("SQLite {who} was idle for {idle:?}; rolling back");
                         writer.release(true);
@@ -2646,8 +2630,13 @@ fn run_writer_loop(
                                 let received = receiver.recv();
                                 // SAFETY: the writer thread, after `lend`; the seat is held again until the next lend, and
                                 // `writer` is replaced here, its old value unused.
-                                writer = unsafe { seat.reclaim(spin).as_mut() };
+                                let reclaimed = unsafe { seat.reclaim(spin) };
                                 closer.held.set(true);
+                                match reclaimed {
+                                    // SAFETY: as above: this thread holds the seat, and with it the state.
+                                    Some(mut state) => writer = unsafe { state.as_mut() },
+                                    None => return GkLoopEnd::SeatEmpty,
+                                }
                                 received
                             }
                             (None, None) => receiver.recv(),
@@ -2744,9 +2733,13 @@ fn run_writer_loop(
                         reply,
                     } => writer.in_session(session_id, reply, |writer| {
                         let (verb, name) = match &action {
-                            GkSavepointAction::Savepoint(name) => ("SAVEPOINT ", name),
-                            GkSavepointAction::RollbackTo(name) => ("ROLLBACK TO ", name),
-                            GkSavepointAction::Release(name) => ("RELEASE ", name),
+                            GkSavepointAction::Savepoint(name) => {
+                                (constants::SAVEPOINT_PREFIX, name)
+                            }
+                            GkSavepointAction::RollbackTo(name) => {
+                                (constants::ROLLBACK_TO_PREFIX, name)
+                            }
+                            GkSavepointAction::Release(name) => (constants::RELEASE_PREFIX, name),
                         };
                         Ok(writer.conn.execute_batch(&savepoint_sql(verb, name))?)
                     }),
@@ -2779,16 +2772,21 @@ fn run_writer_loop(
                             name,
                             reply,
                         } => writer.in_session(session_id, reply, |writer| {
-                            let done = writer.conn.execute_batch(&savepoint_sql("RELEASE ", &name));
+                            let done = writer
+                                .conn
+                                .execute_batch(&savepoint_sql(constants::RELEASE_PREFIX, &name));
                             // BRANCH: not released, with the transaction still open: the guard is gone by now
                             // (`commit` consumed it) and its caller told of a failure, so what was done since the
                             // savepoint is undone, as a `Savepoint` that could not commit is when it drops
                             if done.is_err() && !writer.conn.is_autocommit() {
-                                let _ = writer
-                                    .conn
-                                    .execute_batch(&savepoint_sql("ROLLBACK TO ", &name));
-                                let _ =
-                                    writer.conn.execute_batch(&savepoint_sql("RELEASE ", &name));
+                                let _ = writer.conn.execute_batch(&savepoint_sql(
+                                    constants::ROLLBACK_TO_PREFIX,
+                                    &name,
+                                ));
+                                let _ = writer.conn.execute_batch(&savepoint_sql(
+                                    constants::RELEASE_PREFIX,
+                                    &name,
+                                ));
                             }
                             Ok(done?)
                         }),
@@ -2827,20 +2825,28 @@ fn run_writer_loop(
                     writer.flush();
                 }
             }
+            GkLoopEnd::Stopped
         });
-        if ran.is_some() {
-            break;
+        match ran {
+            Some(GkLoopEnd::Stopped) => break,
+            Some(GkLoopEnd::SeatEmpty) => return close_empty_seat(seat),
+            None => {}
         }
         // BRANCH: the panic came while the seat was lent: taken back before the state is touched
         if !closer.held.get() {
             // SAFETY: the writer thread, after `lend`; the old reference is replaced, not used.
-            writer = unsafe { seat.reclaim(spin).as_mut() };
+            let reclaimed = unsafe { seat.reclaim(spin) };
             closer.held.set(true);
+            match reclaimed {
+                // SAFETY: as above: this thread holds the seat, and with it the state.
+                Some(mut state) => writer = unsafe { state.as_mut() },
+                None => return close_empty_seat(seat),
+            }
         }
         // A panic in this (a logger that panics every time) leaves the next turn of the loop to go on.
         contain(|| {
             writer.recover();
-            log::error!("SQLite writer caught a panic, and goes on");
+            log::error!("{}", error::WRITER_CAUGHT_PANIC);
         });
     }
 
@@ -2853,6 +2859,22 @@ fn run_writer_loop(
         }
     });
     // SAFETY: the writer thread holds the seat (it reclaims it before every message), and `writer` is not used again.
+    contain(|| unsafe { seat.close() });
+}
+
+/// Why the writer's loop ended without a panic.
+enum GkLoopEnd {
+    /// It was told to, or every sender is gone.
+    Stopped,
+    /// The seat came back without the writer's state (see `GkWriterSeat::reclaim`).
+    SeatEmpty,
+}
+
+/// Stops the writer thread without a panic when its state is gone: the seat is closed, and as the queue goes with the
+/// thread, every caller is answered `WriterDead`.
+fn close_empty_seat(seat: &GkWriterSeat) {
+    log::error!("{}", error::WRITER_STATE_GONE);
+    // SAFETY: the writer thread, which holds the seat (it was just reclaimed) and has no reference to the state.
     contain(|| unsafe { seat.close() });
 }
 
@@ -3019,8 +3041,8 @@ fn execute_one(
     // know) is refused here too, and not dropped with the text
     let sql = if is_deferred_begin(sql) {
         drop(stmt);
-        stmt = conn.prepare_cached(SQL_BEGIN_IMMEDIATE)?;
-        SQL_BEGIN_IMMEDIATE
+        stmt = conn.prepare_cached(constants::SQL_BEGIN_IMMEDIATE)?;
+        constants::SQL_BEGIN_IMMEDIATE
     } else {
         sql
     };
@@ -3048,7 +3070,7 @@ fn execute_native(
                         .expanded_sql()
                         .is_some_and(|text| is_deferred_begin(&text))
                 {
-                    conn.execute_batch(SQL_BEGIN_IMMEDIATE)?;
+                    conn.execute_batch(constants::SQL_BEGIN_IMMEDIATE)?;
                     continue;
                 }
                 let readonly = statement.readonly();
@@ -3142,7 +3164,7 @@ fn column_names_of(stmt: &Statement<'_>) -> Result<GkArc<GkColumnNames>, GkSqlit
         .map(GkColumnNames::new)
         .ok_or_else(|| {
             GkSqliteErrorEnum::from(rusqlite::Error::InvalidColumnName(
-                "a column name is not UTF-8".to_owned(),
+                error::COLUMN_NAME_NOT_UTF8.to_owned(),
             ))
         })
 }

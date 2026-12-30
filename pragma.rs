@@ -3,7 +3,10 @@
 // ============================================================================
 
 use crate::counter::GkCompactStr;
+use crate::error;
 use crate::error::GkSqliteErrorEnum;
+use crate::helpers::constants;
+use crate::helpers::text::GkDecimal;
 use crate::sqlscan::is_plain_identifier;
 use rusqlite::Connection;
 use std::fmt;
@@ -34,10 +37,10 @@ impl GkPragmaError {
     pub const fn message(self) -> &'static str {
         // BRANCH: map the code to its message
         match self.0 {
-            1 => "invalid pragma name",
-            2 => "invalid pragma value",
-            3 => "pragma is configured through a typed field and cannot be an extra",
-            _ => "unknown pragma error",
+            1 => error::PRAGMA_NAME_INVALID,
+            2 => error::PRAGMA_VALUE_INVALID,
+            3 => error::PRAGMA_HAS_A_FIELD,
+            _ => error::PRAGMA_ERROR_UNKNOWN,
         }
     }
 }
@@ -82,12 +85,12 @@ impl GkJournalMode {
     pub const fn as_str(self) -> &'static str {
         // BRANCH: one keyword per mode
         match self {
-            Self::Wal => "WAL",
-            Self::Delete => "DELETE",
-            Self::Truncate => "TRUNCATE",
-            Self::Persist => "PERSIST",
-            Self::Memory => "MEMORY",
-            Self::Off => "OFF",
+            Self::Wal => constants::WAL,
+            Self::Delete => constants::DELETE,
+            Self::Truncate => constants::TRUNCATE,
+            Self::Persist => constants::PERSIST,
+            Self::Memory => constants::MEMORY,
+            Self::Off => constants::OFF,
         }
     }
 }
@@ -111,10 +114,10 @@ impl GkSynchronous {
     pub const fn as_str(self) -> &'static str {
         // BRANCH: one keyword per level
         match self {
-            Self::Off => "OFF",
-            Self::Normal => "NORMAL",
-            Self::Full => "FULL",
-            Self::Extra => "EXTRA",
+            Self::Off => constants::OFF,
+            Self::Normal => constants::NORMAL,
+            Self::Full => constants::FULL,
+            Self::Extra => constants::EXTRA,
         }
     }
 }
@@ -136,9 +139,9 @@ impl GkTempStore {
     pub const fn as_str(self) -> &'static str {
         // BRANCH: one keyword per store
         match self {
-            Self::Default => "DEFAULT",
-            Self::File => "FILE",
-            Self::Memory => "MEMORY",
+            Self::Default => constants::DEFAULT,
+            Self::File => constants::FILE,
+            Self::Memory => constants::MEMORY,
         }
     }
 }
@@ -158,8 +161,8 @@ impl GkLockingMode {
     pub const fn as_str(self) -> &'static str {
         // BRANCH: one keyword per mode
         match self {
-            Self::Normal => "NORMAL",
-            Self::Exclusive => "EXCLUSIVE",
+            Self::Normal => constants::NORMAL,
+            Self::Exclusive => constants::EXCLUSIVE,
         }
     }
 }
@@ -184,17 +187,17 @@ const MAX_TOKEN_LEN: usize = 64;
 
 /// Pragma names owned by typed fields; an extra with one of these names is `FORBIDDEN`.
 const TYPED_NAMES: [&str; 11] = [
-    "journal_mode",
-    "synchronous",
-    "cache_size",
-    "cache_size_kib",
-    "mmap_size",
-    "temp_store",
-    "wal_autocheckpoint",
-    "journal_size_limit",
-    "foreign_keys",
-    "locking_mode",
-    "query_only",
+    constants::JOURNAL_MODE,
+    constants::SYNCHRONOUS,
+    constants::CACHE_SIZE,
+    constants::CACHE_SIZE_KIB,
+    constants::MMAP_SIZE,
+    constants::TEMP_STORE,
+    constants::WAL_AUTOCHECKPOINT,
+    constants::JOURNAL_SIZE_LIMIT,
+    constants::FOREIGN_KEYS,
+    constants::LOCKING_MODE,
+    constants::QUERY_ONLY,
 ];
 
 /// A value handed to one `PRAGMA name = value` step.
@@ -408,9 +411,7 @@ impl GkSqlitePragmas {
         for (name, _) in &self.extra {
             if !is_known_pragma(conn, name) {
                 log::error!("PRAGMA {name}: SQLite does not know it");
-                return Err(GkSqliteErrorEnum::InvalidInput(
-                    "an extra pragma is not one SQLite knows (see the log for its name); check its spelling",
-                ));
+                return Err(GkSqliteErrorEnum::InvalidInput(error::PRAGMA_NOT_KNOWN));
             }
         }
         self.for_each_step(|name, arg| {
@@ -418,7 +419,7 @@ impl GkSqlitePragmas {
             match arg {
                 // SQLite answers a journal mode it cannot set with the one it kept, not with an error: that is
                 // turned into one here, which says why and what to do.
-                GkPragmaArg::Text(v) if name == "journal_mode" => {
+                GkPragmaArg::Text(v) if name == constants::JOURNAL_MODE => {
                     let kept =
                         conn.pragma_update_and_check(None, name, v, |row| row.get::<_, String>(0))?;
                     // BRANCH: SQLite kept another mode
@@ -442,8 +443,16 @@ impl GkSqlitePragmas {
         let _: Result<(), ()> = self.for_each_step(|name, arg| {
             // BRANCH: integer or keyword argument
             out.push(match arg {
-                GkPragmaArg::Int(v) => format!("PRAGMA {name}={v}"),
-                GkPragmaArg::Text(v) => format!("PRAGMA {name}={v}"),
+                GkPragmaArg::Int(v) => [
+                    constants::PRAGMA_PREFIX,
+                    name,
+                    constants::EQUALS,
+                    GkDecimal::from(v).as_str(),
+                ]
+                .concat(),
+                GkPragmaArg::Text(v) => {
+                    [constants::PRAGMA_PREFIX, name, constants::EQUALS, v].concat()
+                }
             });
             Ok(())
         });
@@ -457,43 +466,43 @@ impl GkSqlitePragmas {
     ) -> Result<(), E> {
         // BRANCH: emit journal_mode only when set
         if let Some(v) = self.journal_mode {
-            f("journal_mode", GkPragmaArg::Text(v.as_str()))?;
+            f(constants::JOURNAL_MODE, GkPragmaArg::Text(v.as_str()))?;
         }
         // BRANCH: emit synchronous only when set
         if let Some(v) = self.synchronous {
-            f("synchronous", GkPragmaArg::Text(v.as_str()))?;
+            f(constants::SYNCHRONOUS, GkPragmaArg::Text(v.as_str()))?;
         }
         // BRANCH: emit locking_mode only when set
         if let Some(v) = self.locking_mode {
-            f("locking_mode", GkPragmaArg::Text(v.as_str()))?;
+            f(constants::LOCKING_MODE, GkPragmaArg::Text(v.as_str()))?;
         }
         // BRANCH: emit temp_store only when set
         if let Some(v) = self.temp_store {
-            f("temp_store", GkPragmaArg::Text(v.as_str()))?;
+            f(constants::TEMP_STORE, GkPragmaArg::Text(v.as_str()))?;
         }
         // BRANCH: emit cache_size_kib only when set
         if let Some(v) = self.cache_size_kib {
-            f("cache_size", GkPragmaArg::Int(-v))?;
+            f(constants::CACHE_SIZE, GkPragmaArg::Int(-v))?;
         }
         // BRANCH: emit mmap_size only when set
         if let Some(v) = self.mmap_size {
-            f("mmap_size", GkPragmaArg::Int(v))?;
+            f(constants::MMAP_SIZE, GkPragmaArg::Int(v))?;
         }
         // BRANCH: emit wal_autocheckpoint only when set
         if let Some(v) = self.wal_autocheckpoint {
-            f("wal_autocheckpoint", GkPragmaArg::Int(v))?;
+            f(constants::WAL_AUTOCHECKPOINT, GkPragmaArg::Int(v))?;
         }
         // BRANCH: emit journal_size_limit only when set
         if let Some(v) = self.journal_size_limit {
-            f("journal_size_limit", GkPragmaArg::Int(v))?;
+            f(constants::JOURNAL_SIZE_LIMIT, GkPragmaArg::Int(v))?;
         }
         // BRANCH: emit foreign_keys only when set
         if let Some(v) = self.foreign_keys {
-            f("foreign_keys", GkPragmaArg::Int(i64::from(v)))?;
+            f(constants::FOREIGN_KEYS, GkPragmaArg::Int(i64::from(v)))?;
         }
         // BRANCH: emit query_only only when set
         if let Some(v) = self.query_only {
-            f("query_only", GkPragmaArg::Int(i64::from(v)))?;
+            f(constants::QUERY_ONLY, GkPragmaArg::Int(i64::from(v)))?;
         }
         // BRANCH: extras last, in insertion order
         for (name, value) in &self.extra {
@@ -528,10 +537,6 @@ fn valid_text(text: &str) -> bool {
 /// Whether SQLite knows the pragma `name`. A build without `pragma_list` (`SQLITE_OMIT_INTROSPECTION_PRAGMAS`) cannot
 /// say, and every name passes.
 fn is_known_pragma(conn: &Connection, name: &str) -> bool {
-    let found = conn.query_row(
-        "SELECT 1 FROM pragma_pragma_list WHERE name = lower(?1)",
-        [name],
-        |_| Ok(()),
-    );
+    let found = conn.query_row(constants::SQL_PRAGMA_EXISTS, [name], |_| Ok(()));
     !matches!(found, Err(rusqlite::Error::QueryReturnedNoRows))
 }

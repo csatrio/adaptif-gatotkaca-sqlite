@@ -2,6 +2,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::helpers::constants;
 use crate::{
     counter::GkCompactStr,
     error::GkSqliteErrorEnum,
@@ -30,57 +31,69 @@ const READONLY_CACHE_LIMIT: usize = 4096;
 /// Longest batch whose classification is remembered: a long script is not run often enough to be worth keeping.
 const CACHED_BATCH_LIMIT: usize = 4096;
 
-// The keywords the router acts on.
-const BEGIN: &str = "BEGIN";
-const COMMIT: &str = "COMMIT";
-const END: &str = "END";
-const ROLLBACK: &str = "ROLLBACK";
-const SAVEPOINT: &str = "SAVEPOINT";
-const RELEASE: &str = "RELEASE";
-const TRANSACTION: &str = "TRANSACTION";
-const TO: &str = "TO";
-const PRAGMA: &str = "PRAGMA";
-const ATTACH: &str = "ATTACH";
-const DETACH: &str = "DETACH";
-const VACUUM: &str = "VACUUM";
-const CREATE: &str = "CREATE";
-const DROP: &str = "DROP";
-const REINDEX: &str = "REINDEX";
-const EXPLAIN: &str = "EXPLAIN";
-const QUERY: &str = "QUERY";
-const PLAN: &str = "PLAN";
-const JOURNAL_MODE: &str = "journal_mode";
-const WAL_CHECKPOINT: &str = "wal_checkpoint";
-
 // Words looked for anywhere in a text, in lowercase.
-sql_words!(TRANSACTION_WORDS = ["begin", "commit", "end", "rollback", "savepoint", "release"]);
-sql_words!(CONNECTION_WORDS = ["pragma", "attach", "detach", "vacuum"]);
+sql_words!(
+    TRANSACTION_WORDS = [
+        constants::BEGIN_LOWER,
+        constants::COMMIT_LOWER,
+        constants::END_LOWER,
+        constants::ROLLBACK_LOWER,
+        constants::SAVEPOINT_LOWER,
+        constants::RELEASE_LOWER
+    ]
+);
+sql_words!(
+    CONNECTION_WORDS = [
+        constants::PRAGMA_LOWER,
+        constants::ATTACH_LOWER,
+        constants::DETACH_LOWER,
+        constants::VACUUM_LOWER
+    ]
+);
 // What starts a statement SQLite may call read-only although it writes at another time (see `GkKeyword::Reshape`).
-sql_words!(RESHAPE_WORDS = ["create", "drop", "reindex"]);
-sql_words!(PRIVATE_SCHEMA_WORDS = ["attach", "temp", "temporary"]);
-sql_words!(TEMPORARY_WORDS = ["temp", "temporary"]);
-sql_words!(JOURNAL_MODE_WORDS = ["journal_mode"]);
-sql_words!(BUSY_TIMEOUT_WORDS = ["busy_timeout"]);
-sql_words!(DEFER_FOREIGN_KEYS_WORDS = ["defer_foreign_keys"]);
-sql_words!(SCHEMA_NAME_WORDS = ["sqlite_schema", "sqlite_master"]);
+sql_words!(
+    RESHAPE_WORDS = [
+        constants::CREATE_LOWER,
+        constants::DROP_LOWER,
+        constants::REINDEX_LOWER
+    ]
+);
+sql_words!(
+    PRIVATE_SCHEMA_WORDS = [
+        constants::ATTACH_LOWER,
+        constants::TEMP,
+        constants::TEMPORARY
+    ]
+);
+sql_words!(TEMPORARY_WORDS = [constants::TEMP, constants::TEMPORARY]);
+sql_words!(JOURNAL_MODE_WORDS = [constants::JOURNAL_MODE]);
+sql_words!(BUSY_TIMEOUT_WORDS = [constants::BUSY_TIMEOUT]);
+sql_words!(DEFER_FOREIGN_KEYS_WORDS = [constants::DEFER_FOREIGN_KEYS]);
+sql_words!(SCHEMA_NAME_WORDS = [constants::SQLITE_SCHEMA, constants::SQLITE_MASTER]);
 // The tables and table-valued pragmas that show a schema.
 sql_words!(
     SCHEMA_TABLE_WORDS = [
-        "sqlite_temp_schema",
-        "sqlite_temp_master",
-        "pragma_database_list",
-        "pragma_foreign_key_check",
-        "pragma_foreign_key_list",
-        "pragma_index_info",
-        "pragma_index_list",
-        "pragma_index_xinfo",
-        "pragma_table_info",
-        "pragma_table_list",
-        "pragma_table_xinfo",
+        constants::SQLITE_TEMP_SCHEMA,
+        constants::SQLITE_TEMP_MASTER,
+        constants::PRAGMA_DATABASE_LIST,
+        constants::PRAGMA_FOREIGN_KEY_CHECK,
+        constants::PRAGMA_FOREIGN_KEY_LIST,
+        constants::PRAGMA_INDEX_INFO,
+        constants::PRAGMA_INDEX_LIST,
+        constants::PRAGMA_INDEX_XINFO,
+        constants::PRAGMA_TABLE_INFO,
+        constants::PRAGMA_TABLE_LIST,
+        constants::PRAGMA_TABLE_XINFO,
     ]
 );
 // SQL functions that report on the connection running them: a reader has never written, so they go to the writer.
-sql_words!(CONNECTION_FUNCTIONS = ["changes", "last_insert_rowid", "total_changes"]);
+sql_words!(
+    CONNECTION_FUNCTIONS = [
+        constants::CHANGES,
+        constants::LAST_INSERT_ROWID,
+        constants::TOTAL_CHANGES
+    ]
+);
 
 /// The first keyword of a statement, as far as the router cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,19 +121,19 @@ fn head(sql: &str) -> (GkKeyword, &str) {
     let is = |keyword: &str| word.eq_ignore_ascii_case(keyword);
     // The length first: most words are compared with nothing.
     let keyword = match word.len() {
-        3 if is(END) => GkKeyword::Commit,
-        4 if is(DROP) => GkKeyword::Reshape,
-        5 if is(BEGIN) => GkKeyword::Begin,
-        6 if is(COMMIT) => GkKeyword::Commit,
-        6 if is(PRAGMA) => GkKeyword::Pragma,
-        6 if is(ATTACH) => GkKeyword::Attach,
-        6 if is(DETACH) => GkKeyword::Detach,
-        6 if is(VACUUM) => GkKeyword::Vacuum,
-        6 if is(CREATE) => GkKeyword::Create,
-        7 if is(RELEASE) => GkKeyword::Release,
-        7 if is(REINDEX) => GkKeyword::Reshape,
-        8 if is(ROLLBACK) => GkKeyword::Rollback,
-        9 if is(SAVEPOINT) => GkKeyword::Savepoint,
+        3 if is(constants::END) => GkKeyword::Commit,
+        4 if is(constants::DROP) => GkKeyword::Reshape,
+        5 if is(constants::BEGIN) => GkKeyword::Begin,
+        6 if is(constants::COMMIT) => GkKeyword::Commit,
+        6 if is(constants::PRAGMA) => GkKeyword::Pragma,
+        6 if is(constants::ATTACH) => GkKeyword::Attach,
+        6 if is(constants::DETACH) => GkKeyword::Detach,
+        6 if is(constants::VACUUM) => GkKeyword::Vacuum,
+        6 if is(constants::CREATE) => GkKeyword::Create,
+        7 if is(constants::RELEASE) => GkKeyword::Release,
+        7 if is(constants::REINDEX) => GkKeyword::Reshape,
+        8 if is(constants::ROLLBACK) => GkKeyword::Rollback,
+        9 if is(constants::SAVEPOINT) => GkKeyword::Savepoint,
         _ => GkKeyword::Other,
     };
     (keyword, rest)
@@ -147,10 +160,10 @@ fn verb_of(keyword: GkKeyword, rest: &str) -> Option<GkTxnVerb> {
         GkKeyword::Commit => GkTxnVerb::Commit,
         GkKeyword::Rollback => {
             let (mut next, rest) = split_word(skip_blank(rest, false));
-            if next.eq_ignore_ascii_case(TRANSACTION) {
+            if next.eq_ignore_ascii_case(constants::TRANSACTION) {
                 next = split_word(skip_blank(rest, false)).0;
             }
-            if next.eq_ignore_ascii_case(TO) {
+            if next.eq_ignore_ascii_case(constants::TO) {
                 GkTxnVerb::RollbackTo
             } else {
                 GkTxnVerb::Rollback
@@ -174,10 +187,10 @@ pub(crate) fn savepoint_named(sql: &str) -> Option<&str> {
     let (keyword, mut rest) = head(sql);
     if keyword == GkKeyword::Rollback {
         let (mut word, mut after) = split_word(skip_blank(rest, false));
-        if word.eq_ignore_ascii_case(TRANSACTION) {
+        if word.eq_ignore_ascii_case(constants::TRANSACTION) {
             (word, after) = split_word(skip_blank(after, false));
         }
-        if !word.eq_ignore_ascii_case(TO) {
+        if !word.eq_ignore_ascii_case(constants::TO) {
             return None;
         }
         rest = after;
@@ -187,7 +200,7 @@ pub(crate) fn savepoint_named(sql: &str) -> Option<&str> {
     let rest = skip_blank(rest, false);
     // `SAVEPOINT` before the name is a word of the statement, unless it is the name itself (nothing follows it).
     let (word, after) = split_word(rest);
-    let name = if word.eq_ignore_ascii_case(SAVEPOINT)
+    let name = if word.eq_ignore_ascii_case(constants::SAVEPOINT)
         && !split_name(skip_blank(after, false)).0.is_empty()
     {
         split_name(skip_blank(after, false)).0
@@ -203,7 +216,8 @@ pub(crate) fn is_deferred_begin(sql: &str) -> bool {
         return false;
     };
     let word = split_word(skip_blank(rest, false)).0;
-    !word.eq_ignore_ascii_case("immediate") && !word.eq_ignore_ascii_case("exclusive")
+    !word.eq_ignore_ascii_case(constants::IMMEDIATE)
+        && !word.eq_ignore_ascii_case(constants::EXCLUSIVE_LOWER)
 }
 
 /// Returns true if the statement is transaction control: `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT` or
@@ -221,54 +235,54 @@ pub fn is_explicit_transaction_sql(sql: &str) -> bool {
 
 /// PRAGMAs that answer about the schema or the file, with or without an argument: any connection will do.
 const SCHEMA_PRAGMAS: [&str; 10] = [
-    "table_info",
-    "table_xinfo",
-    "table_list",
-    "index_info",
-    "index_list",
-    "index_xinfo",
-    "foreign_key_list",
-    "foreign_key_check",
-    "integrity_check",
-    "quick_check",
+    constants::TABLE_INFO,
+    constants::TABLE_XINFO,
+    constants::TABLE_LIST,
+    constants::INDEX_INFO,
+    constants::INDEX_LIST,
+    constants::INDEX_XINFO,
+    constants::FOREIGN_KEY_LIST,
+    constants::FOREIGN_KEY_CHECK,
+    constants::INTEGRITY_CHECK,
+    constants::QUICK_CHECK,
 ];
 
 /// PRAGMAs that do something even without a value.
 const ACTION_PRAGMAS: [&str; 4] = [
-    "wal_checkpoint",
-    "optimize",
-    "incremental_vacuum",
-    "shrink_memory",
+    constants::WAL_CHECKPOINT,
+    constants::OPTIMIZE,
+    constants::INCREMENTAL_VACUUM,
+    constants::SHRINK_MEMORY,
 ];
 
 /// PRAGMAs read without a value whose answer is kept in the database or fixed by the library, so that a reader has it
 /// as committed. Reading any other PRAGMA reads a setting of a connection (`cache_size`, `busy_timeout`,
 /// `query_only`), and asks the writer, which is the connection the settings are made on.
 const DATABASE_PRAGMAS: [&str; 14] = [
-    "application_id",
-    "auto_vacuum",
-    "collation_list",
-    "compile_options",
-    "data_version",
-    "encoding",
-    "freelist_count",
-    "function_list",
-    "module_list",
-    "page_count",
-    "page_size",
-    "pragma_list",
-    "schema_version",
-    "user_version",
+    constants::APPLICATION_ID,
+    constants::AUTO_VACUUM,
+    constants::COLLATION_LIST,
+    constants::COMPILE_OPTIONS,
+    constants::DATA_VERSION,
+    constants::ENCODING,
+    constants::FREELIST_COUNT,
+    constants::FUNCTION_LIST,
+    constants::MODULE_LIST,
+    constants::PAGE_COUNT,
+    constants::PAGE_SIZE,
+    constants::PRAGMA_LIST,
+    constants::SCHEMA_VERSION,
+    constants::USER_VERSION,
 ];
 
 /// PRAGMAs that SQLite refuses or silently ignores inside a transaction.
 const AUTOCOMMIT_PRAGMAS: [&str; 6] = [
-    "journal_mode",
-    "synchronous",
-    "foreign_keys",
-    "temp_store",
-    "page_size",
-    "auto_vacuum",
+    constants::JOURNAL_MODE,
+    constants::SYNCHRONOUS,
+    constants::FOREIGN_KEYS,
+    constants::TEMP_STORE,
+    constants::PAGE_SIZE,
+    constants::AUTO_VACUUM,
 ];
 
 /// `PRAGMA [schema.]name`, followed or not by `= value` or `(value)`.
@@ -307,7 +321,7 @@ impl GkPragma<'_> {
 
     /// Whether it must run outside a transaction to work as on a plain connection.
     fn needs_autocommit(&self) -> bool {
-        self.name.eq_ignore_ascii_case(WAL_CHECKPOINT)
+        self.name.eq_ignore_ascii_case(constants::WAL_CHECKPOINT)
             || (self.has_value && self.is_one_of(&AUTOCOMMIT_PRAGMAS))
     }
 }
@@ -319,7 +333,7 @@ fn pragma_of(rest: &str) -> GkPragma<'_> {
     let mut temporary = false;
     // BRANCH: what came first was the schema's name
     if let Some(qualified) = rest.strip_prefix('.') {
-        temporary = name.eq_ignore_ascii_case("temp");
+        temporary = name.eq_ignore_ascii_case(constants::TEMP);
         (name, rest) = split_name(skip_blank(qualified, false));
         rest = skip_blank(rest, false);
     }
@@ -358,7 +372,7 @@ pub fn is_state_modifying_pragma(sql: &str) -> bool {
 /// (`SELECT * FROM pragma_cache_size`): a reader would answer with its own. Or of one that does something
 /// (`SELECT * FROM pragma_optimize`), which a reader cannot do.
 fn selects_a_writer_setting(sql: &str) -> bool {
-    const PREFIX: &[u8] = b"pragma_";
+    const PREFIX: &[u8] = constants::PRAGMA_TABLE_PREFIX;
     let bytes = sql.as_bytes();
     let of_name = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
     bytes.windows(PREFIX.len()).enumerate().any(|(at, found)| {
@@ -401,18 +415,18 @@ pub(crate) fn belongs_to_writer(sql: &str) -> bool {
 /// `EXPLAIN [QUERY PLAN] PRAGMA ...`: preparing it prepares the PRAGMA, which may apply it.
 fn explains_a_pragma(sql: &str) -> bool {
     let (word, rest) = split_word(skip_blank(sql, true));
-    if !word.eq_ignore_ascii_case(EXPLAIN) {
+    if !word.eq_ignore_ascii_case(constants::EXPLAIN) {
         return false;
     }
     let (mut word, rest) = split_word(skip_blank(rest, false));
-    if word.eq_ignore_ascii_case(QUERY) {
+    if word.eq_ignore_ascii_case(constants::QUERY) {
         let (plan, after) = split_word(skip_blank(rest, false));
-        if !plan.eq_ignore_ascii_case(PLAN) {
+        if !plan.eq_ignore_ascii_case(constants::PLAN) {
             return false;
         }
         word = split_word(skip_blank(after, false)).0;
     }
-    word.eq_ignore_ascii_case(PRAGMA)
+    word.eq_ignore_ascii_case(constants::PRAGMA)
 }
 
 /// Whether the statement calls a function that reports on the connection running it. The word search rules most
@@ -450,8 +464,9 @@ pub(crate) fn may_change_journal_mode(sql: &str) -> bool {
     let statement = sql.trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace());
     JOURNAL_MODE_WORDS.in_text(sql)
         && (statement.contains(';')
-            || !parse_pragma(sql)
-                .is_some_and(|p| p.name.eq_ignore_ascii_case(JOURNAL_MODE) && !p.has_value))
+            || !parse_pragma(sql).is_some_and(|p| {
+                p.name.eq_ignore_ascii_case(constants::JOURNAL_MODE) && !p.has_value
+            }))
 }
 
 /// Whether the statement must run outside a transaction to work as it does on a plain connection.

@@ -5,6 +5,8 @@
 // Import Definition
 // ============================================================================
 
+use crate::error;
+use crate::helpers::constants;
 use crate::{
     GkPanicError, GkParams, GkSqlText, GkSqliteDb, GkSqliteRowRecord, GkSqliteRows,
     GkSqliteWriteOutcome,
@@ -73,14 +75,14 @@ impl<T> Unpin for GkSqliteFuture<T> {}
 impl<T> std::fmt::Debug for GkSqliteFuture<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = match &self.state {
-            GkFutureState::Ready(Some(_)) => "ready",
-            GkFutureState::Ready(None) => "taken",
+            GkFutureState::Ready(Some(_)) => constants::READY,
+            GkFutureState::Ready(None) => constants::TAKEN,
             GkFutureState::Pending(_) | GkFutureState::Rows(..) | GkFutureState::Outcome(..) => {
-                "pending"
+                constants::PENDING
             }
         };
-        f.debug_struct("GkSqliteFuture")
-            .field("state", &state)
+        f.debug_struct(constants::GK_SQLITE_FUTURE)
+            .field(constants::STATE, &state)
             .finish()
     }
 }
@@ -395,12 +397,11 @@ impl GkSqliteDb {
             (Err(e), _) => Err(e.into()),
             // BRANCH: the pool's thread could not see the transaction this thread holds, and would read past it
             _ if self.in_transaction() => Err(GkSqliteErrorEnum::InvalidInput(
-                "this thread holds a transaction, which a pooled read cannot see; use query_records_async, which reads \
-                 inside it",
+                error::POOLED_READ_IN_TRANSACTION,
             )),
             // BRANCH: taken out of its `GkArc`: a read on another thread cannot hold this database open
             (Ok(_), None) => Err(GkSqliteErrorEnum::InvalidInput(
-                "this database was taken out of its GkArc; a pooled read needs it in one",
+                error::POOLED_READ_NOT_IN_A_GKARC,
             )),
             (Ok(input), Some(db)) => Ok(pool.spawn_read(move || {
                 let result =
@@ -410,7 +411,7 @@ impl GkSqliteDb {
                             .downcast_ref::<&str>()
                             .copied()
                             .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                            .unwrap_or("(not a string)");
+                            .unwrap_or(error::PANIC_NOT_A_STRING);
                         log::error!("a pooled read panicked: {message}");
                         // The payload is the application's: its drop may panic too, and must not cost the answer.
                         contain(move || drop(panic));
@@ -419,7 +420,7 @@ impl GkSqliteDb {
                 // If it is the database's last handle, the database closes here. A panic in that (a hook's) does not
                 // cost the read its answer.
                 if contain(move || drop(db)).is_none() {
-                    log::error!("a read pool thread caught a panic after a read");
+                    log::error!("{}", error::POOL_THREAD_PANICKED);
                 }
                 result
             })),
@@ -436,13 +437,13 @@ impl GkSqliteDb {
         // BRANCH: these run on a reader, which cannot see the transaction
         if self.in_transaction() {
             return Err(GkSqliteErrorEnum::InvalidInput(
-                "this thread holds a transaction; use query_records_async, which reads inside it",
+                error::ASYNC_READ_IN_TRANSACTION,
             ));
         }
         // BRANCH: reject statements that must run on the writer
         if !self.classify_statement(sql)? {
             return Err(GkSqliteErrorEnum::InvalidInput(
-                "async query needs a read-only statement; use execute_async or query_records_async",
+                error::ASYNC_QUERY_NOT_READ_ONLY,
             ));
         }
         Ok(())

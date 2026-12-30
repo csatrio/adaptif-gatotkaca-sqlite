@@ -5,7 +5,9 @@
 use crate::SqliteFastU64Map;
 use crate::config::{GkConnectionOptions, GkMemoryBudget};
 use crate::counter::GkSqliteParams;
+use crate::error;
 use crate::error::{GkPanicError, GkSqliteErrorEnum};
+use crate::helpers::constants;
 use crate::refcount::intrusive_refcount;
 use crate::setup::GkSetupList;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
@@ -386,12 +388,10 @@ pub(crate) fn with_slot<R>(
     Some(f(slot.owned(), created))
 }
 
-/// What a read is told when a read of the same thread and database is under way: its row callback called back.
-pub(crate) const READ_IN_CALLBACK: &str = "a read callback must not read from the database again";
-
-/// Whether `result` is that refusal.
+/// Whether `result` is the refusal of a read while another of the same thread and database is under way: its row
+/// callback called back.
 pub(crate) fn refused_in_callback<T>(result: &Result<T, GkSqliteErrorEnum>) -> bool {
-    matches!(result, Err(GkSqliteErrorEnum::InvalidInput(why)) if *why == READ_IN_CALLBACK)
+    matches!(result, Err(GkSqliteErrorEnum::InvalidInput(why)) if *why == error::READ_IN_CALLBACK)
 }
 
 /// Remembers what this thread's last write of database `id` reported, in its slot, made first if there is none. `None`:
@@ -460,7 +460,7 @@ pub(crate) fn set_thread_memory(
         }
     });
     applied.unwrap_or(Err(GkSqliteErrorEnum::InvalidInput(
-        "a read callback must not change its own reader's memory",
+        error::MEMORY_CHANGE_IN_CALLBACK,
     )))
 }
 
@@ -560,11 +560,11 @@ impl GkSqliteReader {
                 Some(slot_in(&mut map, target.id, target.registry))
             })
             .map_err(|_| GkSqliteErrorEnum::Panic(GkPanicError::THREAD_EXITING))?
-            .ok_or(GkSqliteErrorEnum::InvalidInput(READ_IN_CALLBACK))?;
+            .ok_or(GkSqliteErrorEnum::InvalidInput(error::READ_IN_CALLBACK))?;
         *created = made;
         // BRANCH: an outer read of this database on this thread holds the connection
         let Some(mut slot) = slot.enter() else {
-            return Err(GkSqliteErrorEnum::InvalidInput(READ_IN_CALLBACK));
+            return Err(GkSqliteErrorEnum::InvalidInput(error::READ_IN_CALLBACK));
         };
         let owned = slot.owned();
         let memory = owned.memory;
@@ -684,10 +684,10 @@ fn open_reader_connection(
 /// registration), which may have turned it off.
 fn keep_from_writing(conn: &Connection) -> rusqlite::Result<()> {
     // `Err`: no such database, which cannot be: taken for read-only, where there is nothing to do.
-    if conn.is_readonly("main").unwrap_or(true) {
+    if conn.is_readonly(constants::MAIN).unwrap_or(true) {
         return Ok(());
     }
-    conn.execute_batch("PRAGMA query_only = ON")
+    conn.execute_batch(constants::SQL_QUERY_ONLY_ON)
 }
 
 /// Whether the database keeps a rollback journal in a file (`DELETE`, `TRUNCATE`, `PERSIST`). An answer that cannot be
@@ -697,8 +697,15 @@ fn journal_is_a_file(conn: &Connection, options: &GkConnectionOptions) -> bool {
     if conn.busy_timeout(options.busy_timeout).is_err() {
         return false;
     }
-    let mode = conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0));
-    !mode.is_ok_and(|mode| matches!(mode.as_str(), "wal" | "memory" | "off"))
+    let mode = conn.query_row(constants::SQL_JOURNAL_MODE, [], |row| {
+        row.get::<_, String>(0)
+    });
+    !mode.is_ok_and(|mode| {
+        matches!(
+            mode.as_str(),
+            constants::WAL_LOWER | constants::MEMORY_LOWER | constants::OFF_LOWER
+        )
+    })
 }
 
 /// `path` for a connection that only reads. A URI's `mode=rw` or `mode=rwc` asks for more than a read-only connection
@@ -706,7 +713,7 @@ fn journal_is_a_file(conn: &Connection, options: &GkConnectionOptions) -> bool {
 fn read_only_uri(path: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     let Some((before, rest)) = path
-        .strip_prefix("file:")
+        .strip_prefix(constants::URI_FILE_PREFIX)
         .and_then(|_| path.split_once('?'))
     else {
         return Cow::Borrowed(path);
@@ -717,8 +724,11 @@ fn read_only_uri(path: &str) -> std::borrow::Cow<'_, str> {
     };
     let writes = |param: &str| {
         let (key, value) = param.split_once('=').unwrap_or((param, ""));
-        crate::percent_decode(key).as_deref() == Some("mode")
-            && matches!(crate::percent_decode(value).as_deref(), Some("rw" | "rwc"))
+        crate::percent_decode(key).as_deref() == Some(constants::MODE)
+            && matches!(
+                crate::percent_decode(value).as_deref(),
+                Some(constants::RW | constants::RWC)
+            )
     };
     // BRANCH: nothing to change (the usual case: no copy)
     if !query.split('&').any(writes) {
@@ -728,7 +738,11 @@ fn read_only_uri(path: &str) -> std::borrow::Cow<'_, str> {
     uri.push_str(before);
     for (i, param) in query.split('&').enumerate() {
         uri.push(if i == 0 { '?' } else { '&' });
-        uri.push_str(if writes(param) { "mode=ro" } else { param });
+        uri.push_str(if writes(param) {
+            constants::URI_READ_ONLY
+        } else {
+            param
+        });
     }
     if let Some(fragment) = fragment {
         uri.push('#');

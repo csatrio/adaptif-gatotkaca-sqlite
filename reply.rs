@@ -9,6 +9,8 @@
 // ============================================================================
 
 use crate::contain::contain;
+use crate::error;
+use crate::helpers::constants;
 use crate::spin::wait_for_reply;
 use crate::{GkSqliteErrorEnum, GkSqliteRowRecord, GkSqliteRows, GkSqliteWriteOutcome};
 use adaptif_gatotkaca_utils::{
@@ -49,9 +51,9 @@ impl GkReplyError {
     pub const fn message(self) -> &'static str {
         // BRANCH: map the code to its message
         match self.0 {
-            1 => "reply sender disconnected without sending a value",
-            2 => "timed out waiting for the reply",
-            _ => "unknown reply error",
+            1 => error::REPLY_DISCONNECTED,
+            2 => error::REPLY_TIMEOUT,
+            _ => error::REPLY_ERROR_UNKNOWN,
         }
     }
 }
@@ -150,7 +152,9 @@ impl<T> GkReplyReceiver<T> {
             match self.0.try_recv() {
                 Ok(Some(reply)) => return Ok(reply),
                 Err(e) => return Err(e.into()),
-                Ok(None) => blocking_forbidden("GkReplyReceiver::wait", ".await on the receiver"),
+                Ok(None) => {
+                    blocking_forbidden(constants::CALL_REPLY_WAIT, constants::INSTEAD_AWAIT)
+                }
             }
         }
         if let Some(reply) = wait_for_reply(|| self.0.try_recv().transpose()) {
@@ -261,7 +265,7 @@ impl GkNoUnwind {
 
 impl Drop for GkNoUnwind {
     fn drop(&mut self) {
-        log::error!("a wait that another thread writes into was left by a panic; aborting");
+        log::error!("{}", error::WAIT_LEFT_BY_PANIC);
         std::process::abort();
     }
 }

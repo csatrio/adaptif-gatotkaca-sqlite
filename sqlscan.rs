@@ -9,7 +9,12 @@
 // Import Definition
 // ============================================================================
 
-use crate::GkSqliteValue;
+use crate::error;
+use crate::helpers::constants;
+use crate::{
+    GkSqliteValue,
+    helpers::text::{push_hex, push_int, push_real},
+};
 use memchr::{
     memchr,
     memmem::{self, Finder},
@@ -54,17 +59,18 @@ pub(crate) fn skip_blank(sql: &str, semicolons: bool) -> &str {
             at += 1;
         }
         // BRANCH: a byte order mark
-        if bytes[at..].starts_with("\u{FEFF}".as_bytes()) {
+        if bytes[at..].starts_with(constants::BYTE_ORDER_MARK.as_bytes()) {
             at += '\u{FEFF}'.len_utf8();
             continue;
         }
         // Every index here is just after an ASCII byte or a whole mark, or the end: a character boundary.
         at = match bytes.get(at..at + 2) {
-            Some(b"--") => {
+            Some(constants::LINE_COMMENT_START) => {
                 memchr(b'\n', &bytes[at + 2..]).map_or(bytes.len(), |end| at + 2 + end + 1)
             }
-            Some(b"/*") => {
-                memmem::find(&bytes[at + 2..], b"*/").map_or(bytes.len(), |end| at + 2 + end + 2)
+            Some(constants::BLOCK_COMMENT_START) => {
+                memmem::find(&bytes[at + 2..], constants::BLOCK_COMMENT_END)
+                    .map_or(bytes.len(), |end| at + 2 + end + 2)
             }
             _ => return &sql[at..],
         };
@@ -130,7 +136,7 @@ pub(crate) struct GkSqlWords {
 
 /// Defines a [`GkSqlWords`]: `sql_words!(NAME = ["word", ...]);`, the words in lowercase.
 macro_rules! sql_words {
-    ($vis:vis $name:ident = [$($word:literal),+ $(,)?]) => {
+    ($vis:vis $name:ident = [$($word:expr),+ $(,)?]) => {
         $vis static $name: $crate::sqlscan::GkSqlWords = {
             const WORDS: &[&str] = &[$($word),+];
             ::std::thread_local! {
@@ -325,24 +331,16 @@ pub(crate) fn push_sql_literal(
     out: &mut String,
     value: &GkSqliteValue,
 ) -> Result<(), &'static str> {
-    use std::fmt::Write;
-    // Writing to a `String` cannot fail.
     match value {
-        GkSqliteValue::Null => out.push_str("NULL"),
-        GkSqliteValue::Integer(i) => {
-            let _ = write!(out, "{i}");
-        }
-        GkSqliteValue::Real(f) if f.is_finite() => {
-            let _ = write!(out, "{f:?}");
-        }
-        GkSqliteValue::Real(_) => return Err("a real that is not finite has no SQL literal"),
+        GkSqliteValue::Null => out.push_str(constants::NULL),
+        GkSqliteValue::Integer(i) => push_int(out, *i),
+        GkSqliteValue::Real(f) if f.is_finite() => push_real(out, *f),
+        GkSqliteValue::Real(_) => return Err(error::REAL_NOT_FINITE),
         GkSqliteValue::Text(text) => push_quoted(out, text, '\''),
         GkSqliteValue::Blob(bytes) => {
             out.reserve(bytes.len() * 2 + 3);
-            out.push_str("X'");
-            for byte in bytes {
-                let _ = write!(out, "{byte:02X}");
-            }
+            out.push_str(constants::BLOB_LITERAL_START);
+            push_hex(out, bytes);
             out.push('\'');
         }
     }

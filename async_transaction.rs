@@ -18,10 +18,13 @@
 // ============================================================================
 
 use crate::async_api::statement_args;
+use crate::error;
+use crate::helpers::constants;
 use crate::{
     GkCompactStr, GkPanicError, GkParams, GkSavepointAction, GkSqlText, GkSqliteDb, GkSqliteFuture,
     GkSqliteRowRecord, GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
+    helpers::text::GkDecimal,
     reply::GkReplyReceiver,
     sync_api::inserted_rowid,
     writer::{
@@ -235,7 +238,11 @@ macro_rules! async_statements {
             &mut self,
         ) -> impl Future<Output = Result<GkAsyncSavepoint<'_>, GkSqliteErrorEnum>> + Send + '_ {
             let depth = self.depth + 1;
-            let name = format!("_gk_sp_{depth}");
+            let name = [
+                constants::SAVEPOINT_NAME_PREFIX,
+                GkDecimal::from(depth).as_str(),
+            ]
+            .concat();
             GkAsyncSavepoint::open(self.session(), name, depth)
         }
 
@@ -295,9 +302,9 @@ impl GkAsyncTransaction {
 
 impl std::fmt::Debug for GkAsyncTransaction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GkAsyncTransaction")
-            .field("session", &self.session.id)
-            .field("done", &self.done)
+        f.debug_struct(constants::GK_ASYNC_TRANSACTION)
+            .field(constants::SESSION, &self.session.id)
+            .field(constants::DONE, &self.done)
             .finish()
     }
 }
@@ -395,10 +402,10 @@ impl<'a> GkAsyncSavepoint<'a> {
 
 impl std::fmt::Debug for GkAsyncSavepoint<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GkAsyncSavepoint")
-            .field("name", &self.name)
-            .field("session", &self.session.id)
-            .field("done", &self.done)
+        f.debug_struct(constants::GK_ASYNC_SAVEPOINT)
+            .field(constants::NAME, &self.name)
+            .field(constants::SESSION, &self.session.id)
+            .field(constants::DONE, &self.done)
             .finish()
     }
 }
@@ -478,16 +485,16 @@ where
 
 impl<T, F> std::fmt::Debug for GkRowFuture<T, F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GkRowFuture")
-            .field("records", &self.records)
+        f.debug_struct(constants::GK_ROW_FUTURE)
+            .field(constants::RECORDS, &self.records)
             .finish()
     }
 }
 
 impl<T, F> std::fmt::Debug for GkRowsFuture<T, F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GkRowsFuture")
-            .field("records", &self.records)
+        f.debug_struct(constants::GK_ROWS_FUTURE)
+            .field(constants::RECORDS, &self.records)
             .finish()
     }
 }
@@ -527,13 +534,13 @@ impl Unpin for GkBeginFuture {}
 impl std::fmt::Debug for GkBeginFuture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = match &self.state {
-            GkBeginState::Unsent(_) => "unsent",
-            GkBeginState::Sent(..) => "sent",
-            GkBeginState::Failed(_) => "failed",
-            GkBeginState::Done => "done",
+            GkBeginState::Unsent(_) => constants::UNSENT,
+            GkBeginState::Sent(..) => constants::SENT,
+            GkBeginState::Failed(_) => constants::FAILED,
+            GkBeginState::Done => constants::DONE,
         };
-        f.debug_struct("GkBeginFuture")
-            .field("state", &state)
+        f.debug_struct(constants::GK_BEGIN_FUTURE)
+            .field(constants::STATE, &state)
             .finish()
     }
 }
@@ -551,7 +558,7 @@ impl Future for GkBeginFuture {
             };
         }
         let reply = match &mut this.state {
-            GkBeginState::Unsent(_) => unreachable!("sent above"),
+            GkBeginState::Unsent(_) => unreachable!("{}", error::BEGIN_NOT_SENT),
             GkBeginState::Sent(answer, _) => std::task::ready!(Pin::new(answer).poll(cx)),
             GkBeginState::Failed(error) => {
                 let error = error
@@ -579,7 +586,7 @@ impl Future for GkBeginFuture {
                 done: false,
             }),
             // Only `Sent` has a reply, and only a future with a database is sent.
-            (Ok(Ok(_)), None) => unreachable!("a BEGIN was sent without a database"),
+            (Ok(Ok(_)), None) => unreachable!("{}", error::BEGIN_WITHOUT_DATABASE),
             (Ok(Err(e)), _) => Err(e),
             (Err(_), _) => Err(GkSqliteErrorEnum::WriterDead),
         })
@@ -611,9 +618,8 @@ impl Drop for GkBeginFuture {
 // ============================================================================
 
 /// The error of an async transaction begun on a database taken out of its `GkArc`.
-const NOT_IN_A_GKARC: GkSqliteErrorEnum = GkSqliteErrorEnum::InvalidInput(
-    "this database was taken out of its GkArc; an async transaction needs it in one",
-);
+const NOT_IN_A_GKARC: GkSqliteErrorEnum =
+    GkSqliteErrorEnum::InvalidInput(error::TRANSACTION_NOT_IN_A_GKARC);
 
 impl GkSqliteDb {
     /// Begins a transaction for async code, `DEFERRED` as [`unchecked_transaction`](Self::unchecked_transaction), which

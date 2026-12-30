@@ -56,6 +56,9 @@
 // ============================================================================
 
 use crate::SqliteFastU64Map;
+use crate::error;
+use crate::helpers::constants;
+use crate::helpers::text::{GkDecimal, write_all};
 use crate::refcount::intrusive_refcount;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use adaptif_gatotkaca_utils::{
@@ -113,19 +116,28 @@ impl GkQueueError {
     pub const fn message(self) -> &'static str {
         // BRANCH: one arm per named constant
         match self.0 {
-            1 => "the receiver is gone",
-            2 => "every sender is gone and the queue is empty",
-            3 => "the receive timed out",
-            4 => "the channel has no memory left",
-            5 => "invalid queue configuration",
-            _ => "unknown queue error",
+            1 => error::QUEUE_CLOSED,
+            2 => error::QUEUE_DISCONNECTED,
+            3 => error::QUEUE_TIMEOUT,
+            4 => error::QUEUE_OUT_OF_MEMORY,
+            5 => error::QUEUE_CONFIG_INVALID,
+            _ => error::QUEUE_ERROR_UNKNOWN,
         }
     }
 }
 
 impl fmt::Debug for GkQueueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "GkQueueError({}: {})", self.0, self.message())
+        write_all(
+            f,
+            &[
+                constants::QUEUE_ERROR_DEBUG_START,
+                GkDecimal::from(u32::from(self.0)).as_str(),
+                constants::COLON_SPACE,
+                self.message(),
+                constants::CLOSE_PAREN,
+            ],
+        )
     }
 }
 
@@ -583,8 +595,8 @@ impl<T: Send + 'static> GkWriterTx<T> {
 
 impl<T: Send + 'static> fmt::Debug for GkWriterTx<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GkWriterTx")
-            .field("queue_id", &self.queue_id())
+        f.debug_struct(constants::GK_WRITER_TX)
+            .field(constants::QUEUE_ID, &self.queue_id())
             .finish()
     }
 }
@@ -663,8 +675,8 @@ impl<T: Send + 'static> Drop for GkWriterRx<T> {
 
 impl<T: Send + 'static> fmt::Debug for GkWriterRx<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GkWriterRx")
-            .field("queue_id", &self.shared.id)
+        f.debug_struct(constants::GK_WRITER_RX)
+            .field(constants::QUEUE_ID, &self.shared.id)
             .finish()
     }
 }

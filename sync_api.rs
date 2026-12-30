@@ -5,10 +5,12 @@
 // Import Definition
 // ============================================================================
 
+use crate::helpers::constants;
 use crate::{
     GkCompactStr, GkParams, GkSavepointAction, GkSqlText, GkSqliteDb, GkSqliteRowRecord,
     GkSqliteRows, GkSqliteWriteOutcome,
     error::GkSqliteErrorEnum,
+    helpers::text::push_int,
     queue, reader,
     reply::{self, GkNoUnwind, GkStackReply},
     router::{self, is_explicit_transaction_sql},
@@ -19,7 +21,7 @@ use crate::{
     },
 };
 use rusqlite::{Connection, Row};
-use std::{cell::Cell, fmt::Write};
+use std::cell::Cell;
 
 // ============================================================================
 // Writes And Reads Definition
@@ -353,13 +355,15 @@ fn with_replay_connection<R>(
 /// A `SELECT` that gives bound values back under these column names. The writer returns values, and the caller's
 /// closure wants a `Row`: selecting them makes one.
 fn replay_sql(columns: &[GkCompactStr]) -> String {
-    let mut sql = String::from("SELECT ");
+    let mut sql = String::from(constants::SELECT_PREFIX);
     for (i, name) in columns.iter().enumerate() {
         if i > 0 {
-            sql.push_str(", ");
+            sql.push_str(constants::COMMA_SPACE);
         }
-        // Written in place: no string per column. (Writing to a `String` cannot fail.)
-        let _ = write!(sql, "?{} AS ", i + 1);
+        // Written in place: no string per column.
+        sql.push('?');
+        push_int(&mut sql, i + 1);
+        sql.push_str(constants::AS_INFIX);
         push_quoted_identifier(&mut sql, name);
     }
     sql
@@ -390,7 +394,10 @@ impl GkSqliteDb {
         R: Send + 'static,
     {
         // The result comes back on this stack: the acknowledgement of the transaction already orders the threads.
-        reply::refuse_if_blocking_forbidden("GkSqliteDb::transaction", "transaction_async");
+        reply::refuse_if_blocking_forbidden(
+            constants::CALL_TRANSACTION,
+            constants::INSTEAD_TRANSACTION_ASYNC,
+        );
         self.refuse_in_callback_without_wal()?;
         let mut result = None;
         // SAFETY: the writer runs the body, the only place that puts, before it acknowledges the transaction, and
@@ -426,7 +433,10 @@ impl GkSqliteDb {
         behavior: rusqlite::TransactionBehavior,
     ) -> Result<u64, GkSqliteErrorEnum> {
         // Before anything is sent: a session begun for a caller that panics in the wait would be nobody's to end.
-        reply::refuse_if_blocking_forbidden("GkSqliteDb::begin_session", "transaction_async");
+        reply::refuse_if_blocking_forbidden(
+            constants::CALL_BEGIN_SESSION,
+            constants::INSTEAD_TRANSACTION_ASYNC,
+        );
         let caller = self.caller();
         self.writer.call(|reply| GkSqliteMsg::BeginSession {
             caller,

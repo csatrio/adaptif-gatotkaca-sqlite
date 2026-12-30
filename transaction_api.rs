@@ -9,9 +9,12 @@
 // Import Definition
 // ============================================================================
 
+use crate::error;
+use crate::helpers::constants;
 use crate::{
     GkCompactStr, GkParams, GkSqliteDb, GkSqliteRowRecord, GkSqliteWriteOutcome,
-    error::GkSqliteErrorEnum, reply, sqlscan::push_quoted_identifier, writer::begin_sql,
+    error::GkSqliteErrorEnum, helpers::text::GkDecimal, reply, sqlscan::push_quoted_identifier,
+    writer::begin_sql,
 };
 use adaptif_gatotkaca_utils::gk_allow_blocking;
 use rusqlite::{DropBehavior, Row, TransactionBehavior};
@@ -103,7 +106,16 @@ macro_rules! guard_statements {
         /// A savepoint inside this, as rusqlite's `savepoint`.
         pub fn savepoint(&mut self) -> Result<GkSavepoint<'_>, GkSqliteErrorEnum> {
             let depth = self.depth + 1;
-            GkSavepoint::start(self.db, depth, format!("_gk_sp_{depth}"), true)
+            GkSavepoint::start(
+                self.db,
+                depth,
+                [
+                    constants::SAVEPOINT_NAME_PREFIX,
+                    GkDecimal::from(depth).as_str(),
+                ]
+                .concat(),
+                true,
+            )
         }
 
         /// A savepoint of the given name inside this, as rusqlite's `savepoint_with_name`.
@@ -146,7 +158,7 @@ impl GkSqliteDb {
     /// Only the guard the transaction belongs to calls this. A savepoint inside it must not: the thread would carry
     /// on in a transaction it no longer has, and what it wrote next would be committed on its own.
     fn lost_transaction_is_known(&self) -> bool {
-        self.control("ROLLBACK").is_ok()
+        self.control(constants::ROLLBACK).is_ok()
     }
 }
 
@@ -173,14 +185,14 @@ impl GkTransaction<'_> {
     /// Commits the transaction, as rusqlite's `commit`.
     pub fn commit(mut self) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
         // BRANCH: failed, the guard is dropped as it is, and ends by its drop behavior
-        let committed = self.db.execute("COMMIT", ())?;
+        let committed = self.db.execute(constants::COMMIT, ())?;
         self.done = true;
         Ok(committed)
     }
 
     /// Rolls the transaction back, as rusqlite's `rollback`.
     pub fn rollback(mut self) -> Result<(), GkSqliteErrorEnum> {
-        self.db.control("ROLLBACK")?;
+        self.db.control(constants::ROLLBACK)?;
         self.done = true;
         Ok(())
     }
@@ -198,14 +210,14 @@ impl GkTransaction<'_> {
         match self.drop_behavior {
             DropBehavior::Commit => self
                 .db
-                .control("COMMIT")
-                .or_else(|_| self.db.control("ROLLBACK")),
+                .control(constants::COMMIT)
+                .or_else(|_| self.db.control(constants::ROLLBACK)),
             DropBehavior::Ignore => Ok(()),
             // A second panic while unwinding would abort the process.
             DropBehavior::Panic if !std::thread::panicking() => {
-                panic!("a transaction was dropped unexpectedly")
+                std::panic::panic_any(error::TRANSACTION_DROPPED)
             }
-            _ => self.db.control("ROLLBACK"),
+            _ => self.db.control(constants::ROLLBACK),
         }
     }
 }
@@ -213,7 +225,7 @@ impl GkTransaction<'_> {
 impl Drop for GkTransaction<'_> {
     fn drop(&mut self) {
         if !self.done {
-            on_drop("a transaction", || self.end(false));
+            on_drop(constants::GUARD_TRANSACTION, || self.end(false));
         }
     }
 }
@@ -254,14 +266,14 @@ impl<'a> GkSavepoint<'a> {
             // `SAVEPOINT` is refused (`TransactionAborted`) until the thread has been told. Ended otherwise, it opens
             // a transaction that its release ends again: the savepoint is then one on its own, as on a connection.
             if nested {
-                db.control(&named("SAVEPOINT ", &name))?;
-                db.control(&named("RELEASE ", &name))?;
+                db.control(&named(constants::SAVEPOINT_PREFIX, &name))?;
+                db.control(&named(constants::RELEASE_PREFIX, &name))?;
             }
-            db.control("BEGIN IMMEDIATE")?;
+            db.control(constants::SQL_BEGIN_IMMEDIATE)?;
         }
-        if let Err(e) = db.control(&named("SAVEPOINT ", &name)) {
+        if let Err(e) = db.control(&named(constants::SAVEPOINT_PREFIX, &name)) {
             if outer {
-                let _ = db.control("ROLLBACK");
+                let _ = db.control(constants::ROLLBACK);
             }
             return Err(e);
         }
@@ -293,7 +305,8 @@ impl<'a> GkSavepoint<'a> {
 
     /// Undoes what was done since the savepoint, which stays open, as rusqlite's `rollback`.
     pub fn rollback(&mut self) -> Result<(), GkSqliteErrorEnum> {
-        self.db.control(&named("ROLLBACK TO ", &self.name))
+        self.db
+            .control(&named(constants::ROLLBACK_TO_PREFIX, &self.name))
     }
 
     fn release(&self) -> Result<(), GkSqliteErrorEnum> {
@@ -301,15 +314,16 @@ impl<'a> GkSavepoint<'a> {
         if !self.db.in_transaction() {
             return Err(self.gone());
         }
-        self.db.control(&named("RELEASE ", &self.name))?;
+        self.db
+            .control(&named(constants::RELEASE_PREFIX, &self.name))?;
         // BRANCH: a `COMMIT` that fails (a deferred foreign key) leaves the transaction open with the savepoint
         // released already, where nothing of this guard's could undo it. On a connection the `RELEASE` itself is the
         // commit, fails, and leaves the savepoint to be rolled back: so the whole of this transaction goes, here.
         if self.outer
-            && let Err(e) = self.db.control("COMMIT")
+            && let Err(e) = self.db.control(constants::COMMIT)
         {
             if self.db.in_transaction() {
-                let _ = self.db.control("ROLLBACK");
+                let _ = self.db.control(constants::ROLLBACK);
             }
             return Err(e);
         }
@@ -323,8 +337,8 @@ impl<'a> GkSavepoint<'a> {
         // error: with the savepoint gone (its transaction ended in SQL), what is open now is not this guard's, and
         // stays, as a dropped `Savepoint` leaves it.
         if self.outer {
-            let mut sql = named("ROLLBACK TO ", &self.name);
-            sql.push_str("; ROLLBACK");
+            let mut sql = named(constants::ROLLBACK_TO_PREFIX, &self.name);
+            sql.push_str(constants::THEN_ROLLBACK);
             return self.db.execute_batch(&sql).map(drop);
         }
         self.rollback()?;
@@ -368,7 +382,7 @@ impl<'a> GkSavepoint<'a> {
             }),
             DropBehavior::Ignore => Ok(()),
             DropBehavior::Panic if !std::thread::panicking() => {
-                panic!("a savepoint was dropped unexpectedly")
+                std::panic::panic_any(error::SAVEPOINT_DROPPED)
             }
             _ => self.undo(),
         }
@@ -378,7 +392,7 @@ impl<'a> GkSavepoint<'a> {
 impl Drop for GkSavepoint<'_> {
     fn drop(&mut self) {
         if !self.done {
-            on_drop("a savepoint", || self.end(false));
+            on_drop(constants::GUARD_SAVEPOINT, || self.end(false));
         }
     }
 }
@@ -387,7 +401,7 @@ impl Drop for GkSavepoint<'_> {
 fn no_savepoint(name: &str) -> GkSqliteErrorEnum {
     GkSqliteErrorEnum::from(rusqlite::Error::SqliteFailure(
         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-        Some(format!("no such savepoint: {name}")),
+        Some([error::NO_SUCH_SAVEPOINT_PREFIX, name].concat()),
     ))
 }
 
@@ -417,7 +431,10 @@ impl GkSqliteDb {
         behavior: TransactionBehavior,
     ) -> Result<GkTransaction<'_>, GkSqliteErrorEnum> {
         // Before anything is sent: a transaction begun for a caller that panics in the wait would be nobody's to end.
-        reply::refuse_if_blocking_forbidden("GkSqliteDb::transaction", "transaction_async");
+        reply::refuse_if_blocking_forbidden(
+            constants::CALL_TRANSACTION,
+            constants::INSTEAD_TRANSACTION_ASYNC,
+        );
         self.control(begin_sql(behavior))?;
         Ok(GkTransaction {
             db: self,
@@ -431,12 +448,15 @@ impl GkSqliteDb {
     /// A savepoint of its own, as rusqlite's `Connection::savepoint`: a transaction that ends with it, or a savepoint
     /// in the transaction the calling thread holds.
     pub fn savepoint(&self) -> Result<GkSavepoint<'_>, GkSqliteErrorEnum> {
-        self.savepoint_with_name("_gk_sp_1")
+        self.savepoint_with_name(constants::SAVEPOINT_NAME_FIRST)
     }
 
     /// [`savepoint`](Self::savepoint) with a name, as rusqlite's `savepoint_with_name`.
     pub fn savepoint_with_name(&self, name: &str) -> Result<GkSavepoint<'_>, GkSqliteErrorEnum> {
-        reply::refuse_if_blocking_forbidden("GkSqliteDb::savepoint", "transaction_async");
+        reply::refuse_if_blocking_forbidden(
+            constants::CALL_SAVEPOINT,
+            constants::INSTEAD_TRANSACTION_ASYNC,
+        );
         GkSavepoint::start(self, 1, name.into(), false)
     }
 }

@@ -108,6 +108,21 @@ async, errors) is in [README.md](README.md). See "Documents" at the end for what
   - A new map, list, cache, slab or thread-local comes with a test that it shrinks back (see
     `dropping_the_database_closes_every_threads_reader`, `a_keyed_registration_replaces_the_one_before_it_and_frees_it`
     and `a_thread_frees_its_sender_of_a_closed_queue_at_its_next_send`). Report a leak you find; don't leave it.
+- **No `unwrap()` and no `expect()` outside test code.** This is a hard rule, and `unwrap_err()` and `expect_err()` are
+  under it too. Only the owner allows an exception: ask, with the reason, before writing one, and never add an `#[allow]`
+  for it. Write the logic instead: return the error, `match` or `let .. else` the missing case, or give a value that is
+  right (`unwrap_or`, `unwrap_or_else`). "It cannot happen" is no reason: handle it, and say in a comment why it does
+  not. Clippy denies both (the attribute at the top of `lib.rs`).
+- **Error messages do not allocate, and live in `error.rs`.** A fixed message, for a caller or for the log, is a
+  `pub(crate) const .. : &str` there ("Messages Definition"), or a literal in a `Display` there; nothing builds it at run
+  time. Only a message with a value in it may be put together, and only when it fails: `[error::PREFIX, name].concat()`,
+  or the format of a `log` or `panic!` line, which has to be a literal where it is used. Where a type of rusqlite's or
+  the standard library's demands an owned message (`SqliteFailure`'s `String`, `io::Error::new`), the text is still a
+  constant of `error.rs`.
+- **Every other constant string is in `helpers/constants.rs`, once**, and is used as `constants::NAME`: SQL, keywords,
+  pragma names, keys, names in `Debug` output. Look for it there before adding one. The exceptions are what has to be a
+  literal (attributes, `cfg!`, format strings), the empty string, and tests. One used only behind a feature has that
+  feature's `#[cfg]`.
 - No `Mutex`, `RwLock`, `Condvar`, `parking_lot` or `once_cell` on the read or write path. Concurrency uses atomics,
   the Treiber channel and `reply_channel`.
 - No `std::sync::Arc`, in the crate or its tests. Shared ownership is intrusive: the shared struct has its own
@@ -181,7 +196,7 @@ async, errors) is in [README.md](README.md). See "Documents" at the end for what
 
 ## Layout
 
-The source is flat at the repository root. `lib.rs` is the crate root (`[lib] path` in `Cargo.toml`).
+The source is flat at the repository root, but for `helpers/`. `lib.rs` is the crate root (`[lib] path` in `Cargo.toml`).
 
 - `config.rs`: the builder, presets and `GkSqliteConfig`.
 - `pragma.rs`: typed, validated pragmas.
@@ -216,8 +231,13 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 - `sqltext.rs`: `GkSqlText`.
 - `sqlscan.rs`: byte-level and SIMD string helpers (blanks and comments, words, whole-word search, UTF-8, quoted
   identifiers). String work on the read and write paths goes through it; measure before changing its thresholds.
+- `helpers/constants.rs`: every constant string that is not an error message.
+- `helpers/text.rs`: building text without `format!` and `write!`, which the crate's own code does not use (its tests,
+  and what `log` and `panic!` format, may). Join strings with `[a, b].concat()`, with a number as `GkDecimal`; append
+  with `push_int`, `push_real`, `push_hex`; write to a `Formatter` with `write_str` or `write_all`. The one `write!`
+  left is in `push_real`, for a real that is not whole.
 - `refcount.rs`: `intrusive_refcount!`, which makes a struct count its own owners.
-- `error.rs`: `GkSqliteErrorEnum`.
+- `error.rs`: `GkSqliteErrorEnum`, and every fixed error message of the crate.
 - `pool-tests/`: the tests and benchmarks of `GkReadPool` that need a thread pool; a workspace of its own, run by
   `just verify`.
 - `tests/`: integration tests and benchmarks. `Cargo.toml` sets `autotests = false`, so every test file needs its own
@@ -225,7 +245,8 @@ The source is flat at the repository root. `lib.rs` is the crate root (`[lib] pa
 
 ## Lint and format
 
-- Lint levels live in the `[lints]` tables of `Cargo.toml`. Don't silence a lint with `#[allow]` or a flag. Fix the
+- Lint levels live in the `[lints]` tables of `Cargo.toml`, except the ban of `unwrap` and `expect`, which leaves tests
+  out and so is an attribute in `lib.rs`. Don't silence a lint with `#[allow]` or a flag. Fix the
   code, or say why it can't be fixed.
 - `missing_docs` is not enabled: about 135 public items have no docs. Enabling it means documenting them first.
 - Formatting is rustfmt at the default width. `rustfmt.toml` sets only the edition. Don't reformat the tree in an

@@ -3,6 +3,7 @@
 // ============================================================================
 
 use crate::counter::GkCompactStr;
+use crate::helpers::constants;
 use crate::refcount::intrusive_refcount;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use std::{fmt, ops::Deref};
@@ -83,9 +84,9 @@ impl fmt::Debug for GkSqlText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // BRANCH: the variant is part of the output, and the handle alone would print as a pointer
         let variant = match self {
-            Self::Static(_) => "Static",
-            Self::Owned(_) => "Owned",
-            Self::Shared(_) => "Shared",
+            Self::Static(_) => constants::VARIANT_STATIC,
+            Self::Owned(_) => constants::VARIANT_OWNED,
+            Self::Shared(_) => constants::VARIANT_SHARED,
         };
         f.debug_tuple(variant).field(&self.as_str()).finish()
     }

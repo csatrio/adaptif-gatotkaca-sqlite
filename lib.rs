@@ -1,3 +1,6 @@
+// Banned outside tests (AGENTS.md, "Code rules"). Here and not in `[lints]`, which cannot leave the tests out.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 // ============================================================================
 // Import Definition
 // ============================================================================
@@ -10,6 +13,7 @@ mod contain;
 pub mod counter;
 mod erased;
 pub mod error;
+mod helpers;
 pub mod pragma;
 pub mod queue;
 pub mod read_pool;
@@ -49,6 +53,8 @@ pub use transaction_api::{GkSavepoint, GkTransaction};
 pub use u64map::{FastU64Map, GkBuildU64Hasher, GkU64Hasher, SqliteFastU64Map};
 pub use writer::*;
 
+use helpers::constants;
+use helpers::text::GkDecimal;
 use queue::{GkWriterQueueConfig, GkWriterTx};
 use refcount::intrusive_refcount;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -59,18 +65,18 @@ static DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// memory). A `file:` URI is read as SQLite reads it: the path before `?`, with `//` after the scheme taken as an empty
 /// authority.
 fn database_file_len(path: &str) -> Option<u64> {
-    let file = match path.strip_prefix("file:") {
+    let file = match path.strip_prefix(constants::URI_FILE_PREFIX) {
         Some(uri) => {
             let (name, query) = split_uri(uri);
             if is_memory_name(name)
-                || has_uri_param(query, "mode", "memory", true)
-                || has_uri_param(query, "vfs", "memdb", false)
+                || has_uri_param(query, constants::MODE, constants::MEMORY_LOWER, true)
+                || has_uri_param(query, constants::VFS, constants::MEMDB, false)
             {
                 return None;
             }
             percent_decode(uri_file(name)?)?
         }
-        None if path == ":memory:" || path.is_empty() => return None,
+        None if path == constants::MEMORY_PATH || path.is_empty() => return None,
         None => path.to_owned(),
     };
     // The WAL holds pages not yet checkpointed into the file: a database is as large as both.
@@ -84,18 +90,18 @@ fn database_file_len(path: &str) -> Option<u64> {
             None
         }
     };
-    let wal = format!("{file}-wal");
+    let wal = [file.as_str(), constants::WAL_FILE_SUFFIX].concat();
     Some(len_of(&file)?.saturating_add(len_of(&wal)?))
 }
 
 /// The file a URI's name stands for, without its authority: `file://localhost/x` and `file:///x` name `/x`. `None` for
 /// any other authority, which SQLite refuses, and so does `open`.
 fn uri_file(name: &str) -> Option<&str> {
-    let Some(rest) = name.strip_prefix("//") else {
+    let Some(rest) = name.strip_prefix(constants::URI_AUTHORITY_START) else {
         return Some(name);
     };
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    (authority.is_empty() || authority == "localhost").then_some(path)
+    (authority.is_empty() || authority == constants::LOCALHOST).then_some(path)
 }
 
 /// A URI's name and its query, without the fragment.
@@ -121,7 +127,7 @@ fn has_uri_param(query: &str, key: &str, value: &str, last: bool) -> bool {
 
 /// Whether a URI's name is `:memory:`, escapes decoded.
 fn is_memory_name(name: &str) -> bool {
-    percent_decode(name).as_deref() == Some(":memory:")
+    percent_decode(name).as_deref() == Some(constants::MEMORY_PATH)
 }
 
 /// A URI's name with its `%XX` escapes decoded, as SQLite decodes them. `None` when it is not UTF-8 once decoded.
@@ -152,17 +158,18 @@ fn percent_decode(name: &str) -> Option<String> {
 /// (`file:`, a temporary database), an in-memory URI without a shared cache, or a `memdb` name that does not start with
 /// `/` (only those are shared between connections).
 fn gives_each_connection_its_own(path: &str) -> bool {
-    let Some(uri) = path.strip_prefix("file:") else {
+    let Some(uri) = path.strip_prefix(constants::URI_FILE_PREFIX) else {
         return path.is_empty();
     };
     let (name, query) = split_uri(uri);
     // BRANCH: the memdb VFS shares a database only under a name that starts with `/`
-    if has_uri_param(query, "vfs", "memdb", false) {
+    if has_uri_param(query, constants::VFS, constants::MEMDB, false) {
         return !percent_decode(name).is_some_and(|name| name.starts_with('/'));
     }
     // BRANCH: in memory: one database only through a shared cache
-    if is_memory_name(name) || has_uri_param(query, "mode", "memory", true) {
-        return !has_uri_param(query, "cache", "shared", true);
+    if is_memory_name(name) || has_uri_param(query, constants::MODE, constants::MEMORY_LOWER, true)
+    {
+        return !has_uri_param(query, constants::CACHE, constants::SHARED, true);
     }
     // No file named: SQLite gives each connection a temporary database.
     uri_file(name).is_some_and(str::is_empty)
@@ -173,7 +180,7 @@ fn gives_each_connection_its_own(path: &str) -> bool {
 /// another file of that name there, or none. A path that cannot be resolved (no current directory, a name that is not
 /// UTF-8 once joined) is kept as given, and so is a URI for a VFS of its own, whose names are its own business.
 fn resolved_once(path: &str) -> Box<str> {
-    let Some(uri) = path.strip_prefix("file:") else {
+    let Some(uri) = path.strip_prefix(constants::URI_FILE_PREFIX) else {
         return std::path::absolute(path)
             .ok()
             .and_then(|absolute| absolute.to_str().map(Box::from))
@@ -184,19 +191,23 @@ fn resolved_once(path: &str) -> Box<str> {
     // default one does are resolved too.
     let vfs = query.split('&').find_map(|param| {
         let (key, value) = param.split_once('=').unwrap_or((param, ""));
-        (percent_decode(key).as_deref() == Some("vfs")).then(|| percent_decode(value))
+        (percent_decode(key).as_deref() == Some(constants::VFS)).then(|| percent_decode(value))
     });
     let names_files = match &vfs {
         None => true,
         Some(Some(vfs)) => {
             matches!(
                 vfs.as_str(),
-                "unix" | "unix-excl" | "unix-none" | "unix-dotfile"
+                constants::UNIX
+                    | constants::UNIX_EXCL
+                    | constants::UNIX_NONE
+                    | constants::UNIX_DOTFILE
             )
         }
         Some(None) => false,
     };
-    let in_memory = is_memory_name(name) || has_uri_param(query, "mode", "memory", true);
+    let in_memory = is_memory_name(name)
+        || has_uri_param(query, constants::MODE, constants::MEMORY_LOWER, true);
     // BRANCH: absolute already (an authority is followed by one; a leading `/` may be written `%2F`), in memory, or
     // not ours to read
     if !names_files || in_memory || percent_decode(name).is_none_or(|name| name.starts_with('/')) {
@@ -210,12 +221,12 @@ fn resolved_once(path: &str) -> Box<str> {
     };
     // What a URI reads as its own is escaped: `%`, and the `?` and `#` that would end the name.
     let mut resolved = String::with_capacity(path.len() + directory.len() + 8);
-    resolved.push_str("file:");
+    resolved.push_str(constants::URI_FILE_PREFIX);
     for c in directory.chars() {
         match c {
-            '%' => resolved.push_str("%25"),
-            '?' => resolved.push_str("%3F"),
-            '#' => resolved.push_str("%23"),
+            '%' => resolved.push_str(constants::ESCAPED_PERCENT),
+            '?' => resolved.push_str(constants::ESCAPED_QUESTION_MARK),
+            '#' => resolved.push_str(constants::ESCAPED_HASH),
             c => resolved.push(c),
         }
     }
@@ -333,8 +344,7 @@ impl GkSqliteDb {
     pub(crate) fn refuse_in_callback_without_wal(&self) -> Result<(), GkSqliteErrorEnum> {
         if !self.writer.is_wal() && reader::in_row_callback(self.id) {
             return Err(GkSqliteErrorEnum::InvalidInput(
-                "a row callback cannot use the writer on a database without WAL: the writer would wait for the \
-                 callback's own read to end",
+                error::WRITE_IN_ROW_CALLBACK,
             ));
         }
         Ok(())
@@ -365,9 +375,7 @@ impl GkSqliteDb {
         config.validate()?;
         // BRANCH: SQLite would give the writer and every reader a database of its own
         if gives_each_connection_its_own(path) {
-            return Err(GkSqliteErrorEnum::InvalidInput(
-                "the path gives every connection a database of its own; use \":memory:\"",
-            ));
+            return Err(GkSqliteErrorEnum::InvalidInput(error::PATH_IS_PRIVATE));
         }
         let id = DB_COUNTER.fetch_add(1, Ordering::Relaxed);
         // Memory map and page cache, from the database's size unless set: before any connection opens, so that a new
@@ -377,7 +385,9 @@ impl GkSqliteDb {
         let mut reader_options = config.reader_options();
         let mut writer_options = config.writer_options();
         // BRANCH: an in-memory database cannot have WAL: it keeps its journal in memory, which is asked for instead
-        if path == ":memory:" && writer_options.pragmas.journal_mode == Some(GkJournalMode::Wal) {
+        if path == constants::MEMORY_PATH
+            && writer_options.pragmas.journal_mode == Some(GkJournalMode::Wal)
+        {
             writer_options.pragmas.journal_mode = Some(GkJournalMode::Memory);
         }
         let max_cache_kib = config.max_auto_cache_kib;
@@ -387,10 +397,16 @@ impl GkSqliteDb {
         config
             .writer_memory
             .resolve_on(&mut writer_options.pragmas, file_len, max_cache_kib);
-        let normalized_path: Box<str> = if path == ":memory:" {
+        let normalized_path: Box<str> = if path == constants::MEMORY_PATH {
             // The `memdb` VFS shares one database between connections, with ordinary locks that wait out
             // `busy_timeout`. A shared cache fails at once while the writer is busy.
-            format!("file:/gk_mem_{id}?vfs=memdb").into()
+            [
+                constants::MEMORY_URI_PREFIX,
+                GkDecimal::from(id).as_str(),
+                constants::MEMORY_URI_SUFFIX,
+            ]
+            .concat()
+            .into()
         } else {
             resolved_once(path)
         };

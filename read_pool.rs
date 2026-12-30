@@ -10,6 +10,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::helpers::constants;
 use adaptif_gatotkaca_threadpool_interface::BlockingExecutor;
 use std::{fmt, future::Future};
 
@@ -115,8 +116,8 @@ impl<E: BlockingExecutor + 'static> GkDbAsyncRead for GkReadPool<E> {
 
 impl<E: BlockingExecutor> fmt::Debug for GkReadPool<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GkReadPool")
-            .field("is_shutdown", &self.pool.is_shutdown())
+        f.debug_struct(constants::GK_READ_POOL)
+            .field(constants::IS_SHUTDOWN, &self.pool.is_shutdown())
             .finish()
     }
 }

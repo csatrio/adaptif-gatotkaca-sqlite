@@ -3,6 +3,8 @@
 // ============================================================================
 
 pub type GkCompactStr = String;
+use crate::error;
+use crate::helpers::constants;
 use crate::refcount::intrusive_refcount;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, Null, ToSql, Value, ValueRef};
@@ -183,14 +185,14 @@ thread_local! {
 /// Binds `value` to a statement of `scratch` and reads back what SQLite got.
 fn read_back(scratch: &Connection, value: &impl ToSql) -> rusqlite::Result<GkSqliteValue> {
     // Prepared anew each time: dropping the statement frees what was bound to it.
-    let mut stmt = scratch.prepare("SELECT ?1, subtype(?1)")?;
+    let mut stmt = scratch.prepare(constants::SQL_READ_BACK)?;
     stmt.raw_bind_parameter(1, value)?;
     let mut rows = stmt.raw_query();
     let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     if row.get::<_, i64>(1)? == POINTER_SUBTYPE {
-        return Err(rusqlite::Error::ToSqlConversionFailure(
-            "this parameter is a pointer, not a plain SQL value".into(),
-        ));
+        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+            error::GkPointerParameter,
+        )));
     }
     Ok(GkSqliteValue::column_result(row.get_ref(0)?)?)
 }

@@ -2,6 +2,9 @@
 // Import Definition
 // ============================================================================
 
+use crate::error;
+use crate::helpers::constants;
+use crate::helpers::text::GkDecimal;
 use std::io;
 use std::thread;
 
@@ -29,7 +32,7 @@ impl Default for GkThreadOptions {
     /// Threads named `worker-{index}` and the platform's default stack size.
     fn default() -> Self {
         Self {
-            prefix: String::from("worker"),
+            prefix: String::from(constants::DEFAULT_THREAD_NAME),
             stack_size: None,
         }
     }
@@ -68,10 +71,17 @@ impl GkThreadOptions {
         if self.prefix.contains('\0') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a thread name cannot contain a NUL byte",
+                error::THREAD_NAME_HAS_NUL,
             ));
         }
-        let mut builder = thread::Builder::new().name(format!("{}-{}", self.prefix, index));
+        let mut builder = thread::Builder::new().name(
+            [
+                &self.prefix,
+                constants::HYPHEN,
+                GkDecimal::from(index).as_str(),
+            ]
+            .concat(),
+        );
         // BRANCH: a stack size was configured
         if let Some(bytes) = self.stack_size {
             builder = builder.stack_size(bytes);
