@@ -9,12 +9,9 @@ use crate::contracts::*;
 use crate::helpers::constants;
 use crate::helpers::{blocking::refuse_if_blocking_forbidden, sql::replay_sql};
 use crate::{
-    GkParams, GkSavepointAction, GkSqlText, GkSqliteDb, GkSqliteRowRecord, GkSqliteRows,
-    GkSqliteWriteOutcome,
-    error::GkSqliteErrorEnum,
     queue, reader,
     router::{self, is_explicit_transaction_sql},
-    writer::{GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, records_from_conn},
+    writer::records_from_conn,
 };
 use rusqlite::{Connection, Row};
 use std::cell::Cell;

@@ -7,55 +7,31 @@
 
 mod api;
 pub mod contracts;
-pub mod error;
+mod error;
 mod helpers;
 mod reading;
 mod settings;
 mod sql;
 mod writing;
 
-// The folders are private: a module's path, for users and inside the crate, is `writer`, not `writing::writer`.
-pub use api::async_api;
-use api::{async_transaction, sync_api, transaction_api};
-pub use helpers::u64map;
-pub use reading::{read_pool, reader};
-use settings::pragma_values;
-pub use settings::{config, pragma, setup, thread_options};
-pub use sql::{counter, router, rows, sqltext};
-use writing::spin;
-pub use writing::{caller, queue, reply, writer};
+// Everything shared is in `contracts`, and at the root through it; the other modules hold only what is private. Inside the crate a module's path is `writer`, not `writing::writer`.
+use api::{async_api, async_transaction, sync_api};
+use reading::reader;
+use settings::{config, setup};
+use sql::router;
+use writing::{queue, reply, spin, writer};
 
 pub use adaptif_gatotkaca_arc::{GkArc, GkCount, Intrusive};
 pub use adaptif_gatotkaca_threadpool_interface::BlockingExecutor;
 pub use adaptif_gatotkaca_utils::Backoff;
-pub use async_api::GkSqliteFuture;
-pub use async_transaction::{
-    GkAsyncSavepoint, GkAsyncTransaction, GkBeginFuture, GkRowFuture, GkRowsFuture,
-};
-pub use caller::GkCallerId;
-pub use config::*;
 pub use contracts::*;
-pub use counter::*;
-pub use error::{GkPanicError, GkSqliteError, GkSqliteErrorEnum};
-pub use pragma::{GkJournalMode, GkSqlitePragmas};
-pub use queue::GkQueueError;
-pub use read_pool::GkReadPool;
-pub use reader::GkSqliteReader;
-pub use rows::{GkColumnNames, GkSqliteRowRecord, GkSqliteRows};
 pub use rusqlite;
-pub use sqltext::{GkCompactStr, GkSqlString, GkSqlText};
-pub use thread_options::GkThreadOptions;
-pub use transaction_api::{GkSavepoint, GkTransaction};
-pub use u64map::{FastU64Map, GkBuildU64Hasher, GkU64Hasher, SqliteFastU64Map};
-pub use writer::*;
 
 use helpers::{
     constants,
     path::{database_file_len, gives_each_connection_its_own, resolved_once},
     refcount::intrusive_refcount,
-    text::GkDecimal,
 };
-use queue::{GkWriterQueueConfig, GkWriterTx};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 static DB_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -73,31 +49,6 @@ fn is_sql_error<R>(result: &Result<R, GkSqliteErrorEnum>) -> bool {
 // ============================================================================
 // Database Handle Definition
 // ============================================================================
-
-/// Thread-safe database connection router.
-/// Its synchronous methods are in `sync_api.rs`, its asynchronous ones in [`async_api`].
-/// Automatically routes read queries to thread-local connections and write
-/// statements to a single dedicated writer thread.
-///
-/// It counts its own owners: [`open`](Self::open) returns a `GkArc<GkSqliteDb>`, cloning that is cheap, and the
-/// writer stops with the last clone.
-pub struct GkSqliteDb {
-    config: GkSqliteConfig,
-    reader_options: GkConnectionOptions,
-    writer: GkSqliteWriterHandle,
-    path: Box<str>,
-    id: u64,
-    committed: GkArc<GkSqliteCommitCounter>,
-    /// Registrations made at run time, which each reader applies before its next use.
-    setup: GkArc<setup::GkSetupList>,
-    /// Each thread's slot of this database (its reader, its last write), closed all at once when the database drops.
-    slots: GkArc<reader::GkSlotRegistry>,
-    /// The box this lives in, as `Box::into_raw` gave it: the pointer a handle made from `&self` must hold, since one
-    /// made from the reference could only read, and the last handle frees the box through its pointer. Set once by
-    /// `open`, before the database is shared.
-    this: AtomicPtr<GkSqliteDb>,
-    refs: GkCount,
-}
 
 intrusive_refcount!(GkSqliteDb);
 
@@ -136,7 +87,7 @@ impl GkSqliteDb {
     where
         F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteErrorEnum>,
     {
-        let target = reader::GkReaderTarget {
+        let target = GkReaderTarget {
             path: &self.path,
             options: &self.reader_options,
             setup: &self.setup,
@@ -594,7 +545,7 @@ mod slot_tests {
         // Queued, so that this thread gets a sender of `a`'s queue.
         a.writer
             .sender()
-            .send(writer::GkSqliteMsg::Control {
+            .send(GkSqliteMsg::Control {
                 cmd: 0,
                 arg: 0,
                 reply: None,

@@ -10,7 +10,6 @@ use crate::helpers::{
     sqlscan::push_quoted,
     text::{push_hex, push_int, push_real, utf8},
 };
-use crate::sqltext::GkCompactStr;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, Null, ToSql, Value, ValueRef};
 use rusqlite::{Connection, ParamsFromIter, Statement, params_from_iter};
@@ -21,16 +20,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // ============================================================================
 // Concrete SQL Parameter Values
 // ============================================================================
-
-/// Concrete SQL value.
-#[derive(Debug, Clone, PartialEq)]
-pub enum GkSqliteValue {
-    Null,
-    Integer(i64),
-    Real(f64),
-    Text(GkCompactStr),
-    Blob(Vec<u8>),
-}
 
 impl ToSql for GkSqliteValue {
     fn to_sql(&self, to: Assign<'_>) -> rusqlite::Result<()> {
@@ -195,7 +184,7 @@ fn read_back(scratch: &Connection, value: &impl ToSql) -> rusqlite::Result<GkSql
     let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     if row.get::<_, i64>(1)? == POINTER_SUBTYPE {
         return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-            error::GkPointerParameter,
+            GkPointerParameter,
         )));
     }
     Ok(GkSqliteValue::column_result(row.get_ref(0)?)?)
@@ -235,16 +224,6 @@ impl GkFromToSql for GkSqliteValue {
         read
     }
 }
-
-/// Parameter storage for a statement.
-///
-/// Positional by default; [`named`](Self::named) (or [`gk_named_params!`](crate::gk_named_params)) binds by name.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct GkSqliteParams(
-    pub Vec<GkSqliteValue>,
-    /// For named parameters, the name of each value. Empty for positional ones.
-    Box<[GkCompactStr]>,
-);
 
 impl std::ops::Deref for GkSqliteParams {
     type Target = [GkSqliteValue];
@@ -348,10 +327,6 @@ impl GkParamList for GkSqliteParams {
 // ============================================================================
 // Parameter Conversion Definition
 // ============================================================================
-
-/// Binds anything rusqlite's `ToSql` covers, through [`GkSqliteValue::from_to_sql`]: `(GkToSql(id), "name")`.
-#[derive(Debug, Clone, Copy)]
-pub struct GkToSql<T>(pub T);
 
 impl<T: ToSql> GkParam for GkToSql<T> {
     #[inline]
@@ -557,9 +532,6 @@ impl<T: GkParam> GkParams for Vec<T> {
     }
 }
 
-/// Positional parameters from an iterator, as rusqlite's `params_from_iter`.
-pub struct GkParamsFromIter<I>(I);
-
 impl<I> GkIntoParams for I
 where
     I: IntoIterator,
@@ -622,29 +594,9 @@ impl<T: Into<GkSqliteValue>> FromIterator<T> for GkSqliteParams {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GkSqliteWriteOutcome {
-    /// Number of rows modified by the write statement
-    pub rows: usize,
-    /// The write's sequence token: strictly increasing, never handed out twice. Once `last_committed()` has reached
-    /// it, the write is settled: committed, or (inside a transaction that was rolled back) known not to be
-    pub seq: u64,
-    /// Last inserted row ID on the writer connection
-    pub last_insert_rowid: i64,
-}
-
 // ============================================================================
 // Atomic Commit Counter
 // ============================================================================
-
-/// Atomic counter of the highest sequence number that is settled: its `COMMIT` has returned, or the transaction it
-/// was numbered in is rolled back. It never goes back. The database and the writer thread
-/// share it as `GkArc<GkSqliteCommitCounter>`.
-#[derive(Debug)]
-pub struct GkSqliteCommitCounter {
-    value: AtomicU64,
-    refs: GkCount,
-}
 
 intrusive_refcount!(GkSqliteCommitCounter);
 

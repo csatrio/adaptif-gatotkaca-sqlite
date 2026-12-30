@@ -4,7 +4,7 @@
 // Import Definition
 // ============================================================================
 
-use super::GkParams;
+use crate::contracts::GkParams;
 use crate::{GkSqliteErrorEnum, GkSqliteRowRecord, GkSqliteWriteOutcome};
 use rusqlite::Row;
 

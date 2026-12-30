@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-"""Who imports whom in `src/`: finds import cycles, and helpers that are not in `src/helpers/`.
+"""Who imports whom in `src/`: finds import cycles, helpers that are not in `src/helpers/`, and shared types that are not
+in `src/contracts/`.
 
     scripts/check_modules.py            check; exit 1 and say what is wrong
     scripts/check_modules.py --graph    print what each file imports, and check
     scripts/check_modules.py --src DIR  another crate's source folder
 
-Three rules (src/AGENTS.md, "Code rules"):
+Four rules (src/AGENTS.md, "Code rules"):
 
 1. No cycle: following imports from a file never leads back to it. A name counts as imported from the file that defines
    it, however many re-exports lie in between.
-2. `helpers/` is at the bottom: it imports only itself and `contracts/`, and `contracts/` does not import it.
+2. `helpers/` is at the bottom: it imports only itself and `contracts/helpers/`, which holds its types. `contracts/`
+   imports nothing of it but its macros, which are written out where they are used.
 3. Every helper is in `helpers/`: a free function elsewhere that uses no type and no state of the crate, only helpers,
    constants and other such functions, is one.
+4. Every type that crosses a boundary is in `contracts/`: one that is `pub`, and one of the crate's own that more than one
+   part uses. A part is a folder of `src/`, or a file at its root. `KEPT` lists the exceptions.
 
 `contracts/` declares traits over the crate's types and every type implements them, so the two name each other by nature.
-What `contracts/` imports is therefore left out of rule 1. Tests (`#[cfg(test)]`) are left out of all three. A call of a
+What `contracts/` imports is therefore left out of rule 1. Tests (`#[cfg(test)]`) are left out of all four. A call of a
 method names no file, so it is not seen: only names and paths are. A path that cannot be resolved is an error, so that the
 check cannot pass by not understanding the code.
 """
@@ -28,6 +32,9 @@ from pathlib import Path
 
 BOTTOM = "helpers"
 INTERFACE = "contracts"
+# Types of the crate's own that parts share and that stay beside their code: `unsafe` code there relies on their fields,
+# which only stay private in the file that defines them (src/contracts/AGENTS.md).
+KEPT = {"GkSetupList", "GkSlotRegistry", "GkStackReply", "GkThreadSlot"}
 # Where a name leads that another crate defines.
 OUTSIDE = (None, None)
 
@@ -39,6 +46,8 @@ ITEM = re.compile(
 )
 SQL_WORDS = re.compile(rf"\bsql_words!\(\s*(?:pub(?:\([a-z]+\))?\s+)?({IDENT})\s*=")
 USE = re.compile(r"(?<![\w$])use\s+([^;]+);")
+TYPE = re.compile(rf"(?:^|\()[ \t]*(?:(pub)(\([a-z ]+\))?\s+)?(?:struct|enum|union|type)\s+({IDENT})", re.MULTILINE)
+MACRO = re.compile(rf"\bmacro_rules!\s+({IDENT})")
 TOP_ITEM = re.compile(
     rf"^(?:pub(?:\([a-z ]+\))?\s+)?(?:(?:const|async|unsafe)\s+(?=fn|unsafe))*(fn|const)\s+({IDENT})", re.MULTILINE
 )
@@ -128,6 +137,7 @@ class Module:
         for match in re.finditer(r"^thread_local!\s*\{", self.body, re.MULTILINE):
             text = self.body[match.start() : block_end(self.body, match.start())]
             self.items.update(re.findall(rf"(?<!')\bstatic\s+({IDENT})", text))
+        self.macros = set(MACRO.findall(self.body))
         depth = 0
         for match in re.finditer(r"[{}]|" + ITEM.pattern, self.body):
             if match.group(0) in "{}":
@@ -205,8 +215,8 @@ class Crate:
             if found and found[1] is not None:
                 yield (*found, module.line(offset + match.start()))
 
-    def edges(self):
-        """file -> imported file -> (line, name) of the first use."""
+    def edges(self, counts=lambda source, target, name: True):
+        """file -> imported file -> (line, name) of the first use that `counts`."""
         graph = {}
         for module in self.modules.values():
             targets = graph[module] = {}
@@ -223,7 +233,8 @@ class Crate:
                 # A folder's own file holds only declarations: naming it is naming no code.
                 if target is module or (name is None and target.declares and target.path != (INTERFACE,)):
                     continue
-                targets.setdefault(target, (line, name or path[-1]))
+                if counts(module, target, name):
+                    targets.setdefault(target, (line, name or path[-1]))
         return graph
 
 
@@ -291,7 +302,7 @@ def stray_helpers(crate):
             needs[name] = {
                 (path, used)
                 for path, used, _ in crate.uses(module, text, match.end())
-                if path[:1] != (BOTTOM,) and (path, used) != (module.path, name)
+                if path[:1] != (BOTTOM,) and path[:2] != (INTERFACE, BOTTOM) and (path, used) != (module.path, name)
             }
             if kind == "fn":
                 functions[name] = module.line(match.start())
@@ -303,6 +314,42 @@ def stray_helpers(crate):
                 yield module, line, name
 
 
+def part(module):
+    """The folder of `src/` a file is in, or the file itself when it is at the root."""
+    return module.path[:1]
+
+
+def stray_types(crate, kept):
+    """Types outside `contracts/` that cross a boundary: (module, line, name, why). Then the names of `kept` with no
+    reason to be there."""
+    users = {}
+    for module in crate.modules.values():
+        found = list(crate.uses(module, module.body))
+        found += [(*to, 0) for path, _ in module.imports if (to := crate.resolve(module, path)) and to != OUTSIDE]
+        for path, name, _ in found:
+            if name and not in_folder(module, INTERFACE):
+                users.setdefault((path, name), set()).add(part(module))
+    shared = set()
+    for module in crate.modules.values():
+        if in_folder(module, INTERFACE):
+            continue
+        for match in TYPE.finditer(module.body):
+            public, limited, name = match.groups()
+            # Not a type of the file: an associated type, or one inside a function.
+            if name not in module.items:
+                continue
+            line = module.line(match.start(3))
+            others = users.get((module.path, name), set()) - {part(module)}
+            if public and not limited:
+                yield module, line, name, "is public"
+            elif others and name in kept:
+                shared.add(name)
+            elif others:
+                yield module, line, name, f"is used by {', '.join(sorted('/'.join(o) or 'lib' for o in others))} too"
+    for name in sorted(kept - shared):
+        yield None, 0, name, ""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--src", type=Path, default=Path(__file__).resolve().parent.parent / "src")
@@ -312,6 +359,14 @@ def main():
     if () not in crate.modules:
         sys.exit(f"no lib.rs in {options.src}")
     graph = crate.edges()
+
+    def ruled(source, target, name):
+        """Leaves out what rule 2 allows: the helpers' own types, and their macros."""
+        if in_folder(source, BOTTOM):
+            return target.path[:2] != (INTERFACE, BOTTOM)
+        return not (in_folder(target, BOTTOM) and name in target.macros)
+
+    below = crate.edges(ruled)
     problems = []
 
     if options.graph:
@@ -320,16 +375,16 @@ def main():
     for file, line, path in crate.unresolved:
         problems.append(f"src/{file}:{line}: cannot tell where `{path}` leads: teach this script")
 
-    def step(source, target):
+    def step(source, target, graph=graph):
         line, name = graph[source][target]
         return f"  src/{source.rel}:{line} imports `{name}` of src/{target.rel}"
 
-    for module, targets in graph.items():
+    for module, targets in below.items():
         for target in targets:
-            if in_folder(module, BOTTOM) and not in_folder(target, BOTTOM) and not in_folder(target, INTERFACE):
-                problems.append(f"{BOTTOM}/ imports the rest of the crate:\n{step(module, target)}")
+            if in_folder(module, BOTTOM) and not in_folder(target, BOTTOM):
+                problems.append(f"{BOTTOM}/ imports the rest of the crate:\n{step(module, target, below)}")
             if in_folder(module, INTERFACE) and in_folder(target, BOTTOM):
-                problems.append(f"{INTERFACE}/ imports {BOTTOM}/, which implements it:\n{step(module, target)}")
+                problems.append(f"{INTERFACE}/ imports {BOTTOM}/, which implements it:\n{step(module, target, below)}")
 
     checked = {m: {} if in_folder(m, INTERFACE) else t for m, t in graph.items()}
     for group in components(checked):
@@ -341,11 +396,18 @@ def main():
     for module, line, name in stray_helpers(crate):
         problems.append(f"src/{module.rel}:{line}: `{name}` is a helper: move it to {BOTTOM}/")
 
+    kept = KEPT if options.src == parser.get_default("src") else set()
+    for module, line, name, why in stray_types(crate, kept):
+        if module is None:
+            problems.append(f"`{name}` is in KEPT of this script, and no other part uses it: take it off the list")
+        else:
+            problems.append(f"src/{module.rel}:{line}: `{name}` {why}: move it to {INTERFACE}/")
+
     for problem in problems:
         print(problem, file=sys.stderr)
     if problems:
         sys.exit(f"check_modules: {len(problems)} problem(s)")
-    print(f"check_modules: {len(graph)} files, no cycle, every helper in {BOTTOM}/")
+    print(f"check_modules: {len(graph)} files, no cycle, every helper in {BOTTOM}/, every shared type in {INTERFACE}/")
 
 
 if __name__ == "__main__":

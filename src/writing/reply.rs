@@ -14,7 +14,6 @@ use crate::helpers::blocking::{blocking_forbidden, with_waiter};
 use crate::helpers::constants;
 use crate::helpers::contain::contain;
 use crate::spin::wait_for_reply;
-use crate::{GkSqliteErrorEnum, GkSqliteRowRecord, GkSqliteRows, GkSqliteWriteOutcome};
 use adaptif_gatotkaca_utils::{
     GkOneshotPool, GkOneshotReceiver, GkOneshotSender, GkTreiberChannelError, GkTreiberPoolConfig,
     gk_blocking_forbidden, gk_oneshot,
@@ -37,11 +36,6 @@ const POOLED_REPLIES: usize = 64;
 // ============================================================================
 // Error Definition
 // ============================================================================
-
-/// Why a reply could not be obtained. A `#[repr(transparent)]` newtype over `u8`.
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GkReplyError(pub u8);
 
 impl GkReplyError {
     /// The sender was dropped without sending a value (for example the writer thread died).
@@ -100,9 +94,6 @@ fn wrap<T>((tx, rx): (GkOneshotSender<T, Waker>, GkOneshotReceiver<T, Waker>)) -
     (GkReplySender(Some(tx)), GkReplyReceiver(rx))
 }
 
-/// Sending half of a reply channel. Dropping it without calling `send` disconnects the receiver.
-pub struct GkReplySender<T>(Option<GkOneshotSender<T, Waker>>);
-
 impl<T> Drop for GkReplySender<T> {
     /// An unanswered sender wakes its receiver's task too, to say so.
     fn drop(&mut self) {
@@ -134,10 +125,6 @@ impl<T> GkReplySend<T> for GkReplySender<T> {
         }
     }
 }
-
-/// Receiving half of a reply channel. Consume it with `wait`/`wait_timeout`, `.await` it, or
-/// poll it with `try_take`.
-pub struct GkReplyReceiver<T>(GkOneshotReceiver<T, Waker>);
 
 // SAFETY: no method takes `&self`, so a shared reference to the receiver gives access to nothing.
 unsafe impl<T: Send> Sync for GkReplyReceiver<T> {}
@@ -215,10 +202,6 @@ impl<T> GkStackReply<T> {
         unsafe { *self.0.as_ptr() = Some(value) };
     }
 }
-
-/// Ends the process if dropped: held over a wait that must not unwind, because another thread may still write to the
-/// waiting frame. [`done`](Self::done) disarms it.
-pub(crate) struct GkNoUnwind;
 
 impl GkNoUnwind {
     pub(crate) fn done(self) {

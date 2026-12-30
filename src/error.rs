@@ -5,8 +5,6 @@
 use crate::contracts::*;
 use crate::helpers::constants;
 use crate::helpers::text::write_all;
-use crate::pragma_values::GkJournalMode;
-use crate::sqltext::GkCompactStr;
 use std::fmt;
 
 // ============================================================================
@@ -126,10 +124,6 @@ pub(crate) const WRITER_STATE_GONE: &str =
 pub(crate) const WRITER_CAUGHT_PANIC: &str = "SQLite writer caught a panic, and goes on";
 pub(crate) const COLUMN_NAME_NOT_UTF8: &str = "a column name is not UTF-8";
 
-/// The refusal of a parameter that is a pointer, for rusqlite's boxed error: with no size, boxing it allocates nothing.
-#[derive(Debug)]
-pub(crate) struct GkPointerParameter;
-
 impl fmt::Display for GkPointerParameter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(PARAMETER_IS_A_POINTER)
@@ -142,39 +136,6 @@ impl std::error::Error for GkPointerParameter {}
 // Error Definition
 // ============================================================================
 
-#[derive(Debug)]
-pub enum GkSqliteErrorEnum {
-    SqliteError(rusqlite::Error),
-    /// The writer has stopped. From a future, also: the call was lost to a panic the writer caught and survived.
-    WriterDead,
-    UseTransactionApi,
-    /// A wait for another's transaction or file lock lasted longer than `busy_timeout`. SQLite's own `SQLITE_BUSY` is
-    /// never handed to a caller: it is this.
-    Timeout,
-    NotAutocommit,
-    InvalidInput(&'static str),
-    /// Code that would have panicked, reported instead.
-    Panic(GkPanicError),
-    /// The transaction this thread opened was rolled back without its asking: it went unused for longer than
-    /// `idle_transaction_timeout`, when one is set. Send `ROLLBACK` (or `BEGIN`) to go on.
-    TransactionAborted,
-    /// SQLite would not set the journal mode the pragmas ask for (the writer's, or the readers' if they set one), and
-    /// kept another: `WAL` on an in-memory database, which has no file to keep a log beside, or on a filesystem
-    /// without shared memory. Its message says why, and what to do.
-    JournalModeRefused {
-        /// The mode SQLite kept, as it names it (`memory`, `delete`, ...).
-        kept: GkCompactStr,
-        /// The mode asked for.
-        requested: GkJournalMode,
-    },
-    /// The operating system would not start the writer thread (too many threads, no memory for its stack): the cause.
-    WriterSpawn(std::io::Error),
-    /// A read handed to a `GkDbAsyncRead` was dropped without being run: the pool was shut down, or refused it.
-    ReadNotRun,
-}
-
-pub type GkSqliteError = GkSqliteErrorEnum;
-
 impl<T> GkOptionalExtension<T> for Result<T, GkSqliteErrorEnum> {
     fn optional(self) -> Result<Option<T>, GkSqliteErrorEnum> {
         match self {
@@ -184,11 +145,6 @@ impl<T> GkOptionalExtension<T> for Result<T, GkSqliteErrorEnum> {
         }
     }
 }
-
-/// Where a panic was caught or avoided: one byte, no allocation. The panic's own message went to the panic hook.
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GkPanicError(u8);
 
 impl GkPanicError {
     /// A `transaction` closure panicked. Its writes were rolled back.

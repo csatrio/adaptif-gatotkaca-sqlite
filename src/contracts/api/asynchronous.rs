@@ -1,53 +1,97 @@
-//! The contracts of the asynchronous API: futures driven by `poll` alone, guards for them, and reads through a pool.
+//! The contracts of the async API, with its guards and futures.
 
 // ============================================================================
 // Import Definition
 // ============================================================================
 
-use super::GkParams;
-use crate::{
-    BlockingExecutor, GkRowFuture, GkRowsFuture, GkSqlText, GkSqliteErrorEnum, GkSqliteFuture,
+use crate::GkArc;
+use crate::async_api::GkFutureState;
+use crate::async_transaction::{GkAsyncSession, GkBeginState};
+use crate::contracts::{
+    GkCompactStr, GkDbAsyncRead, GkParams, GkSqlText, GkSqliteDb, GkSqliteErrorEnum,
     GkSqliteRowRecord, GkSqliteWriteOutcome,
 };
 use rusqlite::{Connection, Row, TransactionBehavior};
 use std::future::Future;
+use std::marker::PhantomData;
+
+// ============================================================================
+// Type Definition
+// ============================================================================
+
+/// Result of an `*_async` call: a plain `std::future::Future` driven by `std::task::Waker`, so any executor that
+/// polls it will do.
+///
+/// A read has already run, on the calling thread, when the method returns, so its future is complete. A write is
+/// on its way to the writer thread; dropping the future does not cancel it.
+#[must_use = "a write is sent already, but only its future says whether it worked: await it"]
+pub struct GkSqliteFuture<T> {
+    pub(crate) state: GkFutureState<T>,
+}
+
+/// An open transaction for async code: rusqlite's `Transaction`, with futures. Made by
+/// [`GkSqliteDb::transaction_async`]. `Send + 'static`: it may be held across `.await` and moved between threads.
+///
+/// Dropped without `commit` or `rollback`, it is rolled back (without waiting: see the module's documentation).
+#[must_use = "a transaction is rolled back when dropped: end it with commit or rollback"]
+pub struct GkAsyncTransaction {
+    pub(crate) session: GkAsyncSession,
+    /// Savepoints are numbered from it: 0.
+    pub(crate) depth: u32,
+    /// Committed or rolled back: nothing is left to do when dropped.
+    pub(crate) done: bool,
+}
+
+/// An open savepoint inside a [`GkAsyncTransaction`] (or another savepoint), as rusqlite's `Savepoint`, with futures.
+/// It borrows the guard it was made from until it ends.
+///
+/// Dropped without `commit`, it is rolled back to and released ahead of the transaction's next message.
+#[must_use = "a savepoint is rolled back when dropped: end it with commit"]
+pub struct GkAsyncSavepoint<'a> {
+    pub(crate) name: GkCompactStr,
+    pub(crate) session: &'a mut GkAsyncSession,
+    /// Its nesting: 1 for one opened in the transaction.
+    pub(crate) depth: u32,
+    /// Committed, or never opened: nothing is left to do when dropped.
+    pub(crate) done: bool,
+}
+
+/// The future of a guard's `query_row`: the first row, made into a value by the closure once the rows are back. It
+/// borrows nothing: it may be held across `.await`, and is `Send` when the closure is.
+#[must_use = "the query is sent already, but only its future gives its row: await it"]
+pub struct GkRowFuture<T, F> {
+    pub(crate) records: GkSqliteFuture<Vec<GkSqliteRowRecord>>,
+    /// Taken when the rows are back.
+    pub(crate) f: Option<F>,
+    /// What `f` makes; `fn() -> T` keeps `T` from deciding the future's auto traits.
+    pub(crate) out: PhantomData<fn() -> T>,
+}
+
+/// The future of a guard's `query_map`: every row, each made into a value by the closure once the rows are back.
+#[must_use = "the query is sent already, but only its future gives its rows: await it"]
+pub struct GkRowsFuture<T, F> {
+    pub(crate) records: GkSqliteFuture<Vec<GkSqliteRowRecord>>,
+    /// Taken when the rows are back.
+    pub(crate) f: Option<F>,
+    /// What `f` makes; `fn() -> T` keeps `T` from deciding the future's auto traits.
+    pub(crate) out: PhantomData<fn() -> T>,
+}
+
+/// The future of [`GkSqliteDb::transaction_async`]: the transaction, once the writer has begun it. The `BEGIN` is sent
+/// when it is first polled.
+///
+/// Dropping it before it is ready is safe: a transaction begun meanwhile is rolled back, and one not yet begun never
+/// is, so no session is left holding the writer.
+#[must_use = "futures do nothing unless polled; a dropped one begins no transaction"]
+pub struct GkBeginFuture {
+    pub(crate) state: GkBeginState,
+    /// `None` only with the state `Failed`: the database was not in a `GkArc` to hold.
+    pub(crate) db: Option<GkArc<GkSqliteDb>>,
+}
 
 // ============================================================================
 // Contract Definition
 // ============================================================================
-
-/// Where reads go to run: a thread pool, an async runtime's blocking pool, or both.
-///
-/// `spawn_read` takes `read` when it is called, not when its future is first polled, and runs it once on some thread,
-/// or drops it. The future gives what `read` returned, or `None` if it was not run (the read's future then ends with
-/// [`GkSqliteErrorEnum::ReadNotRun`]). Dropping the future does not take the
-/// read back. `read` catches its own panics.
-///
-/// Each thread that runs reads gets a read connection of each database it reads, kept until the thread exits or the
-/// database drops: long-lived threads keep them warm.
-///
-/// [`GkReadPool`](crate::GkReadPool) implements it. Another pool is one method, as tokio's blocking threads:
-///
-/// ```ignore
-/// struct GkTokioReads;
-///
-/// impl GkDbAsyncRead for GkTokioReads {
-///     fn spawn_read<R: Send + 'static>(
-///         &self,
-///         read: impl FnOnce() -> R + Send + 'static,
-///     ) -> impl Future<Output = Option<R>> + Send + 'static {
-///         let task = tokio::task::spawn_blocking(read);
-///         async move { task.await.ok() }
-///     }
-/// }
-/// ```
-pub trait GkDbAsyncRead {
-    /// Takes the read, to run it once on a thread of its choosing.
-    fn spawn_read<R: Send + 'static>(
-        &self,
-        read: impl FnOnce() -> R + Send + 'static,
-    ) -> impl Future<Output = Option<R>> + Send + 'static;
-}
 
 /// Statements and reads that give futures: a read runs now, on the calling thread; a write is sent to the writer.
 pub trait GkAsyncDatabase {
@@ -280,21 +324,4 @@ pub trait GkAsyncSavepointGuard: GkAsyncGuard {
 
     /// Undoes what was done since the savepoint, which stays open, as rusqlite's `rollback`.
     fn rollback(&mut self) -> GkSqliteFuture<()>;
-}
-
-/// A read pool over an executor of the application's.
-pub trait GkPooling: GkDbAsyncRead {
-    /// The executor the reads run on.
-    type Executor: BlockingExecutor;
-
-    /// Reads on `pool`. Give a clone or a reference to keep the executor the application's. Reads it takes run even if
-    /// it is shut down while they are queued, when the executor keeps that promise of `spawn_mandatory`. Reads handed
-    /// to a shut-down executor that does not run them end with
-    /// [`GkSqliteErrorEnum::ReadNotRun`]. How many threads read, and so how many
-    /// read connections each database gets, is the executor's own setting: threads that exit when idle close their
-    /// connections and open new ones when they come back.
-    fn with_pool(pool: Self::Executor) -> Self;
-
-    /// The executor the reads run on: to share it with other work, spawn on it, or ask whether it is shut down.
-    fn get_threadpool(&self) -> &Self::Executor;
 }

@@ -4,26 +4,15 @@
 
 use crate::contracts::*;
 use crate::error;
-use crate::error::GkSqliteErrorEnum;
 use crate::helpers::connection::is_known_pragma;
 use crate::helpers::constants;
 use crate::helpers::sqlscan::{valid_pragma_name, valid_pragma_text};
-use crate::helpers::text::GkDecimal;
-pub use crate::pragma_values::{
-    GkJournalMode, GkLockingMode, GkPragmaValue, GkSynchronous, GkTempStore,
-};
-use crate::sqltext::GkCompactStr;
 use rusqlite::Connection;
 use std::fmt;
 
 // ============================================================================
 // Error Definition
 // ============================================================================
-
-/// Why a pragma configuration was rejected. A `#[repr(transparent)]` code, no heap.
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GkPragmaError(u8);
 
 impl GkPragmaError {
     /// A pragma name in `extra` is empty, too long or not `[A-Za-z_][A-Za-z0-9_]*`.
@@ -90,35 +79,6 @@ const TYPED_NAMES: [&str; 11] = [
 enum GkPragmaArg<'a> {
     Int(i64),
     Text(&'a str),
-}
-
-/// A typed, validated set of connection pragmas. Every field is optional: `None` leaves SQLite's default untouched.
-///
-/// Default (`Default::default()`): same as [`GkSqlitePragmas::none`], nothing is set.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct GkSqlitePragmas {
-    /// Escape hatch for pragmas without a typed field; applied last, in order.
-    pub extra: Vec<(GkCompactStr, GkPragmaValue)>,
-    /// Page cache size in KiB, emitted as a negative `cache_size`. Valid: `1..=i32::MAX` (0 is rejected: it would mean 0 pages, not 0 KiB).
-    pub cache_size_kib: Option<i64>,
-    /// Memory-map size in bytes (`mmap_size`). Valid: `>= 0`, 0 disables mmap.
-    pub mmap_size: Option<i64>,
-    /// `wal_autocheckpoint` in pages. Valid: `0..=i32::MAX`, 0 disables the automatic checkpoint.
-    pub wal_autocheckpoint: Option<i64>,
-    /// `journal_size_limit` in bytes. Valid: `>= -1`, -1 means no limit.
-    pub journal_size_limit: Option<i64>,
-    /// `journal_mode`.
-    pub journal_mode: Option<GkJournalMode>,
-    /// `synchronous`.
-    pub synchronous: Option<GkSynchronous>,
-    /// `temp_store`.
-    pub temp_store: Option<GkTempStore>,
-    /// `locking_mode`.
-    pub locking_mode: Option<GkLockingMode>,
-    /// `foreign_keys` enforcement.
-    pub foreign_keys: Option<bool>,
-    /// `query_only`: refuse writes on this connection.
-    pub query_only: Option<bool>,
 }
 
 impl GkSqlitePragmas {

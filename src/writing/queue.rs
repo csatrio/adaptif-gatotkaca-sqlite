@@ -56,16 +56,15 @@
 // Import Definition
 // ============================================================================
 
-use crate::SqliteFastU64Map;
 use crate::contracts::*;
 use crate::error;
 use crate::helpers::channel::{send_end_marker, send_slot};
 use crate::helpers::constants;
 use crate::helpers::refcount::intrusive_refcount;
-use crate::helpers::text::{GkDecimal, write_all};
+use crate::helpers::text::write_all;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use adaptif_gatotkaca_utils::{
-    GkReceiver, GkSender, GkTreiberChannel, GkTreiberChannelConfig, GkTreiberChannelError,
+    GkSender, GkTreiberChannel, GkTreiberChannelConfig, GkTreiberChannelError,
 };
 use std::{
     any::TypeId,
@@ -80,22 +79,11 @@ use std::{
 // Constants
 // ============================================================================
 
-/// Default queue capacity, today's `writer_queue_size`.
-pub const DEFAULT_WRITER_QUEUE_CAPACITY: usize = 1024;
-
-/// Most nodes one producing thread may own (the capacity is clamped to this).
-pub const TREIBER_MAX_SLAB_NODES: usize = 65_536;
-
 static QUEUE_ID: AtomicU64 = AtomicU64::new(1);
 
 // ============================================================================
 // Error Definition
 // ============================================================================
-
-/// Why a queue call failed.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GkQueueError(u8);
 
 impl GkQueueError {
     /// The receiver is gone.
@@ -175,14 +163,6 @@ impl From<GkTreiberChannelError> for GkQueueError {
 // Configuration Definition
 // ============================================================================
 
-/// Writer queue configuration.
-#[derive(Clone, Debug)]
-pub struct GkWriterQueueConfig {
-    /// The nodes of each producing thread's slab, which grows by as many for a burst (clamped to
-    /// `1..=`[`TREIBER_MAX_SLAB_NODES`]). 0 is rejected with [`GkQueueError::INVALID_CONFIG`].
-    pub capacity: usize,
-}
-
 impl Default for GkWriterQueueConfig {
     fn default() -> Self {
         Self {
@@ -209,7 +189,7 @@ impl GkQueueConfiguration for GkWriterQueueConfig {
 // ============================================================================
 
 /// State shared by the ends of one queue and its thread-local senders. Never touched per message.
-struct GkQueueShared {
+pub(crate) struct GkQueueShared {
     id: u64,
     /// Messages sent and not yet [`taken`](GkWriterRx::taken) by the consumer.
     queued: AtomicUsize,
@@ -225,22 +205,6 @@ intrusive_refcount!(GkQueueShared);
 // ============================================================================
 // Producing End State Definition
 // ============================================================================
-
-/// The producing end of a writer queue, held as `GkArc<GkWriterTx<T>>`: `Clone + Send + Sync`, usable from any
-/// thread. Dropping the last handle closes the queue.
-pub struct GkWriterTx<T: 'static> {
-    /// Sends the end marker (`None`) when the handle drops. Until then it is the sender of threads that have none of
-    /// their own any more, one at a time: whoever set `late` (see [`GkLateSender`]).
-    closer: UnsafeCell<GkSender<Option<T>>>,
-    channel: GkTreiberChannel<Option<T>>,
-    shared: GkArc<GkQueueShared>,
-    /// [`send_end_marker`], picked where `T: Send` is known. Neither this struct nor its `GkIntrinsicRefCounted` may
-    /// ask for `T: Send`: the compiler then overflows on a message type that holds a handle to its own queue.
-    close: fn(&mut GkSender<Option<T>>),
-    refs: GkCount,
-    /// A thread is sending through `closer`.
-    late: AtomicBool,
-}
 
 intrusive_refcount!(impl[T: 'static] GkWriterTx<T>);
 
@@ -593,14 +557,6 @@ impl<T: Send + 'static> fmt::Debug for GkWriterTx<T> {
 // ============================================================================
 // Receiving End Definition
 // ============================================================================
-
-/// The single receiving end of a writer queue. `Send`, not `Sync`; dropping it closes the queue.
-pub struct GkWriterRx<T: Send + 'static> {
-    receiver: GkReceiver<Option<T>>,
-    shared: GkArc<GkQueueShared>,
-    /// The end marker arrived: every [`GkWriterTx`] is gone.
-    ended: bool,
-}
 
 impl<T: Send + 'static> GkQueueReceiver<T> for GkWriterRx<T> {
     #[inline]

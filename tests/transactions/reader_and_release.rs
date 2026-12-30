@@ -8,7 +8,7 @@ use crate::fixtures::block_on;
 use crate::fixtures::ints;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqlitePragmas, pragma::GkJournalMode, rusqlite,
+    GkJournalMode, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqlitePragmas, rusqlite,
 };
 use rusqlite::Connection;
 use std::{

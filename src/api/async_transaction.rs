@@ -18,21 +18,10 @@
 // ============================================================================
 
 use crate::async_api::statement_args;
-use crate::caller::GkCallerId;
 use crate::contracts::*;
 use crate::error;
 use crate::helpers::constants;
-use crate::{
-    GkCompactStr, GkPanicError, GkParams, GkSavepointAction, GkSqlText, GkSqliteDb, GkSqliteFuture,
-    GkSqliteRowRecord, GkSqliteWriteOutcome,
-    error::GkSqliteErrorEnum,
-    helpers::text::GkDecimal,
-    reply::GkReplyReceiver,
-    sync_api::inserted_rowid,
-    writer::{
-        GkBeginTicket, GkInternalMsg, GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand,
-    },
-};
+use crate::sync_api::inserted_rowid;
 use adaptif_gatotkaca_arc::GkArc;
 use adaptif_gatotkaca_utils::gk_allow_blocking;
 use rusqlite::{Row, TransactionBehavior};
@@ -48,7 +37,7 @@ use std::{
 // ============================================================================
 
 /// What a guard and the savepoints in it share: the session, and what dropped savepoints left to undo.
-struct GkAsyncSession {
+pub(crate) struct GkAsyncSession {
     /// Savepoints whose guards were dropped unended, innermost first: undone ahead of the session's next message.
     unwind: Vec<GkCompactStr>,
     db: GkArc<GkSqliteDb>,
@@ -260,19 +249,6 @@ macro_rules! async_guard {
 // Transaction Definition
 // ============================================================================
 
-/// An open transaction for async code: rusqlite's `Transaction`, with futures. Made by
-/// [`GkSqliteDb::transaction_async`]. `Send + 'static`: it may be held across `.await` and moved between threads.
-///
-/// Dropped without `commit` or `rollback`, it is rolled back (without waiting: see the module's documentation).
-#[must_use = "a transaction is rolled back when dropped: end it with commit or rollback"]
-pub struct GkAsyncTransaction {
-    session: GkAsyncSession,
-    /// Savepoints are numbered from it: 0.
-    depth: u32,
-    /// Committed or rolled back: nothing is left to do when dropped.
-    done: bool,
-}
-
 impl GkAsyncTransaction {
     fn session(&mut self) -> &mut GkAsyncSession {
         &mut self.session
@@ -326,20 +302,6 @@ impl Drop for GkAsyncTransaction {
 // ============================================================================
 // Savepoint Definition
 // ============================================================================
-
-/// An open savepoint inside a [`GkAsyncTransaction`] (or another savepoint), as rusqlite's `Savepoint`, with futures.
-/// It borrows the guard it was made from until it ends.
-///
-/// Dropped without `commit`, it is rolled back to and released ahead of the transaction's next message.
-#[must_use = "a savepoint is rolled back when dropped: end it with commit"]
-pub struct GkAsyncSavepoint<'a> {
-    name: GkCompactStr,
-    session: &'a mut GkAsyncSession,
-    /// Its nesting: 1 for one opened in the transaction.
-    depth: u32,
-    /// Committed, or never opened: nothing is left to do when dropped.
-    done: bool,
-}
 
 impl<'a> GkAsyncSavepoint<'a> {
     /// Opens savepoint `name` in `session`. The guard exists from the start, so a future dropped before the answer
@@ -432,27 +394,6 @@ impl Drop for GkAsyncSavepoint<'_> {
 // Row Futures Definition
 // ============================================================================
 
-/// The future of a guard's `query_row`: the first row, made into a value by the closure once the rows are back. It
-/// borrows nothing: it may be held across `.await`, and is `Send` when the closure is.
-#[must_use = "the query is sent already, but only its future gives its row: await it"]
-pub struct GkRowFuture<T, F> {
-    records: GkSqliteFuture<Vec<GkSqliteRowRecord>>,
-    /// Taken when the rows are back.
-    f: Option<F>,
-    /// What `f` makes; `fn() -> T` keeps `T` from deciding the future's auto traits.
-    out: PhantomData<fn() -> T>,
-}
-
-/// The future of a guard's `query_map`: every row, each made into a value by the closure once the rows are back.
-#[must_use = "the query is sent already, but only its future gives its rows: await it"]
-pub struct GkRowsFuture<T, F> {
-    records: GkSqliteFuture<Vec<GkSqliteRowRecord>>,
-    /// Taken when the rows are back.
-    f: Option<F>,
-    /// What `f` makes; `fn() -> T` keeps `T` from deciding the future's auto traits.
-    out: PhantomData<fn() -> T>,
-}
-
 // Neither pins the closure: it is moved out of its `Option` before it is called.
 impl<T, F> Unpin for GkRowFuture<T, F> {}
 impl<T, F> Unpin for GkRowsFuture<T, F> {}
@@ -511,7 +452,7 @@ impl<T, F> std::fmt::Debug for GkRowsFuture<T, F> {
 // Begin Definition
 // ============================================================================
 
-enum GkBeginState {
+pub(crate) enum GkBeginState {
     /// Not polled yet: nothing is sent until it is, so a future made early holds nothing up.
     Unsent(TransactionBehavior),
     /// Sent to the writer; the ticket settles who ends the session if this future is dropped first.
@@ -523,18 +464,6 @@ enum GkBeginState {
     Failed(Option<GkSqliteErrorEnum>),
     /// Answered.
     Done,
-}
-
-/// The future of [`GkSqliteDb::transaction_async`]: the transaction, once the writer has begun it. The `BEGIN` is sent
-/// when it is first polled.
-///
-/// Dropping it before it is ready is safe: a transaction begun meanwhile is rolled back, and one not yet begun never
-/// is, so no session is left holding the writer.
-#[must_use = "futures do nothing unless polled; a dropped one begins no transaction"]
-pub struct GkBeginFuture {
-    state: GkBeginState,
-    /// `None` only with the state `Failed`: the database was not in a `GkArc` to hold.
-    db: Option<GkArc<GkSqliteDb>>,
 }
 
 impl Unpin for GkBeginFuture {}

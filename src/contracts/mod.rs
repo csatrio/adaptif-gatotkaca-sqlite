@@ -1,5 +1,6 @@
-//! The contracts of the crate: every function and method that crosses its boundary is a method of a trait here, and is
-//! reached through it. The types are in the other modules, and only carry data; what they can do is said here.
+//! The contracts of the crate: every type and every trait it shares. A function or method that crosses the crate's
+//! boundary is a method of a trait here, and is reached through it; the types carry the data. Each is at the crate's root
+//! too, and has no other path.
 //!
 //! Bring them into scope together:
 //!
@@ -24,63 +25,18 @@
 
 #![deny(missing_docs)]
 
-mod asynchronous;
-mod connection;
-mod database;
+mod api;
 mod errors;
-mod features;
-mod maps;
+mod helpers;
 mod reading;
 mod settings;
-mod statements;
-mod transactions;
-mod values;
-mod writer;
+mod sql;
+mod writing;
 
-pub use asynchronous::{
-    GkAsyncDatabase, GkAsyncGuard, GkAsyncSavepointGuard, GkAsyncStatements,
-    GkAsyncTransactionGuard, GkAsyncTransactions, GkDbAsyncRead, GkPooledReads, GkPooling,
-};
-pub use connection::{
-    GkConnectionAccess, GkConnectionSettings, GkConnectionState, GkPragmaStatements,
-};
-pub use database::GkDatabase;
-pub use errors::{GkErrorCode, GkOptionalExtension};
-#[cfg(feature = "backup")]
-pub use features::GkBackups;
-#[cfg(feature = "blob")]
-pub use features::GkBlobs;
-#[cfg(feature = "collation")]
-pub use features::GkCollations;
-#[cfg(feature = "load_extension")]
-pub use features::GkExtensions;
-#[cfg(feature = "hooks")]
-pub use features::GkHooks;
-#[cfg(feature = "limits")]
-pub use features::GkLimits;
-#[cfg(feature = "preupdate_hook")]
-pub use features::GkPreupdateHook;
-#[cfg(feature = "serialize")]
-pub use features::GkSerialization;
-#[cfg(feature = "functions")]
-pub use features::GkSqlFunctions;
-#[cfg(feature = "trace")]
-pub use features::GkTracing;
-#[cfg(feature = "window")]
-pub use features::GkWindowFunctions;
-pub use maps::GkU64Map;
-pub use reading::GkReaders;
-pub use settings::{
-    GkBudget, GkConfiguration, GkConfigurationBuilder, GkConnectionCallback, GkConnectionInit,
-    GkPragmaKeyword, GkPragmaSet, GkThreadSettings,
-};
-pub use statements::{GkDatabaseStatements, GkStatements};
-pub use transactions::{GkGuard, GkSavepointGuard, GkSessions, GkTransactionGuard, GkTransactions};
-pub use values::{
-    GkColumns, GkFromToSql, GkIntoParams, GkParam, GkParamList, GkParams, GkSharedSql,
-    GkSqlClassification, GkSqlSource,
-};
-pub use writer::{
-    GkCaller, GkCommitCounter, GkQueueConfiguration, GkQueueReceiver, GkQueueSender,
-    GkReplyReceive, GkReplySend, GkWriterBody, GkWriterControl, GkWriterHandle,
-};
+pub use api::*;
+pub use errors::*;
+pub use helpers::*;
+pub use reading::*;
+pub use settings::*;
+pub use sql::*;
+pub use writing::*;

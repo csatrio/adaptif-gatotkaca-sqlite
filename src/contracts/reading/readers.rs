@@ -1,11 +1,31 @@
-//! The contract of the thread-local readers.
+//! Reading on the calling thread's own connection.
 
 // ============================================================================
 // Import Definition
 // ============================================================================
 
-use crate::GkSqliteErrorEnum;
+use crate::GkArc;
+use crate::contracts::{GkConnectionOptions, GkSqliteErrorEnum};
+use crate::reader::GkSlotRegistry;
+use crate::setup::GkSetupList;
 use rusqlite::{Connection, Params, Row};
+
+// ============================================================================
+// Type Definition
+// ============================================================================
+
+/// The read connections of the calling thread, one for each database it reads. It has no value: its functions are those
+/// of [`GkReaders`].
+pub struct GkSqliteReader;
+
+/// The database a reader or slot is for.
+pub(crate) struct GkReaderTarget<'a> {
+    pub(crate) path: &'a str,
+    pub(crate) options: &'a GkConnectionOptions,
+    pub(crate) setup: &'a GkSetupList,
+    pub(crate) registry: &'a GkArc<GkSlotRegistry>,
+    pub(crate) id: u64,
+}
 
 // ============================================================================
 // Contract Definition

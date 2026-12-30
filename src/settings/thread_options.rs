@@ -5,29 +5,12 @@
 use crate::contracts::*;
 use crate::error;
 use crate::helpers::constants;
-use crate::helpers::text::GkDecimal;
 use std::io;
 use std::thread;
 
 // ============================================================================
 // Thread Options Definition
 // ============================================================================
-
-/// How a thread of the crate is created: name and stack size. The writer has index 0.
-///
-/// ```
-/// use adaptif_gatotkaca_sqlite::{contracts::*, thread_options::GkThreadOptions};
-/// let options = GkThreadOptions::default()
-///     .named("my-writer")
-///     .stack_size(512 * 1024);
-/// let handle = options.spawn_thread(3, || {}).unwrap();
-/// handle.join().unwrap();
-/// ```
-#[derive(Clone, Debug)]
-pub struct GkThreadOptions {
-    prefix: String,
-    stack_size: Option<usize>,
-}
 
 impl Default for GkThreadOptions {
     /// Threads named `worker-{index}` and the platform's default stack size.

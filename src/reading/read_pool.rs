@@ -32,22 +32,6 @@ impl<P: GkDbAsyncRead> GkDbAsyncRead for &P {
 // Pool Definition
 // ============================================================================
 
-/// The ready-made [`GkDbAsyncRead`], over any [`BlockingExecutor`] (`adaptif-gatotkaca-threadpool-interface`'s trait of
-/// a blocking pool). The application brings the executor, which it may use for other work too:
-/// `adaptif-gatotkaca-threadpool`'s `GkThreadPool`, or an adapter over another engine such as tokio's
-/// `spawn_blocking`. This crate builds no threads for it.
-///
-/// [`spawn_read`](GkDbAsyncRead::spawn_read) never waits for a read to run: the read is handed to the executor, and the
-/// caller awaits its future. Reads are spawned mandatory: an executor that can, runs them even when it shuts down
-/// before they start.
-///
-/// The pool does not hold the databases: a read holds its own. Who shuts the executor down is the executor's own rule.
-/// Dropping the pool drops the executor it holds, and does no more: the interface has no call to shut one down or to
-/// wait for it.
-pub struct GkReadPool<E: BlockingExecutor> {
-    pool: E,
-}
-
 impl<E: BlockingExecutor + 'static> GkPooling for GkReadPool<E> {
     type Executor = E;
 

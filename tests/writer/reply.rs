@@ -3,7 +3,6 @@
 // ============================================================================
 
 use adaptif_gatotkaca_sqlite::contracts::*;
-use adaptif_gatotkaca_sqlite::reply::*;
 
 use std::{
     future::Future,

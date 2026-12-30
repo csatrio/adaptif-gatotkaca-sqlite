@@ -6,8 +6,8 @@ use crate::fixtures::int;
 use crate::fixtures::open_with;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkJournalMode, GkMemoryBudget, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqlitePragmas,
-    pragma::GkPragmaValue, rusqlite,
+    GkJournalMode, GkMemoryBudget, GkPragmaValue, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
+    GkSqlitePragmas, rusqlite,
 };
 use std::{
     thread,

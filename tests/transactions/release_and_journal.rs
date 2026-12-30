@@ -3,7 +3,7 @@
 
 use crate::fixtures::open_with;
 use adaptif_gatotkaca_sqlite::contracts::*;
-use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqlitePragmas, pragma::GkJournalMode, rusqlite};
+use adaptif_gatotkaca_sqlite::{GkJournalMode, GkSqliteConfig, GkSqlitePragmas, rusqlite};
 use rusqlite::Connection;
 use std::{
     sync::atomic::{AtomicBool, Ordering},

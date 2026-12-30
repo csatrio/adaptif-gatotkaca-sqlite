@@ -12,4 +12,4 @@ pub(crate) mod refcount;
 pub(crate) mod sql;
 pub(crate) mod sqlscan;
 pub(crate) mod text;
-pub mod u64map;
+pub(crate) mod u64map;

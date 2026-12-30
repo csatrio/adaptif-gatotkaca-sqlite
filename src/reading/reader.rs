@@ -2,16 +2,11 @@
 // Import Definition
 // ============================================================================
 
-use crate::SqliteFastU64Map;
-use crate::config::{GkConnectionOptions, GkMemoryBudget};
 use crate::contracts::*;
-use crate::counter::GkSqliteParams;
 use crate::error;
-use crate::error::{GkPanicError, GkSqliteErrorEnum};
 use crate::helpers::constants;
 use crate::helpers::refcount::intrusive_refcount;
 use crate::helpers::{connection::keep_from_writing, path::read_only_uri};
-use crate::setup::GkSetupList;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::{Connection, OpenFlags, Params, Row, Rows};
 use std::{
@@ -365,15 +360,6 @@ thread_local! {
     static SWEPT: Cell<u64> = const { Cell::new(0) };
 }
 
-/// The database a reader or slot is for.
-pub(crate) struct GkReaderTarget<'a> {
-    pub(crate) path: &'a str,
-    pub(crate) options: &'a GkConnectionOptions,
-    pub(crate) setup: &'a GkSetupList,
-    pub(crate) registry: &'a GkArc<GkSlotRegistry>,
-    pub(crate) id: u64,
-}
-
 /// Runs `f` on this thread's slot of database `id`, made and linked first if there is none; `created` says so. `None`:
 /// the thread is exiting, or a read callback of this database holds the slot.
 pub(crate) fn with_slot<R>(
@@ -536,8 +522,6 @@ fn new_slot(registry: &GkArc<GkSlotRegistry>) -> GkSlotHandle {
 // ============================================================================
 // Thread-Local Readers
 // ============================================================================
-
-pub struct GkSqliteReader;
 
 impl GkSqliteReader {
     /// Runs `f` on this thread's reader of `target`, opened at its first use, after applying the registrations it has

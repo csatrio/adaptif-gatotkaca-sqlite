@@ -8,15 +8,15 @@
 
 - Every function and method of the public API is a method of a trait in the new `contracts` module. Add `use adaptif_gatotkaca_sqlite::contracts::*;` where you call them: names and arguments are the same. What differs beyond the import:
   - Free functions became methods: `gk_params_from_iter(iter)` is `iter.into_gk_params()`, `queue::writer_queue(&config)` is `config.writer_queue()`, `reply::reply_channel()` is `GkReplySender::channel()`, `query_row(&conn, ..)` and `query_map(&conn, ..)` are `GkSqliteReader::query_row(&conn, ..)` and `::query_map`, and those of `router` are methods of `str` (`sql.is_readonly_statement(&conn)`, `sql.is_explicit_transaction_sql()`, ...).
-  - `GkParam`, `GkParams`, `GkDbAsyncRead` and `GkOptionalExtension` moved to `contracts`; their paths at the crate's root still work.
+  - `GkParam`, `GkParams`, `GkDbAsyncRead` and `GkOptionalExtension` moved to `contracts`; their names at the crate's root still work.
   - Methods that were `const fn` (`GkSqlitePragmas::with_*`, `GkMemoryBudget::new`, the errors' `code` and `message`, the pragma keywords' `as_str`) can no longer be called in a constant: a trait cannot have them. Build those values with their public fields.
   - `GkReadPool::with_pool` takes an executor that is `'static`, which reading through it needed already.
   - `queue::sweep_thread_senders` and `setup::GkConnectionSetup` are no longer public: only the crate had a use for them.
-- A few types have another module path; at the crate's root they are where they were. `GkCallerId` is in `caller` (was `writer`), `GkSqliteRows`, `GkSqliteRowRecord` and `GkColumnNames` in `rows` (was `writer`), `STATEMENT_CACHE_CAPACITY` in `config` (was `writer`), and `GkCompactStr` in `sqltext` (was `counter`).
+- Every public type and trait is in `contracts`, and at the crate's root; there is no other path. The modules `async_api`, `caller`, `config`, `counter`, `error`, `pragma`, `queue`, `read_pool`, `reader`, `reply`, `router`, `rows`, `setup`, `sqltext`, `thread_options`, `u64map` and `writer` are private now: write `adaptif_gatotkaca_sqlite::GkPragmaError`, not `adaptif_gatotkaca_sqlite::pragma::GkPragmaError`. A name used from the root (`GkSqliteDb`, `GkSqliteConfig`, ...) stays as it was.
 - `GkReplyError` has `code()`, as the other errors do.
 
 ### Changed
-- The sources are in `src/`, in a folder for each part. Every public path is the same (`adaptif_gatotkaca_sqlite::writer`, `::config`, ...). The target of a log record is the module's real path, which now has the folder in it (`adaptif_gatotkaca_sqlite::writing::writer`): filter by the crate's name, not by a module's.
+- The sources are in `src/`, in a folder for each part. The target of a log record is the module's real path, which now has the folder in it (`adaptif_gatotkaca_sqlite::writing::writer`): filter by the crate's name, not by a module's.
 
 ### Fixed
 - If the writer's state were ever missing when the writer thread takes it back, the thread panicked and died. It stops without a panic, and callers are told `WriterDead`.

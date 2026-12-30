@@ -9,23 +9,16 @@
 // Import Definition
 // ============================================================================
 
-use crate::contracts::*;
+use crate::contracts::{FastU64Map, GkBuildU64Hasher, GkU64Hasher, GkU64Map};
 use std::{
     collections::{HashMap, hash_map},
-    hash::{BuildHasherDefault, Hasher},
+    hash::Hasher,
     ops::{Deref, DerefMut},
 };
 
 // ============================================================================
 // Hasher Definition
 // ============================================================================
-
-/// A hasher whose hash of a `u64` is the `u64` itself.
-///
-/// Only `u64` keys are meant: other writes are folded in byte by byte (FNV-1a), so a stray key type still hashes, only
-/// not for free.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct GkU64Hasher(u64);
 
 impl Hasher for GkU64Hasher {
     #[inline(always)]
@@ -47,28 +40,9 @@ impl Hasher for GkU64Hasher {
     }
 }
 
-/// Builds a [`GkU64Hasher`].
-pub type GkBuildU64Hasher = BuildHasherDefault<GkU64Hasher>;
-
 // ============================================================================
 // Fast u64 Map Definition
 // ============================================================================
-
-/// A `HashMap<u64, V>` that uses each key as its own hash. Derefs to the inner [`HashMap`].
-///
-/// ```
-/// use adaptif_gatotkaca_sqlite::FastU64Map;
-/// use adaptif_gatotkaca_sqlite::contracts::*;
-///
-/// let mut map = FastU64Map::with_capacity(16);
-/// map.insert(7, "seven");
-/// assert_eq!(map.get(&7), Some(&"seven"));
-/// ```
-#[derive(Debug, Clone)]
-pub struct FastU64Map<V>(HashMap<u64, V, GkBuildU64Hasher>);
-
-/// Alias of [`FastU64Map`] for maps keyed by SQLite row ids.
-pub type SqliteFastU64Map<V> = FastU64Map<V>;
 
 impl<V> Default for FastU64Map<V> {
     /// An empty map, as [`FastU64Map::new`].

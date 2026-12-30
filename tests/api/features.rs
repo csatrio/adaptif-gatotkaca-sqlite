@@ -8,9 +8,9 @@ use crate::fixtures::open_with;
 use crate::fixtures::shared;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkConnectionRole, GkPanicError, GkSpinOptions, GkSqliteConfig, GkSqliteDb,
-    GkSqliteErrorEnum, GkSqliteMsg, GkSqlitePragmas, GkSqliteValue, GkThreadOptions,
-    pragma::GkSynchronous, rusqlite, writer::CTL_SHUTDOWN,
+    CTL_SHUTDOWN, GkArc, GkConnectionRole, GkPanicError, GkSpinOptions, GkSqliteConfig, GkSqliteDb,
+    GkSqliteErrorEnum, GkSqliteMsg, GkSqlitePragmas, GkSqliteValue, GkSynchronous, GkThreadOptions,
+    rusqlite,
 };
 use std::{
     future::Future,
@@ -55,10 +55,8 @@ fn builder_rejects_invalid_config() {
             .is_err()
     );
     // BRANCH: bad pragma extra name
-    let bad = GkSqlitePragmas::writer_default().with_extra(
-        "bad name;",
-        adaptif_gatotkaca_sqlite::pragma::GkPragmaValue::Int(1),
-    );
+    let bad = GkSqlitePragmas::writer_default()
+        .with_extra("bad name;", adaptif_gatotkaca_sqlite::GkPragmaValue::Int(1));
     assert!(
         GkSqliteConfig::builder()
             .writer_pragmas(bad)
@@ -67,7 +65,7 @@ fn builder_rejects_invalid_config() {
     );
     // BRANCH: a writer that locks out the readers, or refuses writes
     let exclusive = GkSqlitePragmas::writer_default()
-        .with_locking_mode(adaptif_gatotkaca_sqlite::pragma::GkLockingMode::Exclusive);
+        .with_locking_mode(adaptif_gatotkaca_sqlite::GkLockingMode::Exclusive);
     let read_only = GkSqlitePragmas::writer_default().with_query_only(true);
     for pragmas in [exclusive, read_only] {
         assert!(matches!(
@@ -77,7 +75,7 @@ fn builder_rejects_invalid_config() {
     }
     // BRANCH: a reader that locks out the writer
     let exclusive_reader = GkSqlitePragmas::reader_default()
-        .with_locking_mode(adaptif_gatotkaca_sqlite::pragma::GkLockingMode::Exclusive);
+        .with_locking_mode(adaptif_gatotkaca_sqlite::GkLockingMode::Exclusive);
     assert!(matches!(
         GkSqliteConfig::builder()
             .reader_pragmas(exclusive_reader)
@@ -1772,7 +1770,7 @@ fn the_async_api_never_blocks_a_task_that_forbids_it() {
 
 #[test]
 fn a_blocking_reply_wait_refuses_to_block_a_task_that_forbids_it() {
-    let (reply, answer) = adaptif_gatotkaca_sqlite::reply::GkReplySender::<u8>::channel();
+    let (reply, answer) = adaptif_gatotkaca_sqlite::GkReplySender::<u8>::channel();
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
             answer.wait()
@@ -1780,7 +1778,7 @@ fn a_blocking_reply_wait_refuses_to_block_a_task_that_forbids_it() {
     }));
     assert!(panicked.is_err(), "the wait would have blocked the task");
     // A value already there is taken without waiting.
-    let (reply_b, answer_b) = adaptif_gatotkaca_sqlite::reply::GkReplySender::<u8>::channel();
+    let (reply_b, answer_b) = adaptif_gatotkaca_sqlite::GkReplySender::<u8>::channel();
     reply_b.send(7);
     let got = block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
         answer_b.wait()

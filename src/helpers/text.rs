@@ -13,7 +13,10 @@
 // Import Definition
 // ============================================================================
 
-use crate::helpers::constants;
+use crate::{
+    contracts::{DECIMAL_LEN, GkDecimal},
+    helpers::constants,
+};
 use std::{
     fmt::{self, Write},
     str::Utf8Error,
@@ -42,9 +45,6 @@ pub(crate) fn utf8(bytes: &[u8]) -> Result<&str, Utf8Error> {
 // Decimal Definition
 // ============================================================================
 
-/// The longest text of a 64-bit integer: `u64::MAX`, or `i64::MIN` with its sign.
-const DECIMAL_LEN: usize = 20;
-
 /// `00`, `01`, .. `99`: two digits are written per division.
 const DIGIT_PAIRS: [[u8; 2]; 100] = {
     let mut pairs = [[0; 2]; 100];
@@ -55,13 +55,6 @@ const DIGIT_PAIRS: [[u8; 2]; 100] = {
     }
     pairs
 };
-
-/// An integer in decimal, on the stack: `["_gk_sp_", GkDecimal::from(depth).as_str()].concat()`.
-pub(crate) struct GkDecimal {
-    /// The text is at the end, from `start`.
-    digits: [u8; DECIMAL_LEN],
-    start: u8,
-}
 
 impl GkDecimal {
     #[inline]

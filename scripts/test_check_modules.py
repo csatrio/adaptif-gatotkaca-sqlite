@@ -13,8 +13,8 @@ SCRIPT = Path(__file__).resolve().parent / "check_modules.py"
 CLEAN = {
     "lib.rs": "mod part;\nmod helpers;\nmod contracts;\npub use part::{a, b};\npub use contracts::*;\npub use std::fmt::Debug;\n",
     "part/mod.rs": "pub mod a;\npub mod b;\n",
-    "part/a.rs": "use crate::b::B;\npub struct A(B);\n",
-    "part/b.rs": "use crate::helpers::text::join;\npub struct B;\nfn of(b: &B) { join(b.0) }\n",
+    "part/a.rs": "use crate::b::B;\nstruct A(B);\n",
+    "part/b.rs": "use crate::helpers::text::join;\nstruct B;\nfn of(b: &B) { join(b.0) }\n",
     "helpers/mod.rs": "pub mod text;\npub mod scan;\n",
     "helpers/text.rs": "pub fn join(text: &str) {}\n",
     "helpers/scan.rs": "use crate::helpers::text::join;\npub fn scan(text: &str) { join(text) }\n",
@@ -42,13 +42,13 @@ class Check(unittest.TestCase):
         self.check()
 
     def test_a_cycle_is_found_through_a_re_export(self):
-        self.check("import cycle (2 files", "part/b.rs:1 imports `A`", part__b="use crate::a::A;\npub struct B(A);\n")
+        self.check("import cycle (2 files", "part/b.rs:1 imports `A`", part__b="use crate::a::A;\nstruct B(A);\n")
 
     def test_a_cycle_is_found_through_a_path_with_no_use(self):
-        self.check("import cycle (2 files", part__b="pub struct B;\nimpl B { fn f() { crate::a::A::new(); } }\n")
+        self.check("import cycle (2 files", part__b="struct B;\nimpl B { fn f() { crate::a::A::new(); } }\n")
 
     def test_a_cycle_is_found_through_a_glob(self):
-        self.check("import cycle (2 files", part__b="use super::a::*;\npub struct B(A);\n")
+        self.check("import cycle (2 files", part__b="use super::a::*;\nstruct B(A);\n")
 
     def test_a_cycle_inside_the_helpers_is_found(self):
         self.check(
@@ -57,6 +57,38 @@ class Check(unittest.TestCase):
 
     def test_helpers_import_nothing_of_the_rest(self):
         self.check("helpers/ imports the rest", helpers__text="use crate::a::A;\npub fn join(a: &A) {}\n")
+
+    def test_helpers_take_only_their_own_types_from_the_contracts(self):
+        types = {"contracts__mod": "mod helpers;\nmod sql;\npub use helpers::*;\npub use sql::*;\n"}
+        types |= {"contracts__helpers": "pub(crate) struct Digits;\n", "contracts__sql": "pub struct Row;\n"}
+        self.check(helpers__text="use crate::contracts::Digits;\npub fn join(d: Digits) {}\n", **types)
+        self.check(
+            "helpers/ imports the rest", helpers__text="use crate::contracts::Row;\npub fn join(r: Row) {}\n", **types
+        )
+
+    def test_a_function_over_a_helpers_type_is_still_a_helper(self):
+        self.check(
+            "`digits` is a helper",
+            contracts__mod="mod helpers;\npub use helpers::*;\n",
+            contracts__helpers="pub(crate) struct Digits;\n",
+            part__a="use crate::b::B;\nuse crate::Digits;\nstruct A(B);\nfn digits(d: Digits) {}\n",
+        )
+
+    def test_contracts_may_use_a_macro_of_the_helpers(self):
+        self.check(
+            helpers__text="macro_rules! holder { () => {} }\npub(crate) use holder;\npub fn join(text: &str) {}\n",
+            contracts__mod="use crate::helpers::text::holder;\nholder!(pub struct Hook);\n",
+        )
+
+    def test_a_public_type_elsewhere_is_found(self):
+        self.check("part/b.rs:1: `B` is public: move it", part__b="pub struct B;\n")
+        self.check("part/b.rs:2: `Hook` is public", part__b="struct B;\nholder!(pub struct Hook: Fn());\n")
+
+    def test_a_type_another_part_uses_is_found(self):
+        self.check("part/b.rs:2: `B` is used by other too", other="use crate::b::B;\nfn of(b: B) {}\n")
+
+    def test_an_associated_type_is_no_type_of_the_file(self):
+        self.check(part__b="struct B;\nimpl Iterator for B {\n    type Item = u8;\n}\n")
 
     def test_contracts_do_not_import_helpers(self):
         self.check(
@@ -68,24 +100,24 @@ class Check(unittest.TestCase):
         self.check(
             "`outer` is a helper",
             "`inner` is a helper",
-            part__a='use crate::b::B;\npub struct A(B);\nconst N: &\'static str = "";\n'
+            part__a='use crate::b::B;\nstruct A(B);\nconst N: &\'static str = "";\n'
             "fn inner(text: &str) -> &str { N }\nfn outer(a: &str) { inner(a); }\n",
         )
 
     def test_a_function_with_a_type_or_state_of_its_file_is_no_helper(self):
         self.check(
-            part__a="use crate::b::B;\npub struct A(B);\nthread_local! {\n    static SEEN: u8 = 0;\n}\n"
+            part__a="use crate::b::B;\nstruct A(B);\nthread_local! {\n    static SEEN: u8 = 0;\n}\n"
             "fn typed(a: &A) {}\nfn stateful() { SEEN.get(); }\n"
         )
 
     def test_tests_comments_and_strings_do_not_count(self):
         self.check(
-            part__b='//! crate::a::A\npub struct B;\nconst S: &str = "crate::a::A";\n'
+            part__b='//! crate::a::A\nstruct B;\nconst S: &str = "crate::a::A";\n'
             "#[cfg(test)]\nmod tests {\n    use crate::a::A;\n    fn helper() {}\n}\n"
         )
 
     def test_a_path_it_cannot_resolve_is_an_error(self):
-        self.check("cannot tell where `crate::nowhere::X` leads", part__b="use crate::nowhere::X;\npub struct B(X);\n")
+        self.check("cannot tell where `crate::nowhere::X` leads", part__b="use crate::nowhere::X;\nstruct B(X);\n")
 
 
 if __name__ == "__main__":

@@ -10,8 +10,9 @@ of them are here, and here only, so that every other part may use them and none 
 - **Every helper is here.** A free function that uses no type and no state of the crate, only other helpers, constants,
   the standard library or another crate, is a helper, private to one file or not. Write it here from the start.
 - **A helper imports nothing of the crate but helpers.** No `use crate::error`, `crate::writer`, `crate::GkSqliteValue`:
-  those files use helpers, and the two would import each other. The one exception is `crate::contracts`, for a public
-  helper type that keeps a contract (`u64map.rs`); the contracts name nothing in here in turn.
+  those files use helpers, and the two would import each other. The one exception is the helpers' own
+  types, which are in `contracts/helpers/` (`GkDecimal`, `FastU64Map`): import them by name, not with a glob. The contracts use
+  nothing of here but the macros.
 - **No cycle in here either**: `sql.rs` uses `sqlscan.rs`, so `sqlscan.rs` does not use `sql.rs`.
 - `scripts/check_modules.py` checks all three, in `just check`. Don't work around it by naming a type that is not
   needed, or by copying a helper. Run it with `--graph` to see who imports whom.
@@ -44,7 +45,7 @@ cargo feature has that feature's `#[cfg]`.
 | `refcount.rs` | `intrusive_refcount!`, which makes a struct count its own owners |
 | `sql.rs` | SQL statements put together, and the keys registrations are listed under |
 | `sqlscan.rs` | reading SQL text: blanks, words, names, whole-word search (SIMD); quoting; what may stand in a pragma |
-| `text.rs` | building text without `format!` and `write!`; UTF-8 checks |
+| `text.rs` | building text without `format!` and `write!` (its `GkDecimal` is declared in `contracts/helpers/decimal.rs`); UTF-8 checks |
 | `u64map.rs` | `FastU64Map`, the identity-hashed map of the thread-local registries |
 
 `text.rs` and `sqlscan.rs` are on the read and write paths: measure before changing how they work or their thresholds.

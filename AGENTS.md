@@ -67,7 +67,7 @@ What that asks of a change:
 # Precedence
 
 A request from the user in the conversation wins over this file. Where it asks for something this file forbids, do what
-was asked and say which rule was set aside. This file wins over any skill. `src/`, `src/helpers/` and `tests/` have an
+was asked and say which rule was set aside. This file wins over any skill. `src/`, `src/contracts/`, `src/helpers/` and `tests/` have an
 `AGENTS.md` of their own, which adds that folder's rules and wins for work inside it; the capital letters above are the exception: no
 nested file and no skill changes them.
 
@@ -102,7 +102,7 @@ ambiguity changes the implementation.
   dev-dependency carries a comment saying what std cannot do.
 - `docs/`: see "Documents".
 - `scripts/`: `standalone-check.sh` (below), `format_hook.sh`, behind `just format-file`, and `check_modules.py`, which
-  finds import cycles and helpers outside `src/helpers/` (`just check-modules`, part of `just check`; it needs `python3`).
+  finds import cycles, helpers outside `src/helpers/` and shared types outside `src/contracts/` (`just check-modules`, part of `just check`; it needs `python3`).
 - `temporary_planning/`: work plans, untracked by git.
 
 ## Gate and commands

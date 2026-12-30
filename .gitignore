@@ -5,3 +5,4 @@
 skills
 # Work plans: local only, never tracked (AGENTS.md, "Plans")
 /temporary_planning/
+__pycache__/

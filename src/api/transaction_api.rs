@@ -16,13 +16,7 @@ use crate::helpers::{
     blocking::refuse_if_blocking_forbidden,
     sql::{begin_sql, savepoint_sql},
 };
-use crate::{
-    GkCompactStr, GkParams, GkSqliteDb, GkSqliteRowRecord, GkSqliteWriteOutcome,
-    error::GkSqliteErrorEnum,
-    helpers::text::GkDecimal,
-    reply::{GkNoUnwind, GkStackReply},
-    writer::{GkSqliteMsg, GkTransactionBody},
-};
+use crate::reply::GkStackReply;
 use adaptif_gatotkaca_utils::gk_allow_blocking;
 use rusqlite::{DropBehavior, Row, TransactionBehavior};
 use std::marker::PhantomData;
@@ -168,19 +162,6 @@ impl GkSqliteDb {
 // Transaction Definition
 // ============================================================================
 
-/// An open transaction, as rusqlite's `Transaction`. Made by [`GkSqliteDb::unchecked_transaction`] or
-/// [`GkSqliteDb::transaction_with_behavior`]; rolled back when dropped, unless its drop behavior says otherwise.
-pub struct GkTransaction<'db> {
-    db: &'db GkSqliteDb,
-    /// Its nesting, always 0: savepoints in it are numbered from 1.
-    depth: u32,
-    drop_behavior: DropBehavior,
-    /// Committed or rolled back: nothing is left to do when dropped.
-    done: bool,
-    /// The transaction is its thread's: the guard stays on it.
-    _thread: PhantomData<*const ()>,
-}
-
 impl GkTransaction<'_> {
     /// Ends the transaction by the guard's drop behavior; `finish` and a drop do the same.
     fn end(&mut self, _finishing: bool) -> Result<(), GkSqliteErrorEnum> {
@@ -241,22 +222,6 @@ impl Drop for GkTransaction<'_> {
 // ============================================================================
 // Savepoint Definition
 // ============================================================================
-
-/// An open savepoint, as rusqlite's `Savepoint`: inside a transaction guard, or on its own as a transaction of its own.
-/// Rolled back and released when dropped, unless its drop behavior says otherwise.
-pub struct GkSavepoint<'a> {
-    name: GkCompactStr,
-    db: &'a GkSqliteDb,
-    /// Its nesting: 1 for one opened in a transaction or on its own.
-    depth: u32,
-    drop_behavior: DropBehavior,
-    /// Committed: nothing is left to do when dropped.
-    done: bool,
-    /// Opened with no transaction around it: it holds one, begun `IMMEDIATE`, which ends with it.
-    outer: bool,
-    /// The savepoint is its thread's: the guard stays on it.
-    _thread: PhantomData<*const ()>,
-}
 
 impl<'a> GkSavepoint<'a> {
     /// `nested`: asked of a guard, not of the database.

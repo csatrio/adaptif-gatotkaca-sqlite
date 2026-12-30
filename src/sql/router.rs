@@ -4,12 +4,8 @@
 
 use crate::contracts::*;
 use crate::helpers::constants;
-use crate::{
-    error::GkSqliteErrorEnum,
-    helpers::sqlscan::{
-        calls_function, explains_a_pragma, skip_blank, split_name, split_word, sql_words,
-    },
-    sqltext::GkCompactStr,
+use crate::helpers::sqlscan::{
+    calls_function, explains_a_pragma, skip_blank, split_name, split_word, sql_words,
 };
 use foldhash::fast::RandomState;
 use rusqlite::{Batch, Connection, fallible_iterator::FallibleIterator};
@@ -140,20 +136,6 @@ fn head(sql: &str) -> (GkKeyword, &str) {
         _ => GkKeyword::Other,
     };
     (keyword, rest)
-}
-
-/// A statement that opens, closes or marks a transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GkTxnVerb {
-    Begin,
-    /// `COMMIT` or `END`.
-    Commit,
-    /// `ROLLBACK` of the whole transaction.
-    Rollback,
-    /// `ROLLBACK TO` a savepoint, which leaves the transaction open.
-    RollbackTo,
-    Savepoint,
-    Release,
 }
 
 /// The transaction verb of a statement that starts with `keyword`, `rest` following it.

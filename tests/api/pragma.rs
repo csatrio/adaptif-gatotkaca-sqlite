@@ -3,9 +3,8 @@
 // ============================================================================
 
 use adaptif_gatotkaca_sqlite::GkCompactStr;
+use adaptif_gatotkaca_sqlite::GkSqliteErrorEnum;
 use adaptif_gatotkaca_sqlite::contracts::*;
-use adaptif_gatotkaca_sqlite::error::GkSqliteErrorEnum;
-use adaptif_gatotkaca_sqlite::pragma::*;
 use adaptif_gatotkaca_sqlite::rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
 

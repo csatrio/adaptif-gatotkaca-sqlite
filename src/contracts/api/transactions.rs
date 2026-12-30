@@ -1,12 +1,48 @@
-//! The contracts of transactions, their guards, and sessions.
+//! The contracts of transactions and savepoints, with their guards.
 
 // ============================================================================
 // Import Definition
 // ============================================================================
 
-use super::{GkParams, GkStatements};
-use crate::{GkSavepointAction, GkSqliteErrorEnum, GkSqliteRowRecord, GkSqliteWriteOutcome};
+use crate::contracts::{
+    GkCompactStr, GkParams, GkSavepointAction, GkSqliteDb, GkSqliteErrorEnum, GkSqliteRowRecord,
+    GkSqliteWriteOutcome, GkStatements,
+};
 use rusqlite::{DropBehavior, Row, TransactionBehavior};
+use std::marker::PhantomData;
+
+// ============================================================================
+// Type Definition
+// ============================================================================
+
+/// An open transaction, as rusqlite's `Transaction`. Made by [`GkSqliteDb::unchecked_transaction`] or
+/// [`GkSqliteDb::transaction_with_behavior`]; rolled back when dropped, unless its drop behavior says otherwise.
+pub struct GkTransaction<'db> {
+    pub(crate) db: &'db GkSqliteDb,
+    /// Its nesting, always 0: savepoints in it are numbered from 1.
+    pub(crate) depth: u32,
+    pub(crate) drop_behavior: DropBehavior,
+    /// Committed or rolled back: nothing is left to do when dropped.
+    pub(crate) done: bool,
+    /// The transaction is its thread's: the guard stays on it.
+    pub(crate) _thread: PhantomData<*const ()>,
+}
+
+/// An open savepoint, as rusqlite's `Savepoint`: inside a transaction guard, or on its own as a transaction of its own.
+/// Rolled back and released when dropped, unless its drop behavior says otherwise.
+pub struct GkSavepoint<'a> {
+    pub(crate) name: GkCompactStr,
+    pub(crate) db: &'a GkSqliteDb,
+    /// Its nesting: 1 for one opened in a transaction or on its own.
+    pub(crate) depth: u32,
+    pub(crate) drop_behavior: DropBehavior,
+    /// Committed: nothing is left to do when dropped.
+    pub(crate) done: bool,
+    /// Opened with no transaction around it: it holds one, begun `IMMEDIATE`, which ends with it.
+    pub(crate) outer: bool,
+    /// The savepoint is its thread's: the guard stays on it.
+    pub(crate) _thread: PhantomData<*const ()>,
+}
 
 // ============================================================================
 // Contract Definition

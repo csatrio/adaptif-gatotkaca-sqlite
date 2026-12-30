@@ -1,14 +1,31 @@
-//! The contracts of what a statement is given: its text and its parameters.
+//! The parameters of a statement.
 
 // ============================================================================
 // Import Definition
 // ============================================================================
 
-use crate::{
-    GkArc, GkCompactStr, GkParamsFromIter, GkSqliteErrorEnum, GkSqliteParams, GkSqliteValue,
-    Intrusive,
-};
-use rusqlite::{Connection, types::ToSql};
+use crate::contracts::{GkCompactStr, GkSqliteValue};
+
+// ============================================================================
+// Type Definition
+// ============================================================================
+
+/// Parameter storage for a statement.
+///
+/// Positional by default; [`named`](Self::named) (or [`gk_named_params!`](crate::gk_named_params)) binds by name.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GkSqliteParams(
+    pub Vec<GkSqliteValue>,
+    /// For named parameters, the name of each value. Empty for positional ones.
+    pub(crate) Box<[GkCompactStr]>,
+);
+
+/// Binds anything rusqlite's `ToSql` covers, through [`GkSqliteValue::from_to_sql`](crate::GkFromToSql::from_to_sql): `(GkToSql(id), "name")`.
+#[derive(Debug, Clone, Copy)]
+pub struct GkToSql<T>(pub T);
+
+/// Positional parameters from an iterator, as rusqlite's `params_from_iter`.
+pub struct GkParamsFromIter<I>(pub(crate) I);
 
 // ============================================================================
 // Contract Definition
@@ -38,37 +55,6 @@ where
 {
     /// The items, as the parameters of a statement.
     fn into_gk_params(self) -> GkParamsFromIter<Self>;
-}
-
-/// What the crate can tell of a statement: where it runs, and whether it writes.
-pub trait GkSqlClassification {
-    /// Returns true if the statement is transaction control: `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT` or
-    /// `RELEASE`. It runs on the writer.
-    fn is_explicit_transaction_sql(&self) -> bool;
-
-    /// Returns true if the statement is a PRAGMA that belongs to the writer connection: one that sets or does
-    /// something, or reads a setting of the writer.
-    fn is_state_modifying_pragma(&self) -> bool;
-
-    /// The answer [`is_readonly_statement`](Self::is_readonly_statement) gave on this thread, if it was asked before.
-    fn cached_readonly(&self) -> Option<bool>;
-
-    /// Whether the statement only reads, as SQLite says when it prepares it on `conn`. The answer is remembered for
-    /// the thread.
-    fn is_readonly_statement(&self, conn: &Connection) -> Result<bool, GkSqliteErrorEnum>;
-
-    /// Whether every statement of a batch only reads. `false` too, without a look at it, for a batch that mentions
-    /// `PRAGMA`, `ATTACH`, `DETACH` or `VACUUM`, or calls `last_insert_rowid()`, `changes()` or `total_changes()`.
-    fn is_readonly_batch(&self, conn: &Connection) -> Result<bool, GkSqliteErrorEnum>;
-}
-
-/// A value from anything rusqlite can bind.
-pub trait GkFromToSql: Sized {
-    /// A parameter from anything rusqlite can bind, such as the types its `chrono`, `uuid` or `serde_json` features
-    /// add, or a type of your own. The value is bound to an in-memory connection of the calling thread and read back,
-    /// which costs a statement: a type with a [`GkParam`] implementation converts without it. A pointer
-    /// (rusqlite's `pointer` and `array` features) is an error.
-    fn from_to_sql(value: &impl ToSql) -> rusqlite::Result<Self>;
 }
 
 /// Building the parameters of a statement.
@@ -101,28 +87,4 @@ pub trait GkParamList: Sized {
     fn try_positional<const N: usize>(
         values: [rusqlite::Result<GkSqliteValue>; N],
     ) -> rusqlite::Result<Self>;
-}
-
-/// Making the column names of a result set.
-pub trait GkColumns: Intrusive + Sized {
-    /// Shares `names` between the rows of one result set.
-    fn new(names: Box<[GkCompactStr]>) -> GkArc<Self>;
-}
-
-/// Making SQL text that is shared.
-pub trait GkSharedSql: Intrusive + Sized {
-    /// Puts `text` in shared storage.
-    fn new(text: impl Into<Box<str>>) -> GkArc<Self>;
-}
-
-/// SQL text, from a borrowed one and as one.
-pub trait GkSqlSource: Sized {
-    /// Copies a borrowed `&str`.
-    fn from_copy(sql: &str) -> Self;
-
-    /// Copies a borrowed `&str` into shared storage, for SQL that will be cloned many times.
-    fn shared(sql: &str) -> Self;
-
-    /// The text.
-    fn as_str(&self) -> &str;
 }

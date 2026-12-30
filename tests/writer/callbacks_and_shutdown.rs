@@ -4,7 +4,7 @@
 use crate::fixtures::open;
 use crate::fixtures::shared;
 use adaptif_gatotkaca_sqlite::contracts::*;
-use adaptif_gatotkaca_sqlite::{GkSqliteDb, GkSqliteErrorEnum, GkSqliteMsg, writer::CTL_SHUTDOWN};
+use adaptif_gatotkaca_sqlite::{CTL_SHUTDOWN, GkSqliteDb, GkSqliteErrorEnum, GkSqliteMsg};
 use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,

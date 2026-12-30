@@ -66,7 +66,7 @@ pub(crate) fn replay_sql(columns: &[String]) -> String {
 /// implementation for each encoding, so that one registered for another encoding replaces nothing.
 #[cfg(feature = "functions")]
 pub(crate) fn function_key(name: &str, n_arg: std::ffi::c_int, encoding: &str) -> String {
-    let n_arg = crate::helpers::text::GkDecimal::from(n_arg);
+    let n_arg = crate::contracts::GkDecimal::from(n_arg);
     let parts = [constants::SLASH, n_arg.as_str(), constants::SLASH, encoding];
     let mut key = String::with_capacity(
         constants::KEY_FUNCTION_PREFIX.len()

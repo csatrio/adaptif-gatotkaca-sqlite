@@ -1,21 +1,21 @@
-//! The contracts of errors.
+//! Errors that are a number, and the contract they keep.
 
 // ============================================================================
-// Import Definition
+// Type Definition
 // ============================================================================
 
-use crate::GkSqliteErrorEnum;
+/// Where a panic was caught or avoided: one byte, no allocation. The panic's own message went to the panic hook.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GkPanicError(pub(crate) u8);
+
+/// The refusal of a parameter that is a pointer, for rusqlite's boxed error: with no size, boxing it allocates nothing.
+#[derive(Debug)]
+pub(crate) struct GkPointerParameter;
 
 // ============================================================================
 // Contract Definition
 // ============================================================================
-
-/// `optional()` on a result of this crate, as rusqlite's `OptionalExtension` gives on one of its own: no row becomes
-/// `Ok(None)`.
-pub trait GkOptionalExtension<T> {
-    /// `Ok(None)` for no row; every other error stays.
-    fn optional(self) -> Result<Option<T>, GkSqliteErrorEnum>;
-}
 
 /// An error that is a number, with a fixed message.
 pub trait GkErrorCode {

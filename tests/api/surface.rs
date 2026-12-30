@@ -86,8 +86,7 @@ fn the_parameter_and_optional_helpers_resolve() {
     );
     let missing: Result<(), GkSqliteErrorEnum> = Err(rusqlite::Error::QueryReturnedNoRows.into());
     assert!(missing.optional().is_ok_and(|row| row.is_none()));
-    let invalid: GkSqliteErrorEnum =
-        adaptif_gatotkaca_sqlite::pragma::GkPragmaError::INVALID_NAME.into();
+    let invalid: GkSqliteErrorEnum = adaptif_gatotkaca_sqlite::GkPragmaError::INVALID_NAME.into();
     assert!(matches!(invalid, GkSqliteErrorEnum::InvalidInput(_)));
 }
 
@@ -191,12 +190,11 @@ fn async_guards_and_pooled_reads_resolve_and_are_send() {
 fn every_type_keeps_its_contracts() {
     use adaptif_gatotkaca_sqlite::{
         GkAsyncSavepoint, GkAsyncTransaction, GkCallerId, GkColumnNames, GkConnectionHook,
-        GkConnectionOptions, GkMemoryBudget, GkPanicError, GkReadPool, GkSavepoint, GkSqlString,
-        GkSqlText, GkSqliteCommitCounter, GkSqliteConfigBuilder, GkSqlitePragmas,
-        GkSqliteWriterHandle, GkThreadOptions, GkTransaction, GkTransactionBody, contracts,
-        pragma::{GkJournalMode, GkLockingMode, GkPragmaError, GkSynchronous, GkTempStore},
-        queue::{GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx},
-        reply::{GkReplyError, GkReplyReceiver, GkReplySender},
+        GkConnectionOptions, GkJournalMode, GkLockingMode, GkMemoryBudget, GkPanicError,
+        GkPragmaError, GkQueueError, GkReadPool, GkReplyError, GkReplyReceiver, GkReplySender,
+        GkSavepoint, GkSqlString, GkSqlText, GkSqliteCommitCounter, GkSqliteConfigBuilder,
+        GkSqlitePragmas, GkSqliteWriterHandle, GkSynchronous, GkTempStore, GkThreadOptions,
+        GkTransaction, GkTransactionBody, GkWriterQueueConfig, GkWriterRx, GkWriterTx, contracts,
     };
 
     fn database<T>()

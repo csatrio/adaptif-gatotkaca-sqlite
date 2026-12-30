@@ -4,7 +4,7 @@
 
 use adaptif_gatotkaca_sqlite::GkArc;
 use adaptif_gatotkaca_sqlite::contracts::*;
-use adaptif_gatotkaca_sqlite::queue::{GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx};
+use adaptif_gatotkaca_sqlite::{GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx};
 use std::{
     cell::RefCell,
     sync::{
@@ -621,8 +621,8 @@ fn bench_messages_per_second() {
 
 mod late_sends {
     use adaptif_gatotkaca_sqlite::contracts::*;
-    use adaptif_gatotkaca_sqlite::queue::{GkWriterQueueConfig, GkWriterTx};
     use adaptif_gatotkaca_sqlite::{GkArc, GkSqliteConfig, GkSqliteDb};
+    use adaptif_gatotkaca_sqlite::{GkWriterQueueConfig, GkWriterTx};
     use std::{
         cell::RefCell,
         sync::atomic::{AtomicBool, Ordering},

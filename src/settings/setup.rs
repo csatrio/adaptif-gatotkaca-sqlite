@@ -16,12 +16,10 @@
 // Import Definition
 // ============================================================================
 
-use crate::GkConnectionRole;
+use crate::contracts::*;
 use crate::error;
 use crate::helpers::contain::contain;
-use crate::helpers::erased::erased_closure;
 use crate::helpers::refcount::intrusive_refcount;
-use crate::sqltext::GkCompactStr;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::Connection;
 use std::{
@@ -33,11 +31,6 @@ use std::{
 // ============================================================================
 // Registration Definition
 // ============================================================================
-
-erased_closure!(
-    /// One registration, applied to every connection it is for. `new` returns it shared.
-    pub(crate) struct GkConnectionSetup: Fn(conn: &mut Connection, role: GkConnectionRole) -> rusqlite::Result<()>
-);
 
 /// One registration for the readers, and the ones made before it.
 struct GkSetupNode {

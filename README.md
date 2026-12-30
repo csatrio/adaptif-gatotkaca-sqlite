@@ -110,7 +110,7 @@ fn main() -> Result<(), GkSqliteErrorEnum> {
 
 ### Contracts
 
-The types (`GkSqliteDb`, `GkTransaction`, `GkSqliteConfig`, ...) carry data; what they can do is said by the traits of `adaptif_gatotkaca_sqlite::contracts`, one for each subject. Without the trait in scope the compiler does not find the method, and names the trait to import. Take a trait instead of a type, and the code runs on whatever keeps it: this one on a database, a transaction or a savepoint.
+The types (`GkSqliteDb`, `GkTransaction`, `GkSqliteConfig`, ...) and the traits that say what they can do are in `adaptif_gatotkaca_sqlite::contracts`, one trait for each subject. The crate's root has every one of them too, and there is no other path. Without the trait in scope the compiler does not find the method, and names the trait to import. Take a trait instead of a type, and the code runs on whatever keeps it: this one on a database, a transaction or a savepoint.
 
 ```rust
 fn add_user(to: &impl GkStatements, name: &str) -> Result<i64, GkSqliteErrorEnum> {
@@ -324,8 +324,8 @@ What differs:
 
 ```rust
 use adaptif_gatotkaca_sqlite::{
-    GkSpinOptions, GkSqliteConfig, GkSqliteDb, GkSqlitePragmas, GkThreadOptions,
-    pragma::GkSynchronous,
+    GkSpinOptions, GkSqliteConfig, GkSqliteDb, GkSqlitePragmas, GkSynchronous,
+    GkThreadOptions,
 };
 use std::time::Duration;
 

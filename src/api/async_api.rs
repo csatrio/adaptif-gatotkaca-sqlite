@@ -8,15 +8,7 @@
 use crate::contracts::*;
 use crate::error;
 use crate::helpers::constants;
-use crate::{
-    GkPanicError, GkParams, GkSqlText, GkSqliteDb, GkSqliteRowRecord, GkSqliteRows,
-    GkSqliteWriteOutcome,
-    error::GkSqliteErrorEnum,
-    helpers::contain::contain,
-    reader,
-    reply::GkReplyReceiver,
-    writer::{GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, records_from_conn},
-};
+use crate::{helpers::contain::contain, reader, writer::records_from_conn};
 use rusqlite::{Connection, Row};
 use std::{
     future::Future,
@@ -42,7 +34,7 @@ pub(crate) use statement_args;
 // Future Definition
 // ============================================================================
 
-enum GkFutureState<T> {
+pub(crate) enum GkFutureState<T> {
     /// Finished when the method returned: a read, or a call that failed before it reached the writer. `None` once
     /// the result has been handed out.
     Ready(Option<Result<T, GkSqliteErrorEnum>>),
@@ -58,16 +50,6 @@ enum GkFutureState<T> {
         GkReplyReceiver<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>,
         fn(GkSqliteWriteOutcome) -> Result<T, GkSqliteErrorEnum>,
     ),
-}
-
-/// Result of an `*_async` call: a plain `std::future::Future` driven by `std::task::Waker`, so any executor that
-/// polls it will do.
-///
-/// A read has already run, on the calling thread, when the method returns, so its future is complete. A write is
-/// on its way to the writer thread; dropping the future does not cancel it.
-#[must_use = "a write is sent already, but only its future says whether it worked: await it"]
-pub struct GkSqliteFuture<T> {
-    state: GkFutureState<T>,
 }
 
 impl<T> Unpin for GkSqliteFuture<T> {}

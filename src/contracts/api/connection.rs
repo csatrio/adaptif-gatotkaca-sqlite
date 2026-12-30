@@ -4,7 +4,7 @@
 // Import Definition
 // ============================================================================
 
-use super::GkParam;
+use crate::contracts::GkParam;
 use crate::{GkConnectionRole, GkMemoryBudget, GkSqliteErrorEnum};
 use rusqlite::{Connection, InterruptHandle, Row, config::DbConfig};
 use std::time::Duration;

@@ -6,8 +6,8 @@ use crate::fixtures::ints;
 use crate::fixtures::open_in;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkCallerId, GkSqlText, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqliteMsg,
-    GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome, reply::GkReplySender, rusqlite,
+    GkArc, GkCallerId, GkReplySender, GkSqlText, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
+    GkSqliteMsg, GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome, rusqlite,
 };
 use std::{
     cell::RefCell,

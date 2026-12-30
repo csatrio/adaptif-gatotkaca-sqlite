@@ -2,7 +2,6 @@
 // Import Definition
 // ============================================================================
 
-use crate::caller::GkCallerId;
 use crate::contracts::*;
 use crate::error;
 use crate::helpers::connection::{breaks_a_deferred_key, changes_since, rolls_back};
@@ -10,27 +9,19 @@ use crate::helpers::constants;
 use crate::helpers::refcount::intrusive_refcount;
 use crate::helpers::sql::{begin_sql, savepoint_sql};
 use crate::reader::{GkSlotRegistry, GkThreadSlot};
-use crate::reply::{GkPooledReply, GkReplyReceiver, GkReplySender, reply_channel};
-use crate::rows::{GkColumnNames, GkSqliteRowRecord, GkSqliteRows};
+use crate::reply::{GkPooledReply, reply_channel};
 use crate::setup::GkSetupList;
 use crate::{
-    config::{GkConnectionOptions, GkSpinOptions},
-    counter::{GkSqliteCommitCounter, GkSqliteParams, GkSqliteWriteOutcome},
-    error::{GkPanicError, GkSqliteErrorEnum},
     helpers::contain::contain,
-    helpers::erased::erased_closure,
     helpers::sqlscan::skip_blank,
-    queue::{GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx, writer_queue},
+    queue::writer_queue,
     router::{
-        GkTxnVerb, batch_may_control_transactions, batch_may_create_private_schema,
-        batch_needs_a_look, changes_by_text, creates_private_schema, is_deferred_begin,
-        is_explicit_transaction_sql, may_change_journal_mode, may_defer_foreign_keys,
-        may_set_busy_timeout, needs_autocommit, reads_writer_setting, runs_outside_a_transaction,
-        savepoint_named, transaction_verb,
+        batch_may_control_transactions, batch_may_create_private_schema, batch_needs_a_look,
+        changes_by_text, creates_private_schema, is_deferred_begin, is_explicit_transaction_sql,
+        may_change_journal_mode, may_defer_foreign_keys, may_set_busy_timeout, needs_autocommit,
+        reads_writer_setting, runs_outside_a_transaction, savepoint_named, transaction_verb,
     },
     spin::{WRITER_WINDOW, wait_awake},
-    sqltext::{GkCompactStr, GkSqlText},
-    thread_options::GkThreadOptions,
 };
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use adaptif_gatotkaca_utils::{Backoff, gk_allow_blocking};
@@ -43,7 +34,7 @@ use std::{
     collections::VecDeque,
     ptr::NonNull,
     sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
-    thread::{JoinHandle, Thread},
+    thread::Thread,
     time::{Duration, Instant},
 };
 
@@ -51,17 +42,7 @@ use std::{
 // Control Constants Definition
 // ============================================================================
 
-pub const CTL_COMMIT: u32 = 1;
-pub const CTL_SET_AUTOCOMMIT: u32 = 2;
-pub const CTL_SET_BATCH: u32 = 3;
-pub const CTL_CHECKPOINT: u32 = 4;
-pub const CTL_SHUTDOWN: u32 = 5;
-/// Turns batching on (`arg` 1) or off (0): see `GkSqliteConfig::autobatch`.
-pub const CTL_SET_AUTOBATCH: u32 = 6;
-/// A command only the crate sends: its fields are private, so it cannot be built outside the crate.
-pub struct GkInternalMsg(GkInternal);
-
-enum GkInternal {
+pub(crate) enum GkInternal {
     /// Unlinks the slots of threads that exited (see `GkSlotRegistry`), and forgets those threads. Sent by a thread
     /// that finds some while the writer sleeps.
     Prune,
@@ -126,17 +107,6 @@ impl GkInternalMsg {
     }
 }
 
-/// Settles a session begun for a future that may be dropped before it is answered. Whichever side moves first decides:
-/// the writer, once the session has started, marks it so; the future, when dropped, marks it abandoned. A session
-/// started and then abandoned is the future's to end; one abandoned before it started is never begun, or is rolled
-/// back by the writer at once.
-pub(crate) struct GkBeginTicket {
-    /// The session's id, once started.
-    id: AtomicU64,
-    refs: GkCount,
-    state: AtomicU8,
-}
-
 intrusive_refcount!(GkBeginTicket);
 
 const TICKET_WAITING: u8 = 0;
@@ -183,11 +153,6 @@ impl GkBeginTicket {
 // Message & Command Definitions
 // ============================================================================
 
-erased_closure!(
-    /// A write transaction body run on the writer thread.
-    pub struct GkTransactionBody: FnOnce(conn: &mut Connection) -> Result<(), GkSqliteErrorEnum>
-);
-
 // The holder's own methods, which are the crate's, under the names of the contract.
 impl GkWriterBody for GkTransactionBody {
     fn new<F>(f: F) -> Self
@@ -224,9 +189,6 @@ enum GkHolder {
     /// The thread that sent `BEGIN` or `SAVEPOINT`.
     Caller(GkCallerId),
 }
-
-/// Where the writer answers with the commit counter.
-type GkCounterReply = GkReplySender<Result<u64, GkSqliteErrorEnum>>;
 
 /// Work from one caller that may have to wait for a transaction to end.
 enum GkJob {
@@ -329,113 +291,6 @@ fn discard(body: GkTransactionBody) {
 /// Non-autocommit mode: a batch open this long is committed even though more writes are queued.
 const MAX_BATCH_AGE: Duration = Duration::from_millis(5);
 
-#[derive(Debug, Clone)]
-pub enum GkSqliteWriteCommand {
-    /// Single parameterized execution
-    Execute {
-        sql: GkSqlText,
-        params: GkSqliteParams,
-    },
-    /// Raw batch execution
-    ExecuteBatch { sql: GkSqlText },
-    /// Multi-statement batch transaction
-    TransactionStatements {
-        statements: Vec<(GkSqlText, GkSqliteParams)>,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub enum GkSqliteReadCommand {
-    QueryRow {
-        sql: GkSqlText,
-        params: GkSqliteParams,
-    },
-    QueryAll {
-        sql: GkSqlText,
-        params: GkSqliteParams,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GkSavepointAction {
-    Savepoint(GkCompactStr),
-    RollbackTo(GkCompactStr),
-    Release(GkCompactStr),
-}
-
-pub enum GkSqliteMsg {
-    /// Zero-allocation structured write task
-    Write {
-        caller: GkCallerId,
-        cmd: GkSqliteWriteCommand,
-        reply: GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>,
-    },
-    /// A statement that returns rows and has to run on the writer
-    ReadFallback {
-        caller: GkCallerId,
-        cmd: GkSqliteReadCommand,
-        reply: GkReplySender<Result<GkSqliteRows, GkSqliteErrorEnum>>,
-    },
-    /// Programmatic transaction closure.
-    /// STRICT REQUIREMENT: Closures MUST NOT perform external network/disk I/O
-    /// or acquire synchronization locks, preventing worker thread stalls.
-    TransactionClosure {
-        caller: GkCallerId,
-        closure: GkTransactionBody,
-        reply: GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>,
-    },
-    /// Session transaction begin (leases writer thread for async transactions)
-    BeginSession {
-        caller: GkCallerId,
-        /// `IMMEDIATE` for `begin_session`.
-        behavior: TransactionBehavior,
-        reply: GkCounterReply,
-    },
-    /// Session write command execution
-    SessionExecute {
-        session_id: u64,
-        cmd: GkSqliteWriteCommand,
-        reply: GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>,
-    },
-    /// Session query execution (runs on writer connection to see uncommitted writes). The reply says what it wrote,
-    /// if it wrote (`INSERT ... RETURNING`).
-    SessionQuery {
-        session_id: u64,
-        cmd: GkSqliteReadCommand,
-        reply: GkReplySender<Result<GkSqliteRows, GkSqliteErrorEnum>>,
-    },
-    /// Session savepoint operations (nested transactions)
-    SessionSavepoint {
-        session_id: u64,
-        action: GkSavepointAction,
-        reply: GkReplySender<Result<(), GkSqliteErrorEnum>>,
-    },
-    /// Session end (commit or rollback). Reply is optional for fire-and-forget on Drop.
-    EndSession {
-        session_id: u64,
-        commit: bool,
-        reply: Option<GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>>,
-    },
-    /// A closure on the writer's connection, outside any transaction but the caller's own: settings, registrations,
-    /// a restore. It waits for a transaction another thread holds.
-    Connection {
-        caller: GkCallerId,
-        closure: GkTransactionBody,
-        reply: GkCounterReply,
-        /// It only reads or changes settings of the connection (a registration, a limit, a counter): it runs at once,
-        /// inside whatever transaction is open, and must touch no rows.
-        setting: bool,
-    },
-    /// A command of the crate's own, which only it can build.
-    Internal(GkInternalMsg),
-    /// Low-overhead control command
-    Control {
-        cmd: u32,
-        arg: u64,
-        reply: Option<GkCounterReply>,
-    },
-}
-
 // ============================================================================
 // Writer Worker Thread
 // ============================================================================
@@ -491,7 +346,7 @@ const SEAT_AWAITED: u8 = 4;
 /// wake-ups saved, which on a busy machine cost more than the statement.
 ///
 /// `owner` says who may touch `writer`: only the thread that set it to [`SEAT_WRITER`] or [`SEAT_CALLER`].
-struct GkWriterSeat {
+pub(crate) struct GkWriterSeat {
     writer: UnsafeCell<Option<GkWriter>>,
     /// The writer thread, for a caller to wake. Written once, by `install`, before the first `lend`.
     thread: UnsafeCell<Option<Thread>>,
@@ -642,27 +497,6 @@ impl Drop for GkSeatGuard<'_> {
             }
         }
     }
-}
-
-pub struct GkSqliteWriterHandle {
-    thread: Option<JoinHandle<()>>,
-    /// Interrupts what the writer connection is running.
-    interrupt: InterruptHandle,
-    sender: GkArc<GkWriterTx<GkSqliteMsg>>,
-    committed: GkArc<GkSqliteCommitCounter>,
-    flags: GkArc<GkWriterFlags>,
-    seat: GkArc<GkWriterSeat>,
-    /// Whether a blocked caller waits awake for its reply before it sleeps.
-    caller_spin: bool,
-}
-
-/// What the writer shares with the database that owns it.
-pub(crate) struct GkWriterShared {
-    pub(crate) committed: GkArc<GkSqliteCommitCounter>,
-    /// The slots of the threads that use the database: the writer unlinks those of threads that exited.
-    pub(crate) slots: GkArc<GkSlotRegistry>,
-    /// The run-time registrations: the writer frees the ones replaced.
-    pub(crate) setup: GkArc<GkSetupList>,
 }
 
 impl GkSqliteWriterHandle {

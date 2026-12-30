@@ -6,13 +6,14 @@ library's own rules. Its architecture is `DESIGN.md`: read it before changing th
 ## Layout
 
 `lib.rs` is the crate root: `GkSqliteDb`, how it opens, and every public path. A folder is a category and a private
-module; `lib.rs` re-exports what is in it, so that a module's path is `writer` and not `writing::writer`, for users and in
-the crate (`crate::writer::..`). A new file goes in the folder of its subject, with a line in that folder's `mod.rs` and
-one in `lib.rs`: `pub use` only if the module is meant to be public.
+module; `lib.rs` imports what is in it, so that inside the crate a module's path is `crate::writer`, not
+`crate::writing::writer`. The one public module is `contracts`, which `lib.rs` re-exports whole at the root: users have no
+other path. A new file goes in the folder of its subject, with a line in that folder's `mod.rs` and one in `lib.rs`, both
+private.
 
-`contracts/`: the traits everything that crosses the crate's boundary is a method of, a file for each subject
-(`features.rs`: a trait for each cargo feature). Only declarations and their documentation: the types and the
-implementations are in the folders below. `mod.rs` re-exports every trait, and `lib.rs` again at the root.
+`contracts/`: every trait, and every type that crosses the crate's boundary or that more than one folder uses, in a folder
+for each folder below. Only declarations and their documentation: rules and the list of files in `contracts/AGENTS.md`. Read
+it before adding a type, a trait or a public method. The folders below hold the implementations, and what is private.
 
 `api/`: the methods of `GkSqliteDb`, by kind.
 
@@ -90,7 +91,8 @@ At the root:
     in the file of the type. Nothing is a free function: one with no `self` is an associated function of a type.
   - A method behind a cargo feature goes in a trait of that feature's own, never behind a `#[cfg]` inside a trait: a
     feature another crate turns on must not add a method to a trait someone implements.
-  - A type stays public with its data: fields, variants, constants, and what the standard library's traits give it.
+  - A type is declared there too, with its data: every `pub` one, and one of the crate's own that more than one folder
+    uses (`GkDecimal`). Its `impl` blocks are in the folder that implements it. `check_modules.py` checks it.
     What a contract returns that has a contract itself is an associated type, where another implementation would have
     its own (the guards).
   - An inherent method is `pub(crate)` at most. Inside the crate, `use crate::contracts::*`.

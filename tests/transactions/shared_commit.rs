@@ -4,8 +4,8 @@
 use crate::fixtures::open;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkCallerId, GkPanicError, GkSqlText, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
-    GkSqliteMsg, GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome, reply::GkReplySender,
+    GkArc, GkCallerId, GkPanicError, GkReplySender, GkSqlText, GkSqliteConfig, GkSqliteDb,
+    GkSqliteErrorEnum, GkSqliteMsg, GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome,
     rusqlite,
 };
 use rusqlite::Connection;
