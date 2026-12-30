@@ -6,8 +6,6 @@
 
 mod api;
 pub mod contracts;
-mod error;
-mod error_codes;
 mod helpers;
 mod reading;
 mod settings;

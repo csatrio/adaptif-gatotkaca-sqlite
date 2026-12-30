@@ -11,7 +11,8 @@ Scope: `src/contracts/`, the crate's public API and what its parts share. Above 
 | | `transactions.rs` | transactions, savepoints, sessions, their guards |
 | | `asynchronous.rs` | the async API, its guards and futures |
 | | `features.rs` | a trait for each cargo feature |
-| `errors/` | `error.rs`, `codes.rs` | the codes, what is inside a `std::io::Error` of the crate's and how to read it, `GkSqliteError`; errors that are a number |
+| `errors/` | `error_codes.rs` | the table: each code with its name, kind and message; errors that are a number |
+| | `error.rs` | how an error is made, read and converted; `GkSqliteError`; every fixed text that is a cause |
 | | `background.rs` | errors no call returned |
 | `settings/` | `config.rs`, `memory.rs`, `thread.rs` | configuration and builder, memory budget, writer thread |
 | | `connection.rs`, `pragma.rs` | what a connection is opened with; pragmas and their values |
@@ -23,8 +24,8 @@ Scope: `src/contracts/`, the crate's public API and what its parts share. Above 
 | | `queue.rs`, `handle.rs` | its queue; its thread |
 | `helpers/` | `decimal.rs`, `maps.rs` | the types of `src/helpers/` |
 
-Each folder is implemented in the folder of the same name in `src/`, `errors/` in `src/error.rs` and `src/error_codes.rs`. The folders have no rules of
-their own.
+Each folder is implemented in the folder of the same name in `src/`; `errors/` holds its own implementation (owner), and is
+the only one that imports `src/helpers/`. The folders have no rules of their own.
 
 ## What belongs here (owner)
 
@@ -37,8 +38,8 @@ their own.
 
 ## What does not
 
-- An implementation: `impl`, a function body, `Drop`, `Display`. A derive stays.
-- Anything from `src/helpers/`.
+- An implementation: `impl`, a function body, `Drop`, `Display`. A derive stays. Exception: `errors/`.
+- Anything from `src/helpers/`. Exception: `errors/`.
 - A second path: no other module re-exports what is here.
 
 ## Writing one

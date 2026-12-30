@@ -11,7 +11,8 @@ Five rules (src/AGENTS.md, "Code rules"):
 1. No cycle: following imports from a file never leads back to it. A name counts as imported from the file that defines
    it, however many re-exports lie in between.
 2. `helpers/` is at the bottom: it imports only itself, `contracts/helpers/`, which holds its types, and
-   `contracts/constants.rs`, which imports nothing. `contracts/` does not import it.
+   `contracts/constants.rs`, which imports nothing. `contracts/` does not import it, except `contracts/errors/`, which
+   holds its own implementation.
 3. Every helper is in `helpers/`: a free function elsewhere that uses no type and no state of the crate, only helpers,
    constants and other such functions, is one.
 4. Every type that crosses a boundary is in `contracts/`: one that is `pub`, and one of the crate's own that more than one
@@ -35,6 +36,8 @@ BOTTOM = "helpers"
 INTERFACE = "contracts"
 # What helpers may import of the contracts: their own types, and the constant strings.
 BELOW = {(INTERFACE, BOTTOM), (INTERFACE, "constants")}
+# The folder of the contracts that implements what it declares, and so may import helpers.
+IMPLEMENTED = (INTERFACE, "errors")
 # Types of the crate's own that parts share and that stay beside their code: `unsafe` code there relies on their fields,
 # which only stay private in the file that defines them (src/contracts/AGENTS.md).
 KEPT = {"GkSetupList", "GkSlotRegistry", "GkStackSlot", "GkThreadSlot", "RandomState"}
@@ -398,7 +401,7 @@ def main():
         for target in targets:
             if in_folder(module, BOTTOM) and not in_folder(target, BOTTOM):
                 problems.append(f"{BOTTOM}/ imports the rest of the crate:\n{step(module, target, below)}")
-            if in_folder(module, INTERFACE) and in_folder(target, BOTTOM):
+            if in_folder(module, INTERFACE) and module.path[:2] != IMPLEMENTED and in_folder(target, BOTTOM):
                 problems.append(f"{INTERFACE}/ imports {BOTTOM}/, which implements it:\n{step(module, target, below)}")
 
     checked = {m: {} if in_folder(m, INTERFACE) else t for m, t in graph.items()}

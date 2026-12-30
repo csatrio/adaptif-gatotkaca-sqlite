@@ -101,6 +101,12 @@ class Check(unittest.TestCase):
             contracts__keeps='pub trait Keeps { fn a(&self) { crate::helpers::text::join("") } }\n',
         )
 
+    def test_the_errors_among_the_contracts_may_import_helpers(self):
+        self.check(
+            contracts__errors='pub struct E;\nimpl E { fn a(&self) { crate::helpers::text::join("") } }\n',
+            contracts__mod="mod keeps;\nmod errors;\npub use keeps::*;\npub use errors::*;\n",
+        )
+
     def test_a_helper_elsewhere_is_found_with_those_it_calls(self):
         self.check(
             "`outer` is a helper",

@@ -4,8 +4,33 @@
 // Import Definition
 // ============================================================================
 
-use crate::contracts::*;
 use std::{error::Error, fmt, io::ErrorKind};
+
+// ============================================================================
+// Type Definition
+// ============================================================================
+
+/// What went wrong: a number, with a name, a fixed message ([`GkErrorCode`](crate::GkErrorCode)) and a kind of std's. SQLite's
+/// own codes are here as they are, the extended ones too (`SQLITE_CONSTRAINT_UNIQUE` is 2067, as in `rusqlite::ffi`); the
+/// crate's are the constants below, all negative, so that no number means two things.
+///
+/// [`GkErrorInfo::error_code`](crate::GkErrorInfo::error_code) reads it from an error.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GkSqliteErrorCode(pub(crate) i32);
+
+// ============================================================================
+// Contract Definition
+// ============================================================================
+
+/// An error that is a number, with a fixed message.
+pub trait GkErrorCode {
+    /// The number. No two errors of the crate have the same, and none has one of SQLite's.
+    fn code(self) -> i32;
+
+    /// A static, human readable description of the error.
+    fn message(self) -> &'static str;
+}
 
 // ============================================================================
 // Table Definition

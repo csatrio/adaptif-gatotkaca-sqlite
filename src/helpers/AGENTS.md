@@ -29,7 +29,7 @@ Scope: `src/helpers/`. Above it: [src](../AGENTS.md), [root](../../AGENTS.md).
 |---|---|
 | to return a crate error | return `rusqlite::Result`, `Option` or `bool`; the caller makes the error |
 | a crate value (`GkSqliteValue`) | make it a method of that type, over a helper |
-| a constant | move it to `contracts/constants.rs`; an error message stays in `error.rs`, named by the caller |
+| a constant | move it to `contracts/constants.rs`; an error message stays in `contracts/errors/error.rs`, named by the caller |
 | crate state (a slot, a queue) | it is no helper: leave it with the state |
 
 ## `foldhash/` and `memchr/`: other authors' code

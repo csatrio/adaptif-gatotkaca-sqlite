@@ -1,4 +1,4 @@
-//! `src/error.rs`: the background errors, reported and taken by several threads at once, and what an error is made of.
+//! `src/contracts/errors/`: the background errors, reported and taken by several threads at once, and what an error is made of.
 
 // ============================================================================
 // Import Definition
