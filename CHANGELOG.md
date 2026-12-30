@@ -41,6 +41,9 @@
 - `simdutf8` is no longer a dependency: the part the crate uses is in `src/helpers/simdutf8/`, under its MIT license. It judges text as before, with one fix of the original that no release has yet: undefined behaviour in the address it prefetches (AVX2).
 - The sources are in `src/`, in a folder for each part.
 
+### Added
+- `join_wal_writes` (`GkSqliteConfig` and its builder, off by default): each frame of the WAL is written with one call instead of two, about 5 % less time for a small write on a disk and 10 % in memory. `GkConnectionOptions` has the field too: one written out by hand needs it.
+
 ### Fixed
 - Many threads that sent a `BEGIN` with `execute_async` while another caller held the writer, and exited, overflowed the writer's stack, which ends the process (some 1500 with the default stack, 100 with the smallest). Their transactions are rolled back one after the other.
 - Two waiting closures whose captured values panic when dropped ended the process if the writer was shut down before it ran them. Each is dropped on its own, and its panic kept as `CLOSURE_DROP_PANICKED`, which was not kept for one either.

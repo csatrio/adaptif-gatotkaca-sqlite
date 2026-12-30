@@ -219,6 +219,13 @@ pub(crate) const PRAGMA_TABLE_XINFO: &str = "pragma_table_xinfo";
 pub(crate) const MEMORY_PATH: &str = ":memory:";
 pub(crate) const MEMORY_URI_PREFIX: &str = "file:/gk_mem_";
 pub(crate) const MEMORY_URI_SUFFIX: &str = "?vfs=memdb";
+/// The VFS of `writing/wal_file.rs`. With the version: two versions of the crate in one program have one each.
+pub(crate) const WAL_FRAMES_VFS: &std::ffi::CStr = match std::ffi::CStr::from_bytes_with_nul(
+    concat!("gk-wal-frames-", env!("CARGO_PKG_VERSION"), "\0").as_bytes(),
+) {
+    Ok(name) => name,
+    Err(_) => c"gk-wal-frames",
+};
 pub(crate) const WAL_FILE_SUFFIX: &str = "-wal";
 pub(crate) const URI_FILE_PREFIX: &str = "file:";
 pub(crate) const URI_AUTHORITY_START: &str = "//";

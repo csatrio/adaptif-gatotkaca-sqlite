@@ -371,6 +371,7 @@ Presets: `GkSqliteConfig::throughput()`, `::durable()`, `::low_memory()`. `open`
 | `idle_transaction_timeout` | 15 s | A transaction opened with `BEGIN` or `SAVEPOINT`, or a session, unused this long (from the end of its last statement) is rolled back; its thread then gets `TRANSACTION_ABORTED`, and so does a session until it is ended, after which its id is no longer valid. Every other write waits for it, so keep it short. More than 0, at most `i32::MAX` ms; `None` turns it off. |
 | `autocommit_mode` | `true` | Group-commit each drained batch (`false`: a batch also ends after 5 ms, and writes never run on the calling thread). |
 | `autobatch` | `true` | Whether the writes of different callers may share one transaction. `false` gives every write a transaction of its own: no caller's failure decides another's outcome, at the cost of one commit per write. See [Batching](#batching-autobatch). `db.set_autobatch(bool)` changes it at run time. |
+| `join_wal_writes` | `false` | Writes each frame of the WAL with one call instead of two: about 5 % less time for a small write on a disk, 10 % in memory. See [Joined WAL writes](#joined-wal-writes-join_wal_writes). |
 | `writer_queue_size` | 1024 | The writer queue is `GkTreiberChannel` from `adaptif-gatotkaca-utils`: one sender per producing thread (created on its first write), FIFO per producer. The size is the slab **of each producing thread** (about 104 KiB, preallocated, at 1024 messages; `GkSqliteMsg` is 96 bytes; lower it for many producer threads). It is not a bound: a send never waits for the writer. A thread that has more messages queued grows by a chunk of the same size, and gives the chunks back at its first send or read once they are all taken (under steady load, after a number of calls). |
 | `writer_pragmas` | WAL, `synchronous=NORMAL` | `GkSqlitePragmas`: typed `journal_mode`, `synchronous`, `cache_size_kib`, `mmap_size`, `temp_store`, `wal_autocheckpoint`, `journal_size_limit`, `foreign_keys`, `locking_mode`, `query_only`, plus validated `extra` name/value pairs. Values are validated because `PRAGMA` text cannot bind parameters. |
 | `reader_pragmas` | `query_only` | `GkSqlitePragmas::reader_low_memory()` for small footprints. |
@@ -410,6 +411,21 @@ At run time:
 | One thread's reader | `db.set_thread_reader_memory(Some(budget))` on that thread: over the database's setting, also when its reader is opened again; `None` goes back |
 
 Less cache means more reads from the file, or from the operating system's own cache, which every connection shares; no mmap means every page read is copied into the cache. A thread that reads rarely can be given a small budget while busy readers keep a large one.
+
+### Joined WAL writes (`join_wal_writes`)
+
+SQLite writes a changed page to the WAL with two calls: the page, then the 24 bytes of its header. With `GkSqliteConfig::builder().join_wal_writes(true)` the writer sends both in one, through a VFS of the crate's over SQLite's own. The file is the same, for every program that reads it, and so is what `synchronous` promises.
+
+| Ryzen 5 4600G, Linux, per insert (median of 9) | Two calls | One | |
+|---|---|---|---|
+| Disk, 1 client | 14.9 µs | 14.1 µs | -5 % |
+| Disk, 8 clients | 14.5 µs | 13.6 µs | -6 % |
+| In memory (tmpfs), 1 client | 8.8 µs | 7.8 µs | -11 % |
+| In memory (tmpfs), 8 clients | 7.6 µs | 6.8 µs | -10 % |
+
+**What it gives up.** SQLite writes the header last, so that a process killed between the two calls leaves no new header before an old page. Killed inside the one call, it can leave that. The header holds a checksum of the page, which then fails, and the unfinished commit is discarded when the database is next opened; nothing that was committed before is touched. SQLite relies on the same checksum after a power loss, with or without this. It is off by default because it is one guard where SQLite has two.
+
+It does nothing without a WAL (another journal mode, a database in memory), for a URI that names a `vfs`, or once the program has given SQLite another default VFS.
 
 ### Batching (`autobatch`)
 
@@ -891,6 +907,7 @@ All tests of the public API but two are one binary, `sqlite_suite` (`tests/suite
 | `writer/` | `queue.rs`, `reply.rs` | the writer-queue and reply-oneshot modules |
 | | `faults.rs` | a connection hook that leaves a transaction open; a `ROLLBACK` of the writer's own refused or cancelled; `execute` on a thread whose reader cannot open |
 | | `callbacks_and_shutdown.rs` | writes and `last_insert_rowid` from a row callback; a caller waiting when the writer is shut down is told `WRITER_DEAD` |
+| | `wal_frames.rs` | `join_wal_writes`: a commit cut at every byte is whole or gone; what was answered is there after the process is killed; another connection writes in between |
 | | `exit_and_open.rs` | writes and `BEGIN` from a thread-local destructor, URIs spelt with escapes, functions registered for two encodings |
 | `api/` | `features.rs` | writer channel, pragmas, connection hook, writer thread options, async API, session and batch regressions |
 | | `routing.rs` | the routing/consistency invariants |

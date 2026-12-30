@@ -4,4 +4,5 @@ pub(crate) mod caller;
 pub(crate) mod queue;
 pub(crate) mod reply;
 pub(crate) mod spin;
+pub(crate) mod wal_file;
 pub(crate) mod writer;

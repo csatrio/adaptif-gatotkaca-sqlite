@@ -22,6 +22,7 @@ use crate::{
         reads_writer_setting, runs_outside_a_transaction, savepoint_named, transaction_verb,
     },
     spin::{WRITER_WINDOW, wait_awake},
+    writing::wal_file::file_layer,
 };
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use adaptif_gatotkaca_utils::{Backoff, gk_allow_blocking};
@@ -945,13 +946,16 @@ fn open_writer_connection(
     path: &str,
     options: &GkConnectionOptions,
 ) -> Result<Connection, GkSqliteError> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_URI,
-    )?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    let layer = options.join_wal_writes.then(file_layer).flatten();
+    let conn = match layer {
+        // (A `vfs=` in the path's URI comes before this one.)
+        Some(layer) => Connection::open_with_flags_and_vfs(path, flags, layer)?,
+        None => Connection::open_with_flags(path, flags)?,
+    };
     options.initialise(&conn)?;
     // BRANCH: the hook left a transaction open: every write would run inside it, answered and never committed
     if !conn.is_autocommit() {

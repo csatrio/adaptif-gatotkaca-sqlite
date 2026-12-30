@@ -206,6 +206,10 @@ miri-fast *filter:
 miri-stand-in:
     env -u RUSTC_WRAPPER MIRIFLAGS="-Zmiri-permissive-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation -Zmiri-many-seeds=0..16" timeout {{ full_deadline }} cargo +{{ nightly }} miri test -q -p adaptif-gatotkaca-sqlite-tests --test sqlite_unit stand_in
 
+# The layer over the WAL file (`writing/wal_file.rs`), as SQLite calls it, on a VFS of the test's: no SQLite.
+miri-wal-file:
+    env -u RUSTC_WRAPPER MIRIFLAGS="{{ miri_flags }}" timeout {{ fast_deadline }} cargo +{{ nightly }} miri test -q -p adaptif-gatotkaca-sqlite-tests --test sqlite_unit wal_file
+
 # Every miri test over sixteen seeds, after the small ones pass.
 miri-full *filter: (miri-fast filter)
     #!/usr/bin/env bash

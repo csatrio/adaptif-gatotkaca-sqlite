@@ -313,6 +313,7 @@ fn a_hook_whose_panic_payload_panics_when_dropped_is_still_a_hook_panic() {
             std::panic::panic_any(GkPanicsWhenDropped)
         })),
         role: GkConnectionRole::Writer,
+        join_wal_writes: false,
     };
     let conn = Connection::open_in_memory().unwrap();
     // The hook runs on the writer thread when it opens: nothing of the panic may get past `initialise`.

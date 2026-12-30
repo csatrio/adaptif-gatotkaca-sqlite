@@ -48,6 +48,9 @@ pub struct GkConnectionOptions {
     pub hook: Option<GkArc<GkConnectionHook>>,
     /// Which kind of connection it is.
     pub role: GkConnectionRole,
+    /// Whether the writer connection joins its writes to the WAL:
+    /// [`GkSqliteConfig::join_wal_writes`](crate::GkSqliteConfig::join_wal_writes). A reader writes none.
+    pub join_wal_writes: bool,
 }
 
 /// The closure in a [`GkConnectionSetup`].

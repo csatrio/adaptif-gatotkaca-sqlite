@@ -214,6 +214,7 @@ impl Default for GkSqliteConfig {
             writer_queue_size: DEFAULT_WRITER_QUEUE_CAPACITY,
             autocommit_mode: true,
             autobatch: true,
+            join_wal_writes: false,
             writer_pragmas: GkSqlitePragmas::writer_default(),
             reader_pragmas: GkSqlitePragmas::reader_default(),
             reader_memory: GkMemorySizing::Auto,
@@ -236,6 +237,7 @@ impl GkSqliteConfig {
     pub(crate) fn writer_options(&self) -> GkConnectionOptions {
         GkConnectionOptions {
             role: GkConnectionRole::Writer,
+            join_wal_writes: self.join_wal_writes,
             busy_timeout: self.busy_timeout,
             pragmas: self.writer_pragmas.clone(),
             hook: self.on_connection_open.clone(),
@@ -245,6 +247,7 @@ impl GkSqliteConfig {
     pub(crate) fn reader_options(&self) -> GkConnectionOptions {
         GkConnectionOptions {
             role: GkConnectionRole::Reader,
+            join_wal_writes: false,
             busy_timeout: self.busy_timeout,
             pragmas: self.reader_pragmas.clone(),
             hook: self.on_connection_open.clone(),
@@ -361,6 +364,11 @@ impl GkConfigurationBuilder for GkSqliteConfigBuilder {
 
     fn autobatch(mut self, v: bool) -> Self {
         self.config.autobatch = v;
+        self
+    }
+
+    fn join_wal_writes(mut self, v: bool) -> Self {
+        self.config.join_wal_writes = v;
         self
     }
 

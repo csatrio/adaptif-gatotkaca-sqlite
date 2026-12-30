@@ -10,6 +10,7 @@ Read `DESIGN.md`, "The write path", first.
 | `reply.rs` | the reply oneshot, with pooled nodes |
 | `caller.rs` | `GkCallerId`: who a message comes from |
 | `spin.rs` | waiting awake before sleeping, per platform |
+| `wal_file.rs` | `join_wal_writes`: a VFS that writes a frame of the WAL with one call |
 
 ## The writer thread never dies
 
@@ -44,6 +45,13 @@ Read `DESIGN.md`, "The write path", first.
 - Thread-locals keyed by queue id are swept when the queue closes (`sweep_closed`, `sweep_thread_senders`). Test:
   `a_thread_frees_its_sender_of_a_closed_queue_at_its_next_send`.
 - The writer unlinks closed slots and forgets their threads (`prune_threads`).
+
+## The WAL file
+
+- A page is held back only as the append after the last frame, where SQLite writes the header next. Any other page goes out
+  as it comes: held, it could land on another process's frame.
+- No panic in an `extern "C"` function: it ends the process.
+- After a change: `just miri-wal-file`. `sqlite_never_leaves_a_page_held` must fail when every page is held.
 
 ## Spinning
 

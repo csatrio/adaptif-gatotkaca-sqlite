@@ -5,3 +5,4 @@ mod exit_and_open;
 mod faults;
 mod queue;
 mod reply;
+mod wal_frames;

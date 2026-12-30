@@ -76,6 +76,20 @@ pub struct GkSqliteConfig {
     /// unaffected: it never shared a transaction. [`GkSqliteDb::set_autobatch`](crate::GkWriterControl::set_autobatch)
     /// changes it at run time.
     pub autobatch: bool,
+    /// Whether each frame of the WAL is written with one call instead of two (default: no).
+    ///
+    /// SQLite writes a changed page to the WAL, and then the page's header with a call of its own. On, the two go out
+    /// together, through a VFS of the crate's over SQLite's default one: about 5 % less time for a small write on a disk,
+    /// 10 % in memory. The file is the same, for any program that reads it.
+    ///
+    /// The price is one guard of two. SQLite writes the header last so that a process killed between the calls leaves no
+    /// new header before an old page. A process killed inside the one call can leave that; the header's checksum, which
+    /// covers the page, then fails, and the unfinished commit is discarded when the database is next opened. After a
+    /// power loss that checksum is what SQLite relies on either way.
+    ///
+    /// It does nothing where there is no WAL (a rollback journal, a database in memory), for a path whose URI names a
+    /// `vfs`, or once the program has given SQLite another default VFS than when it was first used.
+    pub join_wal_writes: bool,
 }
 
 /// Chainable construction of a [`GkSqliteConfig`]; `build()` validates it.
@@ -144,6 +158,9 @@ pub trait GkConfigurationBuilder: Sized {
 
     /// Whether the writes of different callers may share one transaction: see [`GkSqliteConfig::autobatch`].
     fn autobatch(self, v: bool) -> Self;
+
+    /// Whether each frame of the WAL is written with one call: see [`GkSqliteConfig::join_wal_writes`].
+    fn join_wal_writes(self, v: bool) -> Self;
 
     /// The pragmas of the writer's connection.
     fn writer_pragmas(self, v: GkSqlitePragmas) -> Self;
