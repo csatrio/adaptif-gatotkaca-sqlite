@@ -34,7 +34,7 @@ use std::{
     cell::{Cell, UnsafeCell},
     collections::VecDeque,
     ptr::NonNull,
-    sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     thread::Thread,
     time::{Duration, Instant},
 };
@@ -168,15 +168,16 @@ impl GkWriterBody for GkTransactionBody {
 type GkWriteReply = GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteError>>;
 /// Where the writer returns the rows of one statement.
 type GkRowsReply = GkReplySender<Result<GkSqliteRows, GkSqliteError>>;
-/// A session waiting for the writer: id, reply channel, time queued, the `BEGIN` it starts with, and the ticket of a
-/// future that began it.
-type GkPendingSession = (
-    u64,
-    GkCounterReply,
-    Instant,
-    &'static str,
-    Option<GkArc<GkBeginTicket>>,
-);
+/// A session waiting for the writer.
+struct GkPendingSession {
+    queued_at: Instant,
+    /// The `BEGIN` it starts with.
+    begin: &'static str,
+    reply: GkCounterReply,
+    /// Of the future that began it, if one did.
+    ticket: Option<GkArc<GkBeginTicket>>,
+    id: u64,
+}
 
 /// Who holds the writer while a transaction is open.
 #[derive(Clone, Copy)]
@@ -238,17 +239,7 @@ impl GkJob {
     }
 }
 
-/// Whether a command runs as written, with no transaction of the writer's around it.
-fn starts_outside_a_transaction(cmd: &GkSqliteWriteCommand) -> bool {
-    match cmd {
-        GkSqliteWriteCommand::Execute { sql, .. } | GkSqliteWriteCommand::ExecuteBatch { sql } => {
-            runs_outside_a_transaction(sql)
-        }
-        GkSqliteWriteCommand::TransactionStatements { .. } => false,
-    }
-}
-
-/// The text of a write; that of `execute_many` is one statement repeated, and sets no pragma.
+/// The text of a write. None for `execute_many`: it is one statement repeated, in a transaction, and sets no pragma.
 fn write_text(cmd: &GkSqliteWriteCommand) -> &str {
     match cmd {
         GkSqliteWriteCommand::Execute { sql, .. } | GkSqliteWriteCommand::ExecuteBatch { sql } => {
@@ -305,14 +296,14 @@ pub(crate) struct GkWriterFlags {
     refs: GkCount,
     /// How many threads have a transaction that was rolled back without their asking and have not been told yet.
     lost: AtomicU32,
-    /// Autocommit mode: 1 on, 0 off.
-    autocommit: AtomicU8,
-    /// Whether writes of different callers may share a transaction: 1 yes, 0 no.
-    autobatch: AtomicU8,
-    /// 1 once the writer connection may hold an attached database or a temporary object, which readers lack.
-    private_schema: AtomicU8,
-    /// 1 while the database is in WAL: a commit then waits for no reader.
-    wal: AtomicU8,
+    /// Autocommit mode.
+    autocommit: AtomicBool,
+    /// Whether writes of different callers may share a transaction.
+    autobatch: AtomicBool,
+    /// Set once the writer connection may hold an attached database or a temporary object, which readers lack.
+    private_schema: AtomicBool,
+    /// Whether the database is in WAL: a commit then waits for no reader.
+    wal: AtomicBool,
 }
 
 intrusive_refcount!(GkWriterFlags);
@@ -513,14 +504,14 @@ impl GkSqliteWriterHandle {
         let errors = shared.errors.clone();
         let flags = GkWriterFlags {
             refs: GkCount::new(),
-            autocommit: AtomicU8::new(1),
-            autobatch: AtomicU8::new(1),
+            autocommit: AtomicBool::new(true),
+            autobatch: AtomicBool::new(true),
             holder: AtomicU64::new(0),
-            private_schema: AtomicU8::new(0),
+            private_schema: AtomicBool::new(false),
             busy_timeout: AtomicU64::new(0),
             lost: AtomicU32::new(0),
             // Until the writer has asked: a write from a row callback is not refused for a mode not yet known.
-            wal: AtomicU8::new(1),
+            wal: AtomicBool::new(true),
         }
         .into_counted();
         let flags_clone = flags.clone();
@@ -679,7 +670,7 @@ impl GkSqliteWriterHandle {
     /// Whether a statement a reader cannot prepare may still work on the writer.
     #[inline]
     pub(crate) fn has_private_schema(&self) -> bool {
-        self.flags.private_schema.load(Ordering::Acquire) != 0
+        self.flags.private_schema.load(Ordering::Acquire)
     }
 
     /// Whether some thread has lost a transaction it has not been told of.
@@ -691,7 +682,7 @@ impl GkSqliteWriterHandle {
     /// Whether the database is in WAL, where a commit waits for no reader.
     #[inline]
     pub(crate) fn is_wal(&self) -> bool {
-        self.flags.wal.load(Ordering::Acquire) != 0
+        self.flags.wal.load(Ordering::Acquire)
     }
 
     /// Whether the calling thread holds a transaction it opened with `BEGIN` or `SAVEPOINT`.
@@ -753,7 +744,7 @@ impl GkWriterControl for GkSqliteWriterHandle {
 
     #[inline(always)]
     fn is_autocommit_mode(&self) -> bool {
-        self.flags.autocommit.load(Ordering::Acquire) == 1
+        self.flags.autocommit.load(Ordering::Acquire)
     }
 
     fn set_autobatch(&self, enabled: bool) -> io::Result<()> {
@@ -762,7 +753,7 @@ impl GkWriterControl for GkSqliteWriterHandle {
 
     #[inline(always)]
     fn is_autobatch(&self) -> bool {
-        self.flags.autobatch.load(Ordering::Acquire) == 1
+        self.flags.autobatch.load(Ordering::Acquire)
     }
 
     fn checkpoint(&self) -> io::Result<()> {
@@ -837,6 +828,12 @@ fn sp_release(conn: &Connection) -> rusqlite::Result<()> {
     exec_cached(conn, constants::SQL_RELEASE)
 }
 
+/// Undoes the writes since `sp_begin`, and ends the savepoint.
+fn sp_undo(conn: &Connection) -> rusqlite::Result<()> {
+    exec_cached(conn, constants::SQL_ROLLBACK_TO)?;
+    sp_release(conn)
+}
+
 /// Leaves a failure of SQLite's in the background errors.
 fn report_failure(
     errors: &GkBackgroundErrors,
@@ -847,12 +844,11 @@ fn report_failure(
     errors.report(to, fault, GkSqliteError::from(e).into());
 }
 
-/// Undoes the writes since `sp_begin`. `false`: that could not be done on its own, and the whole transaction is gone:
-/// rolled back here (or by SQLite already), rather than committing a write that is reported as failed.
-fn sp_rollback(conn: &Connection, errors: &GkBackgroundErrors) -> bool {
-    let undone = exec_cached(conn, constants::SQL_ROLLBACK_TO).and_then(|()| sp_release(conn));
+/// [`sp_undo`] of a write that failed. When that cannot be done on its own, the whole transaction goes: rolled
+/// back here (or by SQLite already), rather than committing a write that is reported as failed.
+fn sp_rollback(conn: &Connection, errors: &GkBackgroundErrors) {
     // BRANCH: still in a transaction that holds the failed write (SQLite may have ended it itself)
-    if let Err(e) = undone
+    if let Err(e) = sp_undo(conn)
         && !conn.is_autocommit()
     {
         report_failure(
@@ -864,9 +860,7 @@ fn sp_rollback(conn: &Connection, errors: &GkBackgroundErrors) -> bool {
         if let Err(e) = exec_cached(conn, constants::ROLLBACK) {
             report_failure(errors, TO_NOBODY, GkSqliteErrorCode::ROLLBACK_FAILED, e);
         }
-        return false;
     }
-    !conn.is_autocommit()
 }
 
 /// Runs one write command atomically, inside the open transaction or (`execute_native`) as a savepoint of its own.
@@ -894,7 +888,7 @@ fn execute_write_isolated(
         }
         // BRANCH: Multi-statement command failed, undo its partial effects
         Err(e) => {
-            let _ = sp_rollback(conn, errors);
+            sp_rollback(conn, errors);
             Err(e)
         }
     }
@@ -980,12 +974,12 @@ struct GkWriter {
 
 impl GkWriter {
     fn autocommit_mode(&self) -> bool {
-        self.flags.autocommit.load(Ordering::Relaxed) != 0
+        self.flags.autocommit.load(Ordering::Relaxed)
     }
 
     /// Whether writes of different callers may share a transaction.
     fn autobatch(&self) -> bool {
-        self.flags.autobatch.load(Ordering::Relaxed) != 0
+        self.flags.autobatch.load(Ordering::Relaxed)
     }
 
     /// Takes one more write into the batch, opening its transaction first. Without batching, the write before it is
@@ -1043,10 +1037,7 @@ impl GkWriter {
             && !self.pending_jobs.iter().any(|(id, _, _)| *id == caller)
             && let Some(name) = savepoint_named(sql)
         {
-            let gone = GkSqliteError::from(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-                Some([error::NO_SUCH_SAVEPOINT_PREFIX, &name].concat()),
-            ));
+            let gone = GkSqliteError::no_savepoint(&name);
             if let Some(job) = self.admit(caller, job) {
                 job.fail(caller, gone, &self.errors);
             }
@@ -1154,14 +1145,12 @@ impl GkWriter {
                 // BRANCH: not released (refused, interrupted), with the transaction still open: the caller is told
                 // the closure failed, so what it wrote goes, as a `Savepoint` that could not commit is rolled back
                 if !self.conn.is_autocommit() {
-                    let _ = exec_cached(&self.conn, constants::SQL_ROLLBACK_TO)
-                        .and_then(|()| sp_release(&self.conn));
+                    let _ = sp_undo(&self.conn);
                 }
             }),
             Err(_) => {
                 // As a dropped `Savepoint`: if the savepoint is gone, what is open stays as the closure left it.
-                let _ = exec_cached(&self.conn, constants::SQL_ROLLBACK_TO)
-                    .and_then(|()| sp_release(&self.conn));
+                let _ = sp_undo(&self.conn);
                 Ok(())
             }
         };
@@ -1251,18 +1240,13 @@ impl GkWriter {
         match (verb, job) {
             (Some(GkTxnVerb::Begin), job) => return Some(job),
             // BRANCH: what a lone ROLLBACK asks for has already happened
-            (
-                Some(GkTxnVerb::Rollback),
-                GkJob::Command(
-                    GkSqliteWriteCommand::Execute { .. }
-                    | GkSqliteWriteCommand::ExecuteBatch { .. },
-                    reply,
-                ),
-            ) if lone_rollback => reply.send(Ok(GkSqliteWriteOutcome {
-                rows: 0,
-                seq: self.seq,
-                last_insert_rowid: 0,
-            })),
+            (Some(GkTxnVerb::Rollback), GkJob::Command(_, reply)) if lone_rollback => {
+                reply.send(Ok(GkSqliteWriteOutcome {
+                    rows: 0,
+                    seq: self.seq,
+                    last_insert_rowid: 0,
+                }))
+            }
             (_, job) => job.fail(
                 caller,
                 GkSqliteErrorCode::TRANSACTION_ABORTED.error(),
@@ -1293,11 +1277,7 @@ impl GkWriter {
                 if self.conn.is_autocommit() {
                     self.committed.store(self.seq, Ordering::Release);
                 }
-                let outcome = result.map(|()| GkSqliteWriteOutcome {
-                    rows: changes_since(&self.conn, before),
-                    seq: self.seq,
-                    last_insert_rowid: self.conn.last_insert_rowid(),
-                });
+                let outcome = result.map(|()| self.outcome_since(before));
                 self.end_if_closed();
                 reply.send(outcome);
             }
@@ -1334,11 +1314,9 @@ impl GkWriter {
         committed: bool,
     ) -> Result<GkSqliteWriteOutcome, GkSqliteError> {
         self.seq += 1;
-        if committed {
-            self.committed.store(self.seq, Ordering::Release);
-        } else if self.conn.is_autocommit() {
-            // Nothing is open, so nothing numbered up to here is still to be committed: the counter catches up with
-            // the numbers handed out, which never go back and are never handed out again.
+        // With nothing open, nothing numbered up to here is still to be committed: the counter catches up with the numbers
+        // handed out, which never go back and are never handed out again.
+        if committed || self.conn.is_autocommit() {
             self.committed.store(self.seq, Ordering::Release);
         }
         result.map(|(rows, last_insert_rowid)| GkSqliteWriteOutcome {
@@ -1413,7 +1391,7 @@ impl GkWriter {
     /// have made one without the writer seeing any SQL. Once it does, nothing more is asked.
     fn look_for_private_schema(&self) {
         // BRANCH: known already
-        if self.flags.private_schema.load(Ordering::Relaxed) != 0 {
+        if self.flags.private_schema.load(Ordering::Relaxed) {
             return;
         }
         // Index 0 is `main` and 1 is `temp`: a name at 2 is an attached database. Asked of the connection itself, as
@@ -1428,21 +1406,21 @@ impl GkWriter {
         };
         // BRANCH: there is one
         if found {
-            self.flags.private_schema.store(1, Ordering::Release);
+            self.flags.private_schema.store(true, Ordering::Release);
         }
     }
 
     /// [`note_private_schema`](Self::note_private_schema) for a statement sent as a query.
     fn note_private_schema_of_query(&self, cmd: &GkSqliteReadCommand) {
         if creates_private_schema(sql_of(cmd)) {
-            self.flags.private_schema.store(1, Ordering::Release);
+            self.flags.private_schema.store(true, Ordering::Release);
         }
     }
 
     /// A `PRAGMA busy_timeout` that sets a value sets how long queued work waits behind a transaction too, as
     /// `busy_timeout` does. The connection is asked what it took, once the statement has run. So is the journal mode,
     /// after a statement that may have changed it.
-    fn note_busy_timeout(&mut self, sql: &str) {
+    fn note_settings(&mut self, sql: &str) {
         self.busy_timeout_set |= may_set_busy_timeout(sql);
         self.journal_mode_set |= may_change_journal_mode(sql);
     }
@@ -1461,10 +1439,11 @@ impl GkWriter {
             row.get::<_, String>(0)
         });
         let wal = mode.map_or(true, |mode| mode.eq_ignore_ascii_case(constants::WAL_LOWER));
-        self.flags.wal.store(u8::from(wal), Ordering::Release);
+        self.flags.wal.store(wal, Ordering::Release);
     }
 
-    fn read_busy_timeout(&mut self) {
+    /// Asks the connection for the settings that [`note_settings`](Self::note_settings) saw may have changed.
+    fn read_settings(&mut self) {
         // BRANCH: a statement that may have changed the journal mode has run
         if self.journal_mode_set && self.pending_jobs.is_empty() && self.conn.is_autocommit() {
             self.read_journal_mode();
@@ -1507,13 +1486,13 @@ impl GkWriter {
             }
         };
         if creates {
-            self.flags.private_schema.store(1, Ordering::Release);
+            self.flags.private_schema.store(true, Ordering::Release);
         }
     }
 
     fn write(&mut self, caller: GkCallerId, cmd: GkSqliteWriteCommand, reply: GkWriteReply) {
         // BRANCH: BEGIN, VACUUM, `PRAGMA journal_mode=...` and the like cannot run inside the batch's transaction
-        if starts_outside_a_transaction(&cmd) {
+        if runs_outside_a_transaction(write_text(&cmd)) {
             return self.script(caller, cmd, reply);
         }
         // BRANCH: `PRAGMA defer_foreign_keys` lasts until the commit: with a shared one, it would defer the keys of
@@ -1544,21 +1523,17 @@ impl GkWriter {
             // at its end): rows that break the key. Alone, the commit of what was kept fails, and nothing of the
             // statement remains: so here, with the others of the batch run again without it.
             if result.is_err() {
-                reply.send(Err(GkSqliteError::from(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+                reply.send(Err(GkSqliteError::sqlite(
+                    rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY,
                     Some(error::FOREIGN_KEY_FAILED.to_owned()),
-                ))));
-                self.rollback();
-                self.batch_len = 0;
-                let lost = std::mem::take(&mut self.acks);
+                )));
+                let lost = self.lose_batch();
                 return self.run_again(lost);
             }
             self.settle(result, cmd, reply);
             // BRANCH: others share the batch: all run again, each alone, as after a commit that was lost
             if self.acks.len() > 1 {
-                self.rollback();
-                self.batch_len = 0;
-                let lost = std::mem::take(&mut self.acks);
+                let lost = self.lose_batch();
                 return self.run_again(lost);
             }
             return self.flush();
@@ -1612,12 +1587,10 @@ impl GkWriter {
         // BRANCH: SQLite ends the whole transaction on some failures (`OR ROLLBACK`, `RAISE(ROLLBACK)`, a full
         // disk). The earlier writes of the batch are gone with it, through no fault of theirs.
         if self.conn.is_autocommit() {
-            self.rollback();
-            self.batch_len = 0;
-            let lost = std::mem::take(&mut self.acks);
+            let lost = self.lose_batch();
             reply.send(Err(match result {
                 Err(e) => e,
-                Ok(_) => write_failure(rusqlite::ffi::SQLITE_ABORT_ROLLBACK),
+                Ok(_) => GkSqliteError::sqlite(rusqlite::ffi::SQLITE_ABORT_ROLLBACK, None),
             }));
             self.run_again(lost);
             return;
@@ -1635,6 +1608,13 @@ impl GkWriter {
             }
             Err(e) => reply.send(Err(e)),
         }
+    }
+
+    /// Gives the open batch up: what is open is rolled back, and its unanswered writes are the caller's to answer.
+    fn lose_batch(&mut self) -> Vec<GkSqlitePendingAck> {
+        self.rollback();
+        self.batch_len = 0;
+        std::mem::take(&mut self.acks)
     }
 
     /// Runs writes whose shared commit was lost again, each in a transaction of its own: none of them failed, and each
@@ -1662,9 +1642,7 @@ impl GkWriter {
             Err(e) => {
                 // Before anything else is done to the connection.
                 let lost_for_sure = !self.conn.is_autocommit() || rolls_back(&e);
-                self.rollback();
-                self.batch_len = 0;
-                let lost = std::mem::take(&mut self.acks);
+                let lost = self.lose_batch();
                 // BRANCH: several writes, and none of them committed: SQLite does not say which one failed (a deferred
                 // foreign key), so each runs again by itself
                 let busy = matches!(&e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DatabaseBusy);
@@ -1688,12 +1666,7 @@ impl GkWriter {
                     } else {
                         message.take()
                     };
-                    write
-                        .reply
-                        .send(Err(GkSqliteError::from(rusqlite::Error::SqliteFailure(
-                            rusqlite::ffi::Error::new(code),
-                            message,
-                        ))));
+                    write.reply.send(Err(GkSqliteError::sqlite(code, message)));
                 }
             }
         }
@@ -1774,6 +1747,12 @@ impl GkWriter {
         if self.lease_slot.is_some() {
             return Ok(());
         }
+        self.abandon(caller);
+        Err(GkSqliteError::invalid(error::SLOTLESS_TRANSACTION))
+    }
+
+    /// Rolls back the transaction of the thread `caller`, which holds the writer and has exited.
+    fn abandon(&mut self, caller: GkCallerId) {
         self.errors.report(
             TO_NOBODY,
             GkSqliteErrorCode::TRANSACTION_ABANDONED,
@@ -1783,7 +1762,6 @@ impl GkWriter {
         self.release(false);
         // What it queued behind its own transaction fails now, as `departed`.
         self.drain_pending();
-        Err(GkSqliteError::invalid(error::SLOTLESS_TRANSACTION))
     }
 
     /// The held transaction is idle from now on: from the end of its last statement, so that a long one is not
@@ -1797,9 +1775,7 @@ impl GkWriter {
     /// After a panic that went through the loop: what it left half done is undone, and whoever waits for it is told.
     /// A transaction that was open is lost to its holder, whose next statement says so.
     fn recover(&mut self) {
-        self.rollback();
-        self.batch_len = 0;
-        for ack in std::mem::take(&mut self.acks) {
+        for ack in self.lose_batch() {
             ack.reply.send(Err(GkSqliteErrorCode::PANIC_WRITER.error()));
         }
         if self.lease.is_some() {
@@ -1867,27 +1843,24 @@ impl GkWriter {
         if self.holder_exited()
             && let Some((GkHolder::Caller(caller), _)) = self.lease
         {
-            self.errors.report(
-                TO_NOBODY,
-                GkSqliteErrorCode::TRANSACTION_ABANDONED,
-                GkErrorCause::None,
-            );
-            remember_departed(&mut self.departed, caller);
-            self.release(false);
-            // What it queued behind its own transaction fails now, as `departed`.
-            self.drain_pending();
+            self.abandon(caller);
         }
     }
 
     /// The reply to a statement run through `query_*`: its rows, and what it wrote if it did.
     fn rows(&self, records: Vec<GkSqliteRowRecord>, writes: bool, before: u64) -> GkSqliteRows {
         GkSqliteRows {
-            write: writes.then(|| GkSqliteWriteOutcome {
-                rows: changes_since(&self.conn, before),
-                seq: self.seq,
-                last_insert_rowid: self.conn.last_insert_rowid(),
-            }),
+            write: writes.then(|| self.outcome_since(before)),
             records,
+        }
+    }
+
+    /// What was written since the connection's total of changes was `before`.
+    fn outcome_since(&self, before: u64) -> GkSqliteWriteOutcome {
+        GkSqliteWriteOutcome {
+            rows: changes_since(&self.conn, before),
+            seq: self.seq,
+            last_insert_rowid: self.conn.last_insert_rowid(),
         }
     }
 
@@ -1899,41 +1872,32 @@ impl GkWriter {
         }
     }
 
-    /// Leases the writer to session `id`. `false` when its transaction cannot start (the caller is told why), or the
-    /// future that began it gave up.
-    fn start_session(
-        &mut self,
-        id: u64,
-        reply: GkCounterReply,
-        begin: &'static str,
-        ticket: Option<GkArc<GkBeginTicket>>,
-    ) -> bool {
+    /// Leases the writer to a session, unless its transaction cannot start (the caller is told why), or the future that
+    /// began it gave up.
+    fn start_session(&mut self, session: GkPendingSession) {
+        let GkPendingSession {
+            begin,
+            reply,
+            ticket,
+            id,
+            ..
+        } = session;
         // BRANCH: nobody waits for it any more: not begun
         if ticket.as_ref().is_some_and(|t| t.abandoned()) {
-            reply.send(Err(abandoned_session()));
-            return false;
+            return reply.send(Err(abandoned_session()));
         }
         // The batch's writes come first: they were queued before the session began.
         self.flush();
-        match exec_cached(&self.conn, begin) {
-            Ok(()) => {
-                // BRANCH: the future gave up between the look above and now: undone at once
-                if let Some(ticket) = ticket
-                    && !ticket.started(id)
-                {
-                    self.rollback();
-                    reply.send(Err(abandoned_session()));
-                    return false;
-                }
-                self.hold(Some(GkHolder::Session(id)));
-                reply.send(Ok(id));
-                true
-            }
-            Err(e) => {
-                reply.send(Err(GkSqliteError::from(e)));
-                false
-            }
+        if let Err(e) = exec_cached(&self.conn, begin) {
+            return reply.send(Err(GkSqliteError::from(e)));
         }
+        // BRANCH: the future gave up between the look above and now: undone at once
+        if ticket.is_some_and(|ticket| !ticket.started(id)) {
+            self.rollback();
+            return reply.send(Err(abandoned_session()));
+        }
+        self.hold(Some(GkHolder::Session(id)));
+        reply.send(Ok(id));
     }
 
     /// Rolls back to and releases the savepoints `names` of session `id`, innermost first. Sent ahead of the next
@@ -1975,20 +1939,24 @@ impl GkWriter {
         reply: GkCounterReply,
         ticket: Option<GkArc<GkBeginTicket>>,
     ) {
-        let begin = begin_sql(behavior);
         // BRANCH: waiting for a transaction the caller holds would never end
         if matches!(self.lease, Some((GkHolder::Caller(id), _)) if id == caller) {
             reply.send(Err(GkSqliteError::invalid(error::SESSION_IN_TRANSACTION)));
             return;
         }
-        let id = self.next_session_id;
+        let session = GkPendingSession {
+            queued_at: Instant::now(),
+            begin: begin_sql(behavior),
+            reply,
+            ticket,
+            id: self.next_session_id,
+        };
         self.next_session_id += 1;
         // BRANCH: the writer is free, or the session waits for its turn
         if self.lease.is_none() {
-            self.start_session(id, reply, begin, ticket);
+            self.start_session(session);
         } else {
-            self.pending_sessions
-                .push_back((id, reply, Instant::now(), begin, ticket));
+            self.pending_sessions.push_back(session);
         }
     }
 
@@ -2001,13 +1969,11 @@ impl GkWriter {
     /// order, so only their fronts are looked at, and nothing reads the clock.
     fn expire_pending(&mut self, now: Instant) {
         let timeout = self.flags.busy_timeout();
-        while let Some((_, reply, _, _, _)) =
-            self.pending_sessions
-                .pop_front_if(|(_, _, queued_at, _, _)| {
-                    now.saturating_duration_since(*queued_at) >= timeout
-                })
+        while let Some(session) = self
+            .pending_sessions
+            .pop_front_if(|session| now.saturating_duration_since(session.queued_at) >= timeout)
         {
-            reply.send(Err(GkSqliteErrorCode::TIMEOUT.error()));
+            session.reply.send(Err(GkSqliteErrorCode::TIMEOUT.error()));
         }
         // The holder has no jobs here: `drain_pending` has taken them.
         while let Some((caller, job, _)) = self
@@ -2024,7 +1990,7 @@ impl GkWriter {
         let idle = self
             .idle_limit
             .saturating_sub(now.saturating_duration_since(used));
-        let session = self.pending_sessions.front().map(|(_, _, at, _, _)| *at);
+        let session = self.pending_sessions.front().map(|s| s.queued_at);
         let job = self.pending_jobs.front().map(|(_, _, at)| *at);
         // A thread's exit sends nothing: while a thread holds a transaction, and with it the file's write lock, look
         // for it. No idle limit is the longest there is: sleep no longer than an hour at a time.
@@ -2049,19 +2015,17 @@ impl GkWriter {
             // BRANCH: the writer is free and the oldest of what waits is a session (the two queues are served in
             // arrival order: a session must not overtake a write its thread queued before it)
             if self.lease.is_none()
-                && let Some(&(_, _, session_at, _, _)) = self.pending_sessions.front()
-                && self
-                    .pending_jobs
-                    .front()
-                    .is_none_or(|(_, _, job_at)| *job_at > session_at)
-                && let Some((id, reply, queued_at, begin, ticket)) =
-                    self.pending_sessions.pop_front()
+                && let Some(session) = self.pending_sessions.pop_front_if(|session| {
+                    self.pending_jobs
+                        .front()
+                        .is_none_or(|(_, _, job_at)| *job_at > session.queued_at)
+                })
             {
                 // BRANCH: expired, or started (a session that fails to start leaves the writer free)
-                if self.expired(queued_at, Instant::now()) {
-                    reply.send(Err(GkSqliteErrorCode::TIMEOUT.error()));
+                if self.expired(session.queued_at, Instant::now()) {
+                    session.reply.send(Err(GkSqliteErrorCode::TIMEOUT.error()));
                 } else {
-                    self.start_session(id, reply, begin, ticket);
+                    self.start_session(session);
                 }
                 continue;
             }
@@ -2119,7 +2083,7 @@ impl GkWriter {
                 }
                 GkSqliteErrorCode::TRANSACTION_ABORTED.error()
             }
-            None => invalid_session(),
+            None => GkSqliteError::invalid(error::SESSION_INVALID),
         }
     }
 
@@ -2231,9 +2195,9 @@ impl GkWriter {
         let result = match cmd {
             CTL_COMMIT | CTL_SHUTDOWN => Ok(self.committed.load(Ordering::Acquire)),
             CTL_SET_AUTOCOMMIT => {
-                let mode = u8::from(arg != 0);
-                self.flags.autocommit.store(mode, Ordering::Release);
-                Ok(u64::from(mode))
+                let on = arg != 0;
+                self.flags.autocommit.store(on, Ordering::Release);
+                Ok(u64::from(on))
             }
             CTL_SET_BATCH => {
                 // Saturates where `usize` is narrower than `u64`, where `as` would truncate (2^32 to 0).
@@ -2241,10 +2205,10 @@ impl GkWriter {
                 Ok(self.max_batch as u64)
             }
             CTL_SET_AUTOBATCH => {
-                let on = u8::from(arg != 0);
+                let on = arg != 0;
                 self.flags.autobatch.store(on, Ordering::Release);
                 // Without batching, the batch open now is the last to hold more than one write.
-                if on == 0 {
+                if !on {
                     self.flush();
                 }
                 Ok(u64::from(on))
@@ -2281,10 +2245,6 @@ fn remember_departed(departed: &mut VecDeque<GkCallerId>, caller: GkCallerId) {
     departed.push_back(caller);
 }
 
-fn invalid_session() -> GkSqliteError {
-    GkSqliteError::invalid(error::SESSION_INVALID)
-}
-
 /// The answer to a future that gave up on the session it began: nobody reads it.
 fn abandoned_session() -> GkSqliteError {
     GkSqliteError::invalid(error::SESSION_ABANDONED)
@@ -2297,21 +2257,7 @@ fn no_transaction(verb: GkTxnVerb) -> GkSqliteError {
     } else {
         error::ROLLBACK_WITHOUT_TRANSACTION
     };
-    GkSqliteError::from(rusqlite::Error::SqliteFailure(
-        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-        Some(String::from(message)),
-    ))
-}
-
-/// The error of a write that was lost with its transaction: SQLite's code, and no message of its own, so that failing
-/// a whole batch allocates nothing. It reads as SQLite's text for the code (`abort due to ROLLBACK`, `database is
-/// locked`). A failed `COMMIT` gives each write its message too.
-#[inline]
-fn write_failure(code: i32) -> GkSqliteError {
-    GkSqliteError::from(rusqlite::Error::SqliteFailure(
-        rusqlite::ffi::Error::new(code),
-        None,
-    ))
+    GkSqliteError::sqlite(rusqlite::ffi::SQLITE_ERROR, Some(message.to_owned()))
 }
 
 /// What the writer thread starts from, besides its queue and seat.
@@ -2494,7 +2440,7 @@ fn run_writer_loop(
                 match msg {
                     GkSqliteMsg::Write { caller, cmd, reply } => {
                         writer.note_private_schema(&cmd);
-                        writer.note_busy_timeout(write_text(&cmd));
+                        writer.note_settings(write_text(&cmd));
                         // One message ahead: only a write with nothing behind it runs alone. Whatever came is next in line.
                         let mut alone = writer.may_run_alone(&cmd);
                         if alone {
@@ -2527,7 +2473,7 @@ fn run_writer_loop(
                     }
                     GkSqliteMsg::ReadFallback { caller, cmd, reply } => {
                         writer.note_private_schema_of_query(&cmd);
-                        writer.note_busy_timeout(sql_of(&cmd));
+                        writer.note_settings(sql_of(&cmd));
                         writer.dispatch(caller, GkJob::Rows(cmd, reply));
                     }
                     GkSqliteMsg::BeginSession {
@@ -2541,7 +2487,7 @@ fn run_writer_loop(
                         reply,
                     } => {
                         writer.note_private_schema(&cmd);
-                        writer.note_busy_timeout(write_text(&cmd));
+                        writer.note_settings(write_text(&cmd));
                         writer.in_session(session_id, reply, |writer| writer.run_native(&cmd));
                     }
                     GkSqliteMsg::SessionQuery {
@@ -2646,7 +2592,7 @@ fn run_writer_loop(
                 }
 
                 writer.drain_pending();
-                writer.read_busy_timeout();
+                writer.read_settings();
 
                 // BRANCH: a batch ends when it is full, at once without batching or, outside autocommit mode, when old
                 if writer.batch_len >= writer.max_batch
