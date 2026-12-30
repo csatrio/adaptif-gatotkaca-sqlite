@@ -1,6 +1,6 @@
-# Every integration test and benchmark of the library, in a crate of their own that is never published: what they need (a
-# real thread pool, above all) is no dependency of the library, not even a dev-dependency. The library's own files keep
-# the unit tests of what is private.
+# Every test and benchmark of the library, in a crate of their own that is never published: what they need (a
+# real thread pool, above all) is no dependency of the library, not even a dev-dependency. The unit tests of
+# what is private are here too: `unit_suite.rs`.
 [package]
 name = "adaptif-gatotkaca-sqlite-tests"
 version = "0.0.0"
@@ -18,6 +18,14 @@ adaptif-gatotkaca-threadpool = { workspace = true }
 adaptif-gatotkaca-utils = { workspace = true }
 # The logger one test installs, to make the writer's own code panic.
 log = { workspace = true }
+# The library's own dependencies, which `unit_suite.rs` needs to compile its sources. Keep them the same as the root
+# manifest's.
+adaptif-gatotkaca-arc = { workspace = true }
+adaptif-gatotkaca-threadpool-interface = { workspace = true }
+foldhash = { workspace = true }
+memchr = { workspace = true }
+rusqlite = { workspace = true }
+simdutf8 = { workspace = true }
 # A folder that is removed when its test ends: std has none.
 tempfile = { workspace = true }
 
@@ -93,6 +101,10 @@ modern-full = [
 [[test]]
 name = "sqlite_suite"
 path = "suite.rs"
+
+[[test]]
+name = "sqlite_unit"
+path = "unit_suite.rs"
 
 [[test]]
 name = "sqlite_relative_path"

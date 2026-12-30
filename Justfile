@@ -12,7 +12,7 @@ format-file file:
     @scripts/format_hook.sh "{{ file }}"
 
 # Format check and lint. Writes nothing.
-check: check-contracts check-modules check-rust check-shell
+check: check-contracts check-no-tests check-modules check-rust check-shell
 
 # Tests.
 test: test-rust
@@ -45,6 +45,10 @@ each_feature := "--features=" + replace("backup blob collation functions hooks l
 # anywhere else (src/AGENTS.md, "Code rules").
 check-contracts:
     ! grep -rnE '^\s*pub ((const|async|unsafe|extern "[^"]*") )*(fn|trait) ' src --include='*.rs' --exclude-dir=contracts
+
+# No test in `src/`, and nothing there for tests alone: they are in `tests/` (tests/AGENTS.md, "Layout").
+check-no-tests:
+    ! grep -rnE '#!?\[(test\]|cfg(_attr)?\(.*\btest\b)' src --include='*.rs'
 
 # No import cycle in `src/`, and every helper in `src/helpers/`. The check's own tests first.
 check-modules:
@@ -157,7 +161,7 @@ test-rust:
     #!/usr/bin/env bash
     set -euo pipefail
     {{ watch }}
-    # The library's unit and documentation tests, and the test crate. Without the features too: closures are held to
+    # The test crate, and the examples in the library's documentation. Without the features too: closures are held to
     # stricter rules without `hooks`.
     for features in --all-features ""; do
         name="${features:+-all}"

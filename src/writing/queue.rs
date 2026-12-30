@@ -258,7 +258,7 @@ impl<T: 'static> Drop for GkLateSender<'_, T> {
 
 /// One thread's sender for one queue. The map holds queues of different message types, so the sender is kept as a
 /// pointer, with the message type's id and the functions compiled for it.
-struct GkTlsSender {
+pub(crate) struct GkTlsSender {
     message: TypeId,
     shared: GkArc<GkQueueShared>,
     /// The leaked `Box<GkSender<Option<T>>>`, freed by `drop_sender` (`Box::from_raw`) when this drops.
@@ -326,11 +326,17 @@ impl GkTlsSender {
         grown
     }
 
+    /// The nodes the sender holds.
+    #[inline]
+    pub(crate) fn nodes(&self) -> usize {
+        // SAFETY: `sender` is the live box `new` made, and nothing else borrows it while `self` is borrowed.
+        unsafe { (self.nodes)(self.sender) }
+    }
+
     /// Whether the sender holds more nodes than its slab: it grew for a burst.
     #[inline]
     fn grown(&self) -> bool {
-        // SAFETY: `sender` is the live box `new` made, and nothing else borrows it while `self` is borrowed.
-        unsafe { (self.nodes)(self.sender) > self.shared.slab }
+        self.nodes() > self.shared.slab
     }
 
     /// The sender, if it is one for messages of type `T`.
@@ -353,11 +359,11 @@ impl Drop for GkTlsSender {
 }
 
 thread_local! {
-    static SENDERS: RefCell<SqliteFastU64Map<GkTlsSender>> = RefCell::new(SqliteFastU64Map::new());
+    pub(crate) static SENDERS: RefCell<SqliteFastU64Map<GkTlsSender>> = RefCell::new(SqliteFastU64Map::new());
     /// The count of closed queues when this thread last swept its senders.
     static SWEPT: Cell<u64> = const { Cell::new(0) };
     /// A sender of this thread grew past its slab and has not shrunk back yet.
-    static GROWN: Cell<bool> = const { Cell::new(false) };
+    pub(crate) static GROWN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Notes whether a sender of this thread is still grown, so that its reads try to shrink it too.
@@ -486,23 +492,6 @@ impl Drop for GkUncount<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
-}
-
-/// Whether this thread holds a sender of the queue `id`.
-#[cfg(test)]
-pub(crate) fn holds_sender(id: u64) -> bool {
-    SENDERS.with(|cell| cell.borrow().contains_key(&id))
-}
-
-/// The nodes this thread's sender of the queue `id` holds.
-#[cfg(test)]
-fn sender_nodes(id: u64) -> Option<usize> {
-    SENDERS.with(|cell| {
-        let map = cell.borrow();
-        let entry = map.get(&id)?;
-        // SAFETY: the entry's live sender, not borrowed elsewhere.
-        Some(unsafe { (entry.nodes)(entry.sender) })
-    })
 }
 
 // ============================================================================
@@ -665,100 +654,4 @@ pub(crate) fn writer_queue<T: Send + 'static>(
             shared,
         },
     ))
-}
-
-// ============================================================================
-// Tests
-// ============================================================================
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_thread_frees_its_sender_of_a_closed_queue_at_its_next_send() {
-        let config = GkWriterQueueConfig { capacity: 4 };
-        let (closing_tx, closing_rx) = writer_queue::<u32>(&config).unwrap();
-        let (open_tx, mut open_rx) = writer_queue::<u32>(&config).unwrap();
-        closing_tx.send(1).unwrap();
-        let closing = closing_tx.shared.id;
-        assert!(holds_sender(closing));
-        drop(closing_rx);
-        // A send to another queue sees that one closed, and frees this thread's slab of it.
-        open_tx.send(2).unwrap();
-        assert!(!holds_sender(closing));
-        assert_eq!(open_rx.try_recv(), Some(2));
-        // So does a sweep on its own, for a thread that only reads.
-        let (other_tx, other_rx) = writer_queue::<u32>(&config).unwrap();
-        other_tx.send(3).unwrap();
-        let other = other_tx.shared.id;
-        drop(other_rx);
-        sweep_thread_senders();
-        assert!(!holds_sender(other));
-    }
-
-    /// Drains `rx`, telling the queue each message was taken.
-    fn drain(rx: &mut GkWriterRx<u32>) -> Vec<u32> {
-        let mut got = Vec::new();
-        while let Some(value) = rx.try_recv() {
-            rx.taken();
-            got.push(value);
-        }
-        got
-    }
-
-    #[test]
-    fn a_burst_past_the_capacity_never_waits_keeps_its_order_and_shrinks_back_after() {
-        let config = GkWriterQueueConfig { capacity: 4 };
-        let (tx, mut rx) = writer_queue::<u32>(&config).unwrap();
-        // Nothing receives meanwhile: a bounded queue would wait at the fifth send for good.
-        for i in 0..100 {
-            tx.send(i).unwrap();
-        }
-        let id = tx.queue_id();
-        assert!(
-            sender_nodes(id).unwrap() > 4,
-            "the sender grew for the burst"
-        );
-        assert_eq!(
-            drain(&mut rx),
-            (0..100).collect::<Vec<_>>(),
-            "in the order sent"
-        );
-        // The first send once the burst is over gives the growth back.
-        tx.send(100).unwrap();
-        assert_eq!(sender_nodes(id), Some(4), "back to the slab");
-        assert_eq!(drain(&mut rx), vec![100]);
-    }
-
-    #[test]
-    fn a_thread_that_only_reads_after_a_burst_shrinks_back_too() {
-        let config = GkWriterQueueConfig { capacity: 4 };
-        let (tx, mut rx) = writer_queue::<u32>(&config).unwrap();
-        for i in 0..50 {
-            tx.send(i).unwrap();
-        }
-        let id = tx.queue_id();
-        assert!(sender_nodes(id).unwrap() > 4);
-        assert_eq!(drain(&mut rx).len(), 50);
-        // The database sweeps at every read.
-        sweep_thread_senders();
-        assert_eq!(sender_nodes(id), Some(4));
-        assert!(!GROWN.with(Cell::get), "nothing is left grown to look at");
-    }
-
-    #[test]
-    fn a_thread_whose_last_send_grew_its_sender_shrinks_back_at_its_next_read() {
-        let config = GkWriterQueueConfig { capacity: 4 };
-        let (tx, mut rx) = writer_queue::<u32>(&config).unwrap();
-        // The fifth send is the one that grows the sender, and the thread sends nothing after it.
-        for i in 0..5 {
-            tx.send(i).unwrap();
-        }
-        let id = tx.queue_id();
-        assert!(sender_nodes(id).unwrap() > 4);
-        assert_eq!(drain(&mut rx).len(), 5);
-        sweep_thread_senders();
-        assert_eq!(sender_nodes(id), Some(4));
-    }
 }

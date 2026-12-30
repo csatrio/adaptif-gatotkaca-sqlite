@@ -798,9 +798,9 @@ What this says, on this machine:
 
 ## Tests and benchmarks
 
-The integration tests and the benchmarks are in `tests/`, a crate of the workspace that is never published: what they need (a real thread pool) is no dependency of the library. The unit tests of what is private are in the library's own files.
+The tests and the benchmarks are in `tests/`, a crate of the workspace that is never published: what they need (a real thread pool) is no dependency of the library. `src/` holds no test but the examples in its documentation.
 
-All integration tests but two are one binary, `sqlite_suite` (`tests/suite.rs`), so that they run beside each other and share one engine. A folder is a category, and a filter takes a folder or a file: `cargo test -p adaptif-gatotkaca-sqlite-tests --all-features parity::`.
+All tests of the public API but two are one binary, `sqlite_suite` (`tests/suite.rs`), so that they run beside each other and share one engine. A folder is a category, and a filter takes a folder or a file: `cargo test -p adaptif-gatotkaca-sqlite-tests --all-features parity::`.
 
 | Folder | File | What |
 |---|---|---|
@@ -826,6 +826,7 @@ All integration tests but two are one binary, `sqlite_suite` (`tests/suite.rs`),
 | | `settled.rs` | a read in a transaction lost for being idle; sequence tokens; readers tried at `open`; reader memory across `close`; row callbacks without WAL; a `RELEASE` with nothing open; functions for two encodings |
 | | `surface.rs` | compile test: every public path of this crate (including `FastU64Map`, and `GkArc` from `adaptif-gatotkaca-arc`) still resolves |
 | `pool/` | `pooled_reads.rs` | reads through a `GkReadPool` over a `GkThreadPool` |
+| `unit/` | a file for each file of `src/` | target `sqlite_unit`: what is private, such as the queue's senders, the registrations and the slots of threads. It is the library compiled from its sources with these tests in it (`tests/unit_suite.rs`) |
 | `process/` | `relative_path.rs` | target `sqlite_relative_path`: a relative path names one file wherever the process goes (alone in its binary: it changes the process's directory) |
 | | `param_scratch.rs` | target `sqlite_param_scratch`: the per-thread connection of `GkToSql` / `from_to_sql` goes away with its thread (alone: it measures the memory of the process) |
 
@@ -837,7 +838,7 @@ The benchmarks are ignored tests, each a target of its own: `cargo test --releas
 | `sqlite_bench_write_path` | `tests/bench/write_path.rs` | write-path measurement |
 | `sqlite_bench_read_pool` | `tests/bench/read_pool.rs` | reads through a `GkReadPool` (`query_row_on`), one at a time and pipelined, beside reads on the calling thread and plain rusqlite |
 
-Run all of it with `just verify`: the full gate, which also runs the format check, clippy and the shell lint (see the `Justfile`); `just verify-quick` is the same with the tests of `just test-quick`. `just test` runs the tests alone, `just test-quick` all but the two that take 10 s each (all features only), and `just test-watch <filter>` those a filter selects. A bare `cargo test` runs only the unit and documentation tests; `cargo test --workspace` runs all. On Linux the tests' databases are in memory (`/dev/shm`); `TMPDIR=/tmp just test` runs them on the disk.
+Run all of it with `just verify`: the full gate, which also runs the format check, clippy and the shell lint (see the `Justfile`); `just verify-quick` is the same with the tests of `just test-quick`. `just test` runs the tests alone, `just test-quick` all but the two that take 10 s each (all features only), and `just test-watch <filter>` those a filter selects. A bare `cargo test` runs only the examples in the documentation; `cargo test --workspace` runs all. On Linux the tests' databases are in memory (`/dev/shm`); `TMPDIR=/tmp just test` runs them on the disk.
 
 `scripts/standalone-check.sh` copies this repo alone to a scratch directory (no sibling, no `../adaptif-gatotkaca`) and checks it there:
 

@@ -97,13 +97,13 @@ intrusive_refcount!(GkSetupList);
 // SAFETY: the nodes are reached through `newest` and `older`, published with `Release` (unlinked with `SeqCst`) and read
 // with `Acquire` (`SeqCst` while walking); a node's fields other than `older` never change once published, and a node
 // is freed only by the writer thread when no reader walks, or by `Drop`. `retired` is touched by the writer thread
-// alone (`push` and `reclaim` require it). The setups in the nodes are `Send + Sync`.
+// alone (`push_over` and `reclaim` require it). The setups in the nodes are `Send + Sync`.
 unsafe impl Send for GkSetupList {}
 // SAFETY: as above.
 unsafe impl Sync for GkSetupList {}
 
 /// Counts a reader out of the list when its walk ends, a panicking registration included.
-struct GkWalking<'a>(&'a AtomicU32);
+pub(crate) struct GkWalking<'a>(&'a AtomicU32);
 
 impl Drop for GkWalking<'_> {
     fn drop(&mut self) {
@@ -134,22 +134,12 @@ impl GkSetupList {
     }
 
     /// Adds a registration for the readers: each applies it before its next use. With a key, the registration of the
-    /// same key before it is unlinked, and freed once no reader walks the list.
+    /// same key before it is unlinked, and freed once no reader walks the list. So are those of the keys `over`: what
+    /// it sets undoes or covers what they set (removing a function removes it for every text encoding). The new one
+    /// stands where the oldest of them stood.
     ///
     /// # Safety
     /// Called on the writer thread only (from a job), so that one thread at a time changes the links and `retired`.
-    #[cfg(test)]
-    pub(crate) unsafe fn push(&self, key: Option<GkCompactStr>, setup: GkArc<GkConnectionSetup>) {
-        // SAFETY: the caller's contract.
-        unsafe { self.push_over(key, &[], setup) }
-    }
-
-    /// [`push`](Self::push) of a registration that also takes the place of those of the keys `over`: what it sets
-    /// undoes or covers what they set (removing a function removes it for every text encoding). All of them are
-    /// unlinked, and the new one stands where the oldest of them stood.
-    ///
-    /// # Safety
-    /// As [`push`](Self::push).
     pub(crate) unsafe fn push_over(
         &self,
         key: Option<GkCompactStr>,
@@ -254,7 +244,7 @@ impl GkSetupList {
     /// either after such a load of 0 (`SeqCst`, both sides) loads the links after the unlink, and cannot reach it.
     ///
     /// # Safety
-    /// Called on the writer thread only, as [`push`](Self::push).
+    /// Called on the writer thread only, as [`push_over`](Self::push_over).
     pub(crate) unsafe fn reclaim(&self) {
         // SAFETY: the caller's contract.
         let retired = unsafe { &mut *self.retired.get() };
@@ -271,7 +261,7 @@ impl GkSetupList {
                 return;
             }
             for node in retired.previous.drain(..) {
-                // SAFETY: made by `Box::into_raw` in `push`, unlinked before this epoch began, and the readers that
+                // SAFETY: made by `Box::into_raw` in `push_over`, unlinked before this epoch began, and the readers that
                 // could reach it have counted out (see above): none can reach it any more.
                 let node = unsafe { Box::from_raw(node) };
                 // What a registration captured may panic when dropped, and this is the writer thread.
@@ -289,6 +279,15 @@ impl GkSetupList {
         }
     }
 
+    /// Counts a reader in, until the guard drops: nothing it can reach from now on is freed meanwhile.
+    #[inline]
+    pub(crate) fn walk(&self) -> GkWalking<'_> {
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        let walking = &self.walking[epoch as usize];
+        walking.fetch_add(1, Ordering::SeqCst);
+        GkWalking(walking)
+    }
+
     /// Applies to `conn` the registrations it has not applied, in the list's order (oldest place first), and records
     /// each one done. `applied`: every registration numbered below it is applied, or replaced by one that is listed;
     /// `done`: those numbered at or above it applied since. Stops at the first that fails, which is tried again at the
@@ -299,13 +298,10 @@ impl GkSetupList {
         applied: &mut u64,
         done: &mut Vec<u64>,
     ) -> rusqlite::Result<()> {
-        // Counted in before the first load: the writer frees nothing this walk may reach while it lasts.
-        let epoch = self.epoch.load(Ordering::SeqCst);
-        let walking = &self.walking[epoch as usize];
-        walking.fetch_add(1, Ordering::SeqCst);
-        let _walking = GkWalking(walking);
+        // Before the first load: the writer frees nothing this walk may reach while it lasts.
+        let _walking = self.walk();
         // Read before the walk: every registration numbered below it is reachable now, itself or its replacement
-        // (`push` links before it counts). One made during the walk may or may not be seen: it is numbered at or
+        // (`push_over` links before it counts). One made during the walk may or may not be seen: it is numbered at or
         // above it, and recorded in `done` if applied.
         let listed = self.count.load(Ordering::Acquire);
         let mut node = self.newest.load(Ordering::SeqCst);
@@ -335,247 +331,20 @@ impl GkSetupList {
         done.retain(|seq| *seq >= *applied);
         Ok(())
     }
-
-    /// How many nodes the list holds, retired ones included. For tests.
-    #[cfg(test)]
-    fn nodes(&self) -> usize {
-        let mut count = 0;
-        let mut node = self.newest.load(Ordering::Acquire);
-        // SAFETY: tests call it from the one thread that pushes.
-        while let Some(current) = unsafe { node.as_ref() } {
-            count += 1;
-            node = current.older.load(Ordering::Acquire);
-        }
-        // SAFETY: as above.
-        let retired = unsafe { &*self.retired.get() };
-        count + retired.current.len() + retired.previous.len()
-    }
 }
 
 impl Drop for GkSetupList {
     fn drop(&mut self) {
         let retired = self.retired.get_mut();
         for node in retired.current.drain(..).chain(retired.previous.drain(..)) {
-            // SAFETY: unlinked by `push`, and nobody else holds the list any more.
+            // SAFETY: unlinked by `push_over`, and nobody else holds the list any more.
             drop(unsafe { Box::from_raw(node) });
         }
         let mut node = *self.newest.get_mut();
         while !node.is_null() {
-            // SAFETY: made by `Box::into_raw` in `push`; nobody else holds the list any more.
+            // SAFETY: made by `Box::into_raw` in `push_over`; nobody else holds the list any more.
             let mut boxed = unsafe { Box::from_raw(node) };
             node = *boxed.older.get_mut();
         }
-    }
-}
-
-// ============================================================================
-// Tests
-// ============================================================================
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn logging(n: i64) -> GkArc<GkConnectionSetup> {
-        GkConnectionSetup::new(move |conn: &mut Connection, _| {
-            conn.execute("INSERT INTO log VALUES (?1)", [n]).map(drop)
-        })
-    }
-
-    fn logged(conn: &Connection) -> Vec<i64> {
-        let mut stmt = conn.prepare("SELECT n FROM log").unwrap();
-        stmt.query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
-    }
-
-    fn log_table() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE log (n INTEGER)").unwrap();
-        conn
-    }
-
-    #[test]
-    fn a_reader_catches_up_in_order_and_only_once() {
-        let list = GkSetupList::new();
-        let mut conn = log_table();
-        let mut applied = 0;
-        list.catch_up(&mut conn, &mut applied, &mut Vec::new())
-            .unwrap();
-        assert_eq!((list.len(), applied), (0, 0));
-        // SAFETY: this test is the one thread that pushes.
-        unsafe {
-            list.push(None, logging(1));
-            list.push(None, logging(2));
-        }
-        list.catch_up(&mut conn, &mut applied, &mut Vec::new())
-            .unwrap();
-        // SAFETY: as above.
-        unsafe { list.push(None, logging(3)) };
-        list.catch_up(&mut conn, &mut applied, &mut Vec::new())
-            .unwrap();
-        list.catch_up(&mut conn, &mut applied, &mut Vec::new())
-            .unwrap();
-        assert_eq!((list.len(), applied), (3, 3));
-        assert_eq!(logged(&conn), [1, 2, 3]);
-    }
-
-    #[test]
-    fn a_failing_registration_does_not_grow_what_a_reader_remembers() {
-        let list = GkSetupList::new();
-        let key = || Some("busy".to_owned());
-        let failing = GkConnectionSetup::new(|_: &mut Connection, _| {
-            Err(rusqlite::Error::QueryReturnedNoRows)
-        });
-        // SAFETY: this test is the one thread that pushes.
-        unsafe {
-            list.push(key(), logging(0));
-            list.push(None, failing);
-        }
-        let mut conn = log_table();
-        let (mut applied, mut done) = (0, Vec::new());
-        for n in 1..=100 {
-            // SAFETY: as above.
-            unsafe { list.push(key(), logging(n)) };
-            assert!(list.catch_up(&mut conn, &mut applied, &mut done).is_err());
-        }
-        assert_eq!(done.len(), 1);
-    }
-
-    #[test]
-    fn a_keyed_registration_replaces_the_one_before_it_and_frees_it() {
-        let list = GkSetupList::new();
-        let key = || Some("busy".to_owned());
-        let mut early = log_table();
-        let mut early_applied = 0;
-        // SAFETY: this test is the one thread that pushes.
-        unsafe { list.push(key(), logging(1)) };
-        list.catch_up(&mut early, &mut early_applied, &mut Vec::new())
-            .unwrap();
-        for n in 2..=100 {
-            // SAFETY: as above.
-            unsafe { list.push(key(), logging(n)) };
-        }
-        // SAFETY: as above.
-        unsafe { list.push(None, logging(1000)) };
-        // One node per key, plus the keyless one; nothing retired is left, since no reader walked meanwhile.
-        assert_eq!(list.nodes(), 2);
-        // A reader that saw the first applies only the latest of the key; a new one, only what is still listed.
-        list.catch_up(&mut early, &mut early_applied, &mut Vec::new())
-            .unwrap();
-        assert_eq!(logged(&early), [1, 100, 1000]);
-        let mut late = log_table();
-        let mut late_applied = 0;
-        list.catch_up(&mut late, &mut late_applied, &mut Vec::new())
-            .unwrap();
-        assert_eq!(logged(&late), [100, 1000]);
-        assert_eq!((early_applied, late_applied), (list.len(), list.len()));
-    }
-
-    #[test]
-    fn a_replacement_keeps_the_place_of_the_one_it_replaces() {
-        let list = GkSetupList::new();
-        let key = || Some("f".to_owned());
-        let mut early = log_table();
-        let mut early_applied = 0;
-        // SAFETY: this test is the one thread that pushes.
-        unsafe {
-            list.push(key(), logging(1));
-            list.push(None, logging(2));
-        }
-        list.catch_up(&mut early, &mut early_applied, &mut Vec::new())
-            .unwrap();
-        // SAFETY: as above.
-        unsafe { list.push(key(), logging(3)) };
-        // A reader that applied the first applies the new one; a new reader applies it before what came after the
-        // first, as the writer had.
-        list.catch_up(&mut early, &mut early_applied, &mut Vec::new())
-            .unwrap();
-        assert_eq!(logged(&early), [1, 2, 3]);
-        let mut late = log_table();
-        let mut late_applied = 0;
-        list.catch_up(&mut late, &mut late_applied, &mut Vec::new())
-            .unwrap();
-        assert_eq!(logged(&late), [3, 2]);
-    }
-
-    #[test]
-    fn a_reader_that_failed_resumes_without_applying_twice() {
-        static FAIL: AtomicU32 = AtomicU32::new(1);
-        let list = GkSetupList::new();
-        let failing = GkConnectionSetup::new(|conn: &mut Connection, _| {
-            if FAIL.load(Ordering::SeqCst) == 1 {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            conn.execute("INSERT INTO log VALUES (99)", []).map(drop)
-        });
-        // SAFETY: this test is the one thread that pushes.
-        unsafe {
-            list.push(Some("a".to_owned()), logging(1));
-            list.push(None, logging(2));
-            list.push(Some("a".to_owned()), logging(3));
-            list.push(None, failing);
-        }
-        let mut conn = log_table();
-        let (mut applied, mut done) = (0, Vec::new());
-        assert!(list.catch_up(&mut conn, &mut applied, &mut done).is_err());
-        FAIL.store(0, Ordering::SeqCst);
-        list.catch_up(&mut conn, &mut applied, &mut done).unwrap();
-        assert_eq!(logged(&conn), [3, 2, 99]);
-        assert_eq!((applied, done.len()), (list.len(), 0));
-    }
-
-    #[test]
-    fn a_node_retired_while_a_reader_walks_waits_for_it() {
-        let list = GkSetupList::new();
-        let key = || Some("k".to_owned());
-        // SAFETY: this test is the one thread that pushes.
-        unsafe { list.push(key(), logging(1)) };
-        let walker = count_in(&list);
-        // SAFETY: as above.
-        unsafe { list.push(key(), logging(2)) };
-        assert_eq!(list.nodes(), 2, "kept while a reader walks");
-        count_out(&list, walker);
-        // SAFETY: as above.
-        unsafe { list.reclaim() };
-        assert_eq!(list.nodes(), 1, "freed once none does");
-    }
-
-    /// Counts a reader in as `catch_up` does, and returns the counter it is on.
-    fn count_in(list: &GkSetupList) -> usize {
-        let epoch = list.epoch.load(Ordering::SeqCst) as usize;
-        list.walking[epoch].fetch_add(1, Ordering::SeqCst);
-        epoch
-    }
-
-    fn count_out(list: &GkSetupList, epoch: usize) {
-        list.walking[epoch].fetch_sub(1, Ordering::SeqCst);
-    }
-
-    #[test]
-    fn readers_that_overlap_without_end_hold_back_two_epochs_at_most() {
-        let list = GkSetupList::new();
-        let key = || Some("k".to_owned());
-        // SAFETY: this test is the one thread that pushes.
-        unsafe { list.push(key(), logging(0)) };
-        // Some reader is always walking: each counts in before the one before it counts out.
-        let mut walker = count_in(&list);
-        for n in 1..=1000 {
-            // SAFETY: as above.
-            unsafe { list.push(key(), logging(n)) };
-            let next = count_in(&list);
-            count_out(&list, walker);
-            walker = next;
-            assert!(
-                list.nodes() <= 3,
-                "{} nodes after {n} changes",
-                list.nodes()
-            );
-        }
-        count_out(&list, walker);
-        // SAFETY: as above.
-        unsafe { list.reclaim() };
-        assert_eq!(list.nodes(), 1);
     }
 }

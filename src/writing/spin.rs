@@ -81,7 +81,7 @@ const MAX_REPLY_PAUSE: u32 = 64;
 
 /// Something that did not pay off is left alone for a number of tries, which grows while it keeps failing.
 #[derive(Clone, Copy)]
-struct GkPause {
+pub(crate) struct GkPause {
     /// Tries still to be skipped.
     left: u32,
     /// How many the last failure asked to skip.
@@ -89,16 +89,16 @@ struct GkPause {
 }
 
 impl GkPause {
-    const NONE: Self = Self { left: 0, length: 0 };
+    pub(crate) const NONE: Self = Self { left: 0, length: 0 };
 
     /// Whether to try this time.
-    fn allows(&mut self) -> bool {
+    pub(crate) fn allows(&mut self) -> bool {
         let allowed = self.left == 0;
         self.left = self.left.saturating_sub(1);
         allowed
     }
 
-    fn failed(&mut self, first: u32, most: u32) {
+    pub(crate) fn failed(&mut self, first: u32, most: u32) {
         self.length = self.length.saturating_mul(2).clamp(first, most);
         self.left = self.length;
     }
@@ -186,43 +186,4 @@ pub(crate) fn wait_for_reply<T>(look: impl FnMut() -> Option<T>) -> Option<T> {
         None => pause.failed(1, MAX_REPLY_PAUSE),
     });
     found
-}
-
-// ============================================================================
-// Tests Definition
-// ============================================================================
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_pause_grows_while_it_keeps_failing_and_stops_at_the_most() {
-        let mut pause = GkPause::NONE;
-        for skipped in [4, 8, 16, 16] {
-            pause.failed(4, 16);
-            assert_eq!((0..100).take_while(|_| !pause.allows()).count(), skipped);
-        }
-    }
-
-    #[test]
-    fn a_wait_ends_with_its_window_when_nothing_comes() {
-        let mut looks = 0u32;
-        let found: Option<()> = wait_awake(Duration::from_micros(200), || {
-            looks += 1;
-            None
-        });
-        assert!(found.is_none() && looks > 0);
-    }
-
-    #[test]
-    fn a_wait_returns_what_it_finds() {
-        let mut looks = 0u32;
-        let found = wait_awake(Duration::from_secs(5), || {
-            looks += 1;
-            (looks == 3).then_some(looks)
-        });
-        // One CPU waits for nothing: it looks once and sleeps.
-        assert_eq!(found, (cpus() > 1).then_some(3));
-    }
 }

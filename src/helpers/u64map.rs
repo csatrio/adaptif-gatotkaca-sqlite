@@ -119,25 +119,3 @@ impl<'a, V> IntoIterator for &'a mut FastU64Map<V> {
         self.0.iter_mut()
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::hash::BuildHasher;
-
-    #[test]
-    fn a_u64_hashes_to_itself_and_the_map_finds_it() {
-        assert_eq!(GkBuildU64Hasher::default().hash_one(42u64), 42);
-        let mut map = FastU64Map::new();
-        for key in 0..1000u64 {
-            map.insert(key, key * 2);
-        }
-        assert_eq!(map.get(&999), Some(&1998));
-        map.retain(|key, _| key % 2 == 0);
-        assert_eq!(map.len(), 500);
-    }
-}

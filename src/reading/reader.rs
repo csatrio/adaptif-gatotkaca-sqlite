@@ -106,7 +106,7 @@ impl GkThreadSlot {
 
     /// Closes the slot and drops its reader, at once if its thread is not using it, or when the thread is done. Once:
     /// the thread exiting and the database dropping may race, and one of them closes it.
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         let mut state = self.state.load(Ordering::Acquire);
         loop {
             let next = match state {
@@ -142,7 +142,7 @@ impl GkThreadSlot {
     }
 
     /// The thread takes its slot for a while. `None`: it is closed, or closing.
-    fn enter(&self) -> Option<GkSlotUse<'_>> {
+    pub(crate) fn enter(&self) -> Option<GkSlotUse<'_>> {
         self.state
             .compare_exchange(SLOT_OPEN, SLOT_BUSY, Ordering::AcqRel, Ordering::Acquire)
             .ok()
@@ -206,19 +206,6 @@ impl GkSlotRegistry {
     #[inline]
     pub(crate) fn closed(&self) -> u32 {
         self.closed.load(Ordering::Acquire)
-    }
-
-    /// How many slots are linked. For tests, from a thread other than the writer while no prune is running.
-    #[cfg(test)]
-    pub(crate) fn linked(&self) -> usize {
-        let mut count = 0;
-        let mut node = self.head.load(Ordering::Acquire);
-        // SAFETY: a linked slot is alive until a prune, and the caller keeps the writer from one.
-        while let Some(current) = unsafe { node.as_ref() } {
-            count += 1;
-            node = current.next.load(Ordering::Acquire);
-        }
-        count
     }
 
     /// Links a slot, which the registry holds one count of until it unlinks it.
@@ -345,7 +332,7 @@ impl Drop for GkSlotRegistry {
 }
 
 /// A thread's hold on its slot. Dropping it, when the thread exits, closes the slot.
-struct GkSlotHandle(GkArc<GkThreadSlot>);
+pub(crate) struct GkSlotHandle(pub(crate) GkArc<GkThreadSlot>);
 
 impl Drop for GkSlotHandle {
     fn drop(&mut self) {
@@ -499,7 +486,7 @@ fn slot_in(
 }
 
 /// A new open slot of the database `registry` belongs to, linked into it.
-fn new_slot(registry: &GkArc<GkSlotRegistry>) -> GkSlotHandle {
+pub(crate) fn new_slot(registry: &GkArc<GkSlotRegistry>) -> GkSlotHandle {
     let slot = GkThreadSlot {
         owned: UnsafeCell::new(GkSlotOwned {
             reader: None,
@@ -756,52 +743,4 @@ fn all_rows<T>(
         results.push(f(row)?);
     }
     Ok(results)
-}
-
-// ============================================================================
-// Tests
-// ============================================================================
-
-// These open no connection, so Miri can run them: `cargo +nightly miri test --lib reader`.
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prune_unlinks_closed_slots_anywhere_in_the_list() {
-        let registry = GkSlotRegistry::new();
-        // Pushed at the head: the last is first in the list.
-        let slots: Vec<GkSlotHandle> = (0..4).map(|_| new_slot(&registry)).collect();
-        slots[1].0.close();
-        slots[2].0.close();
-        assert_eq!(registry.closed(), 2);
-        // SAFETY: the test is the one thread that unlinks.
-        unsafe { registry.prune() };
-        assert_eq!((registry.linked(), registry.closed()), (2, 0));
-        slots[3].0.close();
-        // SAFETY: as above.
-        unsafe { registry.prune() };
-        assert_eq!(registry.linked(), 1, "the head is unlinked too");
-        drop(slots);
-        // SAFETY: as above.
-        unsafe { registry.prune() };
-        assert_eq!(registry.linked(), 0);
-    }
-
-    #[test]
-    fn a_slot_closed_while_its_thread_uses_it_closes_when_the_thread_is_done() {
-        let registry = GkSlotRegistry::new();
-        let handle = new_slot(&registry);
-        let using = handle.0.enter().unwrap();
-        handle.0.close();
-        assert!(!handle.0.is_open());
-        assert_eq!(registry.closed(), 0, "not closed while in use");
-        assert!(handle.0.enter().is_none());
-        drop(using);
-        assert_eq!(registry.closed(), 1);
-        handle.0.close();
-        assert_eq!(registry.closed(), 1, "closed once");
-        // SAFETY: the test is the one thread that unlinks.
-        unsafe { registry.close_all() };
-    }
 }

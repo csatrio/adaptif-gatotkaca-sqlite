@@ -69,6 +69,10 @@ At the root:
 
 ## Code rules
 
+- **No test in `src/`**, and nothing that exists only for one: no `#[test]`, no `#[cfg(test)]` (the owner's decision; `just
+  check-no-tests`). The tests of private code are in `tests/unit/`, which compiles these sources and so reaches what is
+  `pub(crate)`: make what it needs that, never `pub`. Examples in documentation stay, and run. `lib.rs` has no inner
+  attribute and no `//!`, or `tests/unit_suite.rs` cannot take it in.
 - **No leaks, ever.** This is a hard rule: a change that adds one is not finished, whatever else it fixes. Memory,
   connections, file handles, slabs and thread-local entries that a database, thread or queue no longer needs are
   freed: when it drops, or at the latest at the next use of the crate by the thread that holds them. Nothing may grow
@@ -107,7 +111,7 @@ At the root:
   under it too. Only the owner allows an exception: ask, with the reason, before writing one, and never add an `#[allow]`
   for it. Write the logic instead: return the error, `match` or `let .. else` the missing case, or give a value that is
   right (`unwrap_or`, `unwrap_or_else`). "It cannot happen" is no reason: handle it, and say in a comment why it does
-  not. Clippy denies both (the attribute at the top of `lib.rs`).
+  not. Clippy denies both (`[lints.clippy]` in the root `Cargo.toml`).
 - **Error messages do not allocate, and live in `error.rs`.** A fixed message, for a caller or for the log, is a
   `pub(crate) const .. : &str` there ("Messages Definition"), or a literal in a `Display` there; nothing builds it at run
   time. Only a message with a value in it may be put together, and only when it fails: `[error::PREFIX, name].concat()`,

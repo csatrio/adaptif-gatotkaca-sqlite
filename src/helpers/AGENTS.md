@@ -31,7 +31,7 @@ When a helper seems to need something of the crate:
 
 Look here first, then in the standard library. Put it in the file of its subject; a new subject is a new file, with a
 line in `mod.rs` and one below. A helper is `pub(crate)`, or private when only its own file uses it, says in its doc
-comment what it gives, and has a unit test in its file when it does more than call something else. One used only behind a
+comment what it gives, and has a unit test in `tests/unit/helpers/` when it does more than call something else. One used only behind a
 cargo feature has that feature's `#[cfg]`.
 
 | File | Holds |

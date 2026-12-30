@@ -293,3 +293,35 @@ fn execute_needs_no_reader_when_the_threads_reader_cannot_be_opened() {
     );
     assert_eq!(rows, [1, 2]);
 }
+
+/// A panic payload whose own `Drop` panics.
+struct GkPanicsWhenDropped;
+
+impl Drop for GkPanicsWhenDropped {
+    fn drop(&mut self) {
+        panic!("expected by the test: the payload's drop");
+    }
+}
+
+#[test]
+fn a_hook_whose_panic_payload_panics_when_dropped_is_still_a_hook_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let options = GkConnectionOptions {
+        pragmas: GkSqlitePragmas::none(),
+        busy_timeout: Duration::from_secs(1),
+        hook: Some(GkConnectionHook::new(|_, _| {
+            std::panic::panic_any(GkPanicsWhenDropped)
+        })),
+        role: GkConnectionRole::Writer,
+    };
+    let conn = Connection::open_in_memory().unwrap();
+    // The hook runs on the writer thread when it opens: nothing of the panic may get past `initialise`.
+    let result = catch_unwind(AssertUnwindSafe(|| options.initialise(&conn)));
+    assert!(
+        matches!(
+            result,
+            Ok(Err(GkSqliteErrorEnum::Panic(GkPanicError::CONNECTION_HOOK)))
+        ),
+        "{result:?}"
+    );
+}

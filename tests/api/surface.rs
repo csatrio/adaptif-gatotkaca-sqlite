@@ -354,3 +354,16 @@ fn code_over_the_contracts_runs_on_every_type_that_keeps_them() {
         .unwrap();
     assert_eq!(sum, 16);
 }
+
+#[test]
+fn a_u64_hashes_to_itself_and_the_map_finds_it() {
+    use std::hash::BuildHasher;
+    assert_eq!(GkBuildU64Hasher::default().hash_one(42u64), 42);
+    let mut map = FastU64Map::new();
+    for key in 0..1000u64 {
+        map.insert(key, key * 2);
+    }
+    assert_eq!(map.get(&999), Some(&1998));
+    map.retain(|key, _| key % 2 == 0);
+    assert_eq!(map.len(), 500);
+}

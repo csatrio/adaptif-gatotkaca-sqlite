@@ -109,7 +109,7 @@ pub(crate) fn split_name(sql: &str) -> (&str, &str) {
 // ============================================================================
 
 /// Text shorter than this is searched byte by byte: starting the SIMD searches costs more there.
-const SHORT_TEXT: usize = 40;
+pub(crate) const SHORT_TEXT: usize = 40;
 
 /// The most memory `FOLDED` keeps between searches: a larger text's copy is freed after its search.
 const FOLDED_KEPT: usize = 64 * 1024;
@@ -339,69 +339,4 @@ pub(crate) fn explains_a_pragma(sql: &str) -> bool {
         word = split_word(skip_blank(after, false)).0;
     }
     word.eq_ignore_ascii_case(constants::PRAGMA)
-}
-
-// ============================================================================
-// Tests
-// ============================================================================
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    sql_words!(TEST_WORDS = ["temp", "temporary", "journal_mode"]);
-
-    #[test]
-    fn blanks_and_comments_are_skipped() {
-        assert_eq!(skip_blank(" ;\t-- a\n/* b */ ;SELECT", true), "SELECT");
-        assert_eq!(skip_blank(";SELECT", false), ";SELECT");
-        assert_eq!(skip_blank("-- only a comment", true), "");
-        assert_eq!(skip_blank("/* unclosed", true), "");
-        assert_eq!(skip_blank("/* é */ é", true), "é");
-    }
-
-    #[test]
-    fn words_and_names_split_where_they_end() {
-        assert_eq!(split_word("BEGIN;"), ("BEGIN", ";"));
-        assert_eq!(split_word("éa"), ("", "éa"));
-        assert_eq!(split_name("foreign_keys=0"), ("foreign_keys", "=0"));
-        assert_eq!(split_name("\"main\".x"), ("main", ".x"));
-        assert_eq!(split_name("[a b] c"), ("a b", " c"));
-        assert_eq!(split_name("\"open"), ("", "\"open"));
-    }
-
-    #[test]
-    fn whole_words_are_found_in_any_case_and_any_length() {
-        let pad = "x ".repeat(SHORT_TEXT);
-        for (text, found) in [
-            ("CREATE TEMPORARY TABLE t(a)", true),
-            ("create temp table t(a)", true),
-            ("SELECT temperature FROM t", false),
-            ("SELECT x_temp FROM t", false),
-            ("PRAGMA Journal_Mode", true),
-            ("SELECT 'é temp'", true),
-            ("SELECT étemp", true),
-        ] {
-            for sql in [text.to_owned(), format!("{pad}{text} {pad}")] {
-                assert_eq!(TEST_WORDS.in_text(&sql), found, "{sql}");
-            }
-        }
-    }
-
-    #[test]
-    fn an_identifier_has_its_quotes_doubled() {
-        let mut out = String::new();
-        push_quoted_identifier(&mut out, r#"say "hi""#);
-        push_quoted_identifier(&mut out, "plain");
-        assert_eq!(out, r#""say ""hi""""plain""#);
-    }
-
-    #[test]
-    fn identifiers_are_quoted_only_where_they_must_be() {
-        let mut name = String::new();
-        push_identifier(&mut name, "journal_mode");
-        name.push('.');
-        push_identifier(&mut name, "2nd db");
-        assert_eq!(name, r#"journal_mode."2nd db""#);
-    }
 }

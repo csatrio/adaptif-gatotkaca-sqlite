@@ -1,4 +1,4 @@
-# The workspace: the library, which is this package and the only one published, and `tests/`, its integration tests and
+# The workspace: the library, which is this package and the only one published, and `tests/`, its tests and
 # benchmarks. Versions live in `[workspace.dependencies]`, once: a member takes one with `{ workspace = true }`.
 [workspace]
 members = ["tests"]
@@ -45,6 +45,10 @@ include = ["/src/**/*.rs", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE", "/L
 # docs.rs documents every feature, so the methods behind the rusqlite features are on the page.
 [package.metadata.docs.rs]
 all-features = true
+
+# No test is in `src/` (`tests/unit_suite.rs` has those of what is private). The examples in its documentation do run.
+[lib]
+test = false
 
 [dependencies]
 adaptif-gatotkaca-arc = { workspace = true }
@@ -122,10 +126,6 @@ modern-full = [
     "rusqlite/modern-full",
 ]
 
-[dev-dependencies]
-# A folder that is removed when its test ends, for the unit tests that open a file. std has none.
-tempfile = { workspace = true }
-
 # Copied from the root manifest of adaptif-gatotkaca @ 4f1fa176 (a path dependency's profiles are ignored by its consumer). For
 # the whole workspace: a benchmark in `tests/` is measured with what the library is built with.
 [profile.dev]
@@ -166,5 +166,13 @@ unsafe_op_in_unsafe_fn = "deny"
 missing_safety_doc = "deny"
 undocumented_unsafe_blocks = "deny"
 
-[lints]
-workspace = true
+# The library's own: the workspace's, which a package that adds to them has to repeat, and the ban on what panics
+# (src/AGENTS.md, "Code rules"), which the tests are free of.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+missing_safety_doc = "deny"
+undocumented_unsafe_blocks = "deny"
+expect_used = "deny"
+unwrap_used = "deny"

@@ -96,7 +96,7 @@ ambiguity changes the implementation.
 
 - `src/`: the library, a folder for each part. Rules and the list of files: `src/AGENTS.md`. Read it before touching
   anything there.
-- `tests/`: every integration test and benchmark. Rules: `tests/AGENTS.md`.
+- `tests/`: every test, those of private code included, and every benchmark. Rules: `tests/AGENTS.md`.
 - `Cargo.toml`: the root package and the workspace: versions (`[workspace.dependencies]`), profiles and lint levels, once
   for both members. A member takes a version with `{ workspace = true }` and never pins one of its own. A
   dev-dependency carries a comment saying what std cannot do.
@@ -153,8 +153,8 @@ Those of the library alone are in `src/AGENTS.md`, those of the tests in `tests/
 
 - After an edit, `just format-file <file>` formats that file (`*.rs`, `*.sh`) as the gate wants it; `just fmt` formats
   everything. Files of any other kind are written by hand.
-- Lint levels live in the `[lints]` tables of `Cargo.toml`, except the ban of `unwrap` and `expect`, which leaves tests
-  out and so is an attribute in `lib.rs`. Don't silence a lint with `#[allow]` or a flag. Fix the
+- Lint levels live in the `[lints]` tables of `Cargo.toml`, for the workspace and, with the ban of `unwrap` and
+  `expect` that the tests are free of, for the library. Don't silence a lint with `#[allow]` or a flag. Fix the
   code, or say why it can't be fixed.
 - `missing_docs` is not enabled: about 135 public items have no docs. Enabling it means documenting them first.
 - Formatting is rustfmt at the default width. `rustfmt.toml` sets only the edition. Don't reformat the tree in an

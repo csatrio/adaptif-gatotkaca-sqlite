@@ -362,3 +362,46 @@ fn a_pooled_read_never_blocks_a_task_that_forbids_it() {
     }));
     assert_eq!(count, 1);
 }
+
+/// Runs a read at once, on the calling thread, and catches what escapes it as `GkReadPool`'s threads do.
+struct GkInline;
+
+impl GkDbAsyncRead for GkInline {
+    fn spawn_read<R: Send + 'static>(
+        &self,
+        read: impl FnOnce() -> R + Send + 'static,
+    ) -> impl Future<Output = Option<R>> + Send + 'static {
+        std::future::ready(std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).ok())
+    }
+}
+
+/// A panic payload that panics again when dropped.
+struct GkPanicsOnDrop;
+
+impl Drop for GkPanicsOnDrop {
+    fn drop(&mut self) {
+        panic!("expected by the test: the payload's drop");
+    }
+}
+
+#[test]
+fn a_pooled_read_whose_panic_payload_panics_when_dropped_still_answers() {
+    use std::{
+        panic::panic_any,
+        task::{Context, Poll, Waker},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("payload.db");
+    let db = GkSqliteDb::open(path.to_str().unwrap(), GkSqliteConfig::default()).unwrap();
+    let read = db.read_on(&GkInline, |_| -> Result<(), GkSqliteErrorEnum> {
+        panic_any(GkPanicsOnDrop)
+    });
+    let answer = std::pin::pin!(read).poll(&mut Context::from_waker(Waker::noop()));
+    assert!(
+        matches!(
+            answer,
+            Poll::Ready(Err(GkSqliteErrorEnum::Panic(GkPanicError::POOLED_READ)))
+        ),
+        "{answer:?}"
+    );
+}

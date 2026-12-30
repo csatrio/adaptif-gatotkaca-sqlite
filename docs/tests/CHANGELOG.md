@@ -5,6 +5,9 @@ What the test crate changed, newest first; and the decisions it retired. Release
 ## Changes
 
 ### 2026-12-30
+- Changed: the 37 tests in the library's files moved here: 34 to `unit/`, and to `writer/faults.rs`, `pool/pooled_reads.rs` and
+  `api/surface.rs` the three that need only the public API. Those that looked at private fields count owners and what is
+  freed instead; each fails when what it guards is taken out of the library.
 - Added: `fixtures/`, with the engine loaded once for a run; `just test-quick`.
 - Changed: `pool-tests/` and the library's `tests/` became this crate, a member of the workspace, with a folder for each
   category. The integration tests are one binary.
