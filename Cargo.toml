@@ -1,15 +1,43 @@
+# The workspace: the library, which is this package and the only one published, and `tests/`, its integration tests and
+# benchmarks. Versions live in `[workspace.dependencies]`, once: a member takes one with `{ workspace = true }`.
+[workspace]
+members = ["tests"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.93"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+adaptif-gatotkaca-sqlite = { path = "." }
+adaptif-gatotkaca-arc = "0.1.0"
+# Of the tests only: the library knows no thread pool but through the interface below.
+adaptif-gatotkaca-threadpool = "0.5.0"
+adaptif-gatotkaca-threadpool-interface = "0.1.0"
+adaptif-gatotkaca-utils = "0.20.0"
+foldhash = "0.2.0"
+libc = "0.2.191"
+log = "0.4.35"
+memchr = "2.8.4"
+# Not pinned on purpose: always the latest rusqlite. (crates.io refuses "*", so this is a floor with no ceiling.)
+rusqlite = { version = ">=0.44", features = ["bundled", "fallible_uint"] }
+simdutf8 = "0.1.5"
+tempfile = "3.27.0"
+
 [package]
 name = "adaptif-gatotkaca-sqlite"
 description = "SQLite engine: lock-free thread-local readers, one writer thread, session routing"
 version = "0.8.0"
-edition = "2024"
-rust-version = "1.93"
+edition.workspace = true
+rust-version.workspace = true
 authors = ["PT Adaptif Sinergi Dinamis"]
-license = "MIT OR Apache-2.0"
+license.workspace = true
 repository = "https://github.com/csatrio/adaptif-gatotkaca-sqlite"
 readme = "README.md"
 keywords = ["sqlite", "database", "lock-free", "async", "wal"]
 categories = ["database", "concurrency"]
+# `tests/` is a crate of its own, a member of the workspace.
 autotests = false
 # What goes to crates.io. A list of what to take, so that repo tooling and anything else lying in the tree stays out.
 include = ["/*.rs", "/helpers/*.rs", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
@@ -18,16 +46,18 @@ include = ["/*.rs", "/helpers/*.rs", "/README.md", "/CHANGELOG.md", "/LICENSE-AP
 [package.metadata.docs.rs]
 all-features = true
 
+[lib]
+path = "lib.rs"
+
 [dependencies]
-adaptif-gatotkaca-utils = "0.20.0"
-adaptif-gatotkaca-arc = "0.1.0"
-adaptif-gatotkaca-threadpool-interface = "0.1.0"
-log = "0.4.35"
-# Not pinned on purpose: always the latest rusqlite. (crates.io refuses "*", so this is a floor with no ceiling.)
-rusqlite = { version = ">=0.44", features = ["bundled", "fallible_uint"] }
-simdutf8 = "0.1.5"
-memchr = "2.8.4"
-foldhash = "0.2.0"
+adaptif-gatotkaca-arc = { workspace = true }
+adaptif-gatotkaca-threadpool-interface = { workspace = true }
+adaptif-gatotkaca-utils = { workspace = true }
+foldhash = { workspace = true }
+log = { workspace = true }
+memchr = { workspace = true }
+rusqlite = { workspace = true }
+simdutf8 = { workspace = true }
 
 # Each forwards rusqlite's feature of the same name; the methods it adds to `GkSqliteDb` (functions, collations,
 # hooks, backup, blob, ...) are behind it too. A feature also turns on the crate features rusqlite's turns on (`window`
@@ -96,56 +126,11 @@ modern-full = [
 ]
 
 [dev-dependencies]
-tempfile = "3.27.0"
+# A folder that is removed when its test ends, for the unit tests that open a file. std has none.
+tempfile = { workspace = true }
 
-# The benchmark's CPU columns (`getrusage`). Already in the tree through `tempfile`.
-[target.'cfg(unix)'.dev-dependencies]
-libc = "0.2.191"
-
-[lib]
-path = "lib.rs"
-
-[[test]]
-name = "sqlite_routing"
-path = "tests/test_sqlite_routing.rs"
-
-[[test]]
-name = "sqlite_bench_write_path"
-path = "tests/bench_write_path.rs"
-
-[[test]]
-name = "sqlite_api_surface"
-path = "tests/api_surface.rs"
-
-[[test]]
-name = "sqlite_features"
-path = "tests/test_sqlite_features.rs"
-
-[[test]]
-name = "sqlite_parity"
-path = "tests/test_parity.rs"
-
-[[test]]
-name = "sqlite_pragma"
-path = "tests/test_pragma.rs"
-
-[[test]]
-name = "sqlite_reply"
-path = "tests/test_reply.rs"
-
-[[test]]
-name = "sqlite_queue"
-path = "tests/test_queue.rs"
-
-[[test]]
-name = "sqlite_rusqlite_api"
-path = "tests/test_rusqlite_api.rs"
-
-[[test]]
-name = "sqlite_bench_vs_rusqlite"
-path = "tests/bench_vs_rusqlite.rs"
-
-# Copied from the root manifest of adaptif-gatotkaca @ 4f1fa176 (a path dependency's profiles are ignored by its consumer).
+# Copied from the root manifest of adaptif-gatotkaca @ 4f1fa176 (a path dependency's profiles are ignored by its consumer). For
+# the whole workspace: a benchmark in `tests/` is measured with what the library is built with.
 [profile.dev]
 opt-level = 0
 debug = true
@@ -155,6 +140,11 @@ strip = "none"
 split-debuginfo = "unpacked"
 
 [profile.dev.package."*"]
+debug = false
+
+# SQLite itself, optimised: unoptimised, its own work is most of what a test that keeps it busy waits for.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
 debug = false
 
 [profile.benchmark]
@@ -172,69 +162,12 @@ incremental = false
 strip = "symbols"
 
 # Lint levels live here, not in attributes or flags. Warnings are denied by the gate (`just check`).
-[lints.rust]
+[workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
-[lints.clippy]
+[workspace.lints.clippy]
 missing_safety_doc = "deny"
 undocumented_unsafe_blocks = "deny"
 
-[[test]]
-name = "sqlite_transaction_parity"
-path = "tests/test_transaction_parity.rs"
-
-[[test]]
-name = "sqlite_design_goals"
-path = "tests/test_design_goals.rs"
-
-[[test]]
-name = "sqlite_param_scratch"
-path = "tests/test_param_scratch.rs"
-
-[[test]]
-name = "sqlite_shared_commit"
-path = "tests/test_shared_commit.rs"
-
-[[test]]
-name = "sqlite_relative_path"
-path = "tests/test_relative_path.rs"
-
-[[test]]
-name = "sqlite_exit_and_open"
-path = "tests/test_exit_and_open.rs"
-
-[[test]]
-name = "sqlite_callbacks_and_shutdown"
-path = "tests/test_callbacks_and_shutdown.rs"
-
-[[test]]
-name = "sqlite_guard_edges"
-path = "tests/test_guard_edges.rs"
-
-[[test]]
-name = "sqlite_api_edges"
-path = "tests/test_api_edges.rs"
-
-[[test]]
-name = "sqlite_writer_faults"
-path = "tests/test_writer_faults.rs"
-
-[[test]]
-name = "sqlite_rollback_and_functions"
-path = "tests/test_rollback_and_functions.rs"
-
-[[test]]
-name = "sqlite_failed_statements"
-path = "tests/test_failed_statements.rs"
-
-[[test]]
-name = "sqlite_release_and_journal"
-path = "tests/test_release_and_journal.rs"
-
-[[test]]
-name = "sqlite_reader_and_release"
-path = "tests/test_reader_and_release.rs"
-
-[[test]]
-name = "sqlite_settled"
-path = "tests/test_settled.rs"
+[lints]
+workspace = true

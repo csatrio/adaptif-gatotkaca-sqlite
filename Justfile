@@ -7,8 +7,12 @@ default:
 # Format everything.
 fmt: fmt-rust fmt-shell
 
+# Format one file, after an edit: a Rust file with rustfmt, a shell script with shfmt, as `fmt` does.
+format-file file:
+    @scripts/format_hook.sh "{{ file }}"
+
 # Format check and lint. Writes nothing.
-check: check-rust check-pool-tests check-shell
+check: check-rust check-shell
 
 # Tests.
 test: test-rust
@@ -31,22 +35,14 @@ build-rust:
 
 fmt-rust:
     cargo fmt --all
-    cargo fmt --manifest-path pool-tests/Cargo.toml
 
-# `pool-tests/` is a workspace of its own (the tests that need a thread pool), so cargo at the root does not see it.
-pool_tests := "--manifest-path pool-tests/Cargo.toml --target-dir target/pool-tests"
-
-check-pool-tests:
-    cargo fmt --manifest-path pool-tests/Cargo.toml -- --check -l
-    cargo clippy -q {{ pool_tests }} --all-targets --message-format=short -- -D warnings
+each_feature := "--features=" + replace("backup blob collation functions hooks limits load_extension preupdate_hook serialize trace window", " ", " --features=")
 
 # Clippy with no features, with every feature, and with each feature that gates code here on its own, which catches
 # a feature that needs another it does not turn on.
 check-rust:
     cargo fmt --all -- --check -l
-    cargo clippy -q --all-targets --message-format=short -- -D warnings
-    cargo clippy -q --all-targets --all-features --message-format=short -- -D warnings
-    for feature in backup blob collation functions hooks limits load_extension preupdate_hook serialize trace window; do cargo clippy -q --all-targets --features "$feature" --message-format=short -- -D warnings; done
+    for features in "" --all-features {{ each_feature }}; do cargo clippy -q --workspace --all-targets $features --message-format=short -- -D warnings; done
 
 # Every test run is watched. A check comes once a minute and prints a NAG line. It kills the run after
 # `stall_checks` checks in a row with no new progress, and at a total ceiling however much progress there is.
@@ -148,21 +144,33 @@ test-rust:
     #!/usr/bin/env bash
     set -euo pipefail
     {{ watch }}
-    cargo test -q --all-features --no-run
-    watch test-rust {{ full_deadline }} 0 cargo test -q --all-features
-    # Without the features too: closures are held to stricter rules without `hooks`.
-    cargo test -q --no-run
-    watch test-rust-default {{ full_deadline }} 0 cargo test -q
-    cargo test -q {{ pool_tests }} --no-run
-    watch test-pool {{ full_deadline }} 0 cargo test -q {{ pool_tests }}
+    # The library's unit and documentation tests, and the test crate. Without the features too: closures are held to
+    # stricter rules without `hooks`.
+    for features in --all-features ""; do
+        name="${features:+-all}"
+        cargo test -q --workspace $features --no-run
+        watch "test$name" {{ full_deadline }} 0 cargo test -q --workspace $features
+    done
+
+# The two tests that take about 10 s each whatever the machine: a race looked for over a fixed time, and a wait as long as
+# rusqlite's own. Only `test-quick` leaves them out.
+long_tests := "--skip a_read_beside_rolled_back_transactions_on_a_rollback_journal_is_not_refused --skip reader_opened_behind_a_lock::is_not_left_read_only"
+
+# Every test but the two long ones, with all features: while editing. Not the gate, which is `verify`.
+test-quick:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ watch }}
+    cargo test -q --workspace --all-features --no-run
+    watch test-quick {{ full_deadline }} 1 cargo test -q --workspace --all-features -- {{ long_tests }}
 
 # The tests a filter selects, watched: one big test while it is being written or debugged.
 test-watch *filter:
     #!/usr/bin/env bash
     set -euo pipefail
     {{ watch }}
-    cargo test -q --all-features --no-run
-    watch test-watch {{ full_deadline }} 1 cargo test -q --all-features {{ filter }}
+    cargo test -q --workspace --all-features --no-run
+    watch test-watch {{ full_deadline }} 1 cargo test -q --workspace --all-features {{ filter }}
 
 # Small miri tests. The build is outside the deadline.
 miri-fast *filter:

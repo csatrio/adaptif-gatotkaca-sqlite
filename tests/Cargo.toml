@@ -1,0 +1,118 @@
+# Every integration test and benchmark of the library, in a crate of their own that is never published: what they need (a
+# real thread pool, above all) is no dependency of the library, not even a dev-dependency. The library's own files keep
+# the unit tests of what is private.
+[package]
+name = "adaptif-gatotkaca-sqlite-tests"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+autotests = false
+
+[dev-dependencies]
+adaptif-gatotkaca-sqlite = { workspace = true }
+# A real executor for `GkReadPool`: std has no thread pool.
+adaptif-gatotkaca-threadpool = { workspace = true }
+# `gk_forbid_blocking`, the task wrapper the crate must refuse to block in.
+adaptif-gatotkaca-utils = { workspace = true }
+# The logger one test installs, to make the writer's own code panic.
+log = { workspace = true }
+# A folder that is removed when its test ends: std has none.
+tempfile = { workspace = true }
+
+# The end of the shared engine's folder (`atexit`), and the benchmark's CPU columns (`getrusage`).
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
+
+# The library's features, each passed on, so that a test is behind the same `#[cfg(feature = ..)]` as what it tests.
+# Keep them the same as the root manifest's.
+[features]
+default = []
+array = ["vtab", "pointer", "adaptif-gatotkaca-sqlite/array"]
+backup = ["adaptif-gatotkaca-sqlite/backup"]
+blob = ["adaptif-gatotkaca-sqlite/blob"]
+chrono = ["adaptif-gatotkaca-sqlite/chrono"]
+collation = ["adaptif-gatotkaca-sqlite/collation"]
+column_decltype = ["adaptif-gatotkaca-sqlite/column_decltype"]
+column_metadata = ["adaptif-gatotkaca-sqlite/column_metadata"]
+csvtab = ["vtab", "adaptif-gatotkaca-sqlite/csvtab"]
+extra_check = ["adaptif-gatotkaca-sqlite/extra_check"]
+functions = ["adaptif-gatotkaca-sqlite/functions"]
+hooks = ["wal", "adaptif-gatotkaca-sqlite/hooks"]
+i128_blob = ["adaptif-gatotkaca-sqlite/i128_blob"]
+jiff = ["adaptif-gatotkaca-sqlite/jiff"]
+limits = ["adaptif-gatotkaca-sqlite/limits"]
+load_extension = ["adaptif-gatotkaca-sqlite/load_extension"]
+modern_sqlite = ["adaptif-gatotkaca-sqlite/modern_sqlite"]
+pointer = ["adaptif-gatotkaca-sqlite/pointer"]
+preupdate_hook = ["hooks", "adaptif-gatotkaca-sqlite/preupdate_hook"]
+serde_json = ["adaptif-gatotkaca-sqlite/serde_json"]
+serialize = ["adaptif-gatotkaca-sqlite/serialize"]
+series = ["vtab", "adaptif-gatotkaca-sqlite/series"]
+session = ["hooks", "adaptif-gatotkaca-sqlite/session"]
+time = ["adaptif-gatotkaca-sqlite/time"]
+trace = ["adaptif-gatotkaca-sqlite/trace"]
+unlock_notify = ["adaptif-gatotkaca-sqlite/unlock_notify"]
+url = ["adaptif-gatotkaca-sqlite/url"]
+uuid = ["adaptif-gatotkaca-sqlite/uuid"]
+vtab = ["adaptif-gatotkaca-sqlite/vtab"]
+wal = ["adaptif-gatotkaca-sqlite/wal"]
+window = ["functions", "adaptif-gatotkaca-sqlite/window"]
+modern-full = [
+    "array",
+    "backup",
+    "blob",
+    "modern_sqlite",
+    "chrono",
+    "collation",
+    "column_metadata",
+    "column_decltype",
+    "csvtab",
+    "extra_check",
+    "functions",
+    "hooks",
+    "i128_blob",
+    "jiff",
+    "limits",
+    "load_extension",
+    "serde_json",
+    "serialize",
+    "series",
+    "time",
+    "trace",
+    "unlock_notify",
+    "url",
+    "uuid",
+    "vtab",
+    "wal",
+    "window",
+    "adaptif-gatotkaca-sqlite/modern-full",
+]
+
+[[test]]
+name = "sqlite_suite"
+path = "suite.rs"
+
+[[test]]
+name = "sqlite_relative_path"
+path = "process/relative_path.rs"
+
+[[test]]
+name = "sqlite_param_scratch"
+path = "process/param_scratch.rs"
+
+[[test]]
+name = "sqlite_bench_vs_rusqlite"
+path = "bench/vs_rusqlite.rs"
+
+[[test]]
+name = "sqlite_bench_write_path"
+path = "bench/write_path.rs"
+
+[[test]]
+name = "sqlite_bench_read_pool"
+path = "bench/read_pool.rs"
+
+[lints]
+workspace = true

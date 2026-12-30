@@ -2,14 +2,14 @@
 # Standalone check of adaptif-gatotkaca-sqlite: the SQLite engine.
 # It copies this repo alone (it has no sibling dependency) to a fresh scratch directory OUTSIDE the ~/rust-dev tree (so no relative path can reach
 # the main repo `adaptif-gatotkaca` or any other checkout), then checks and builds there:
-#   1. manifest scan: path dependencies only to the declared closure, no git/registry dependency, no root [workspace];
+#   1. manifest scan: path dependencies only to the declared closure, no git/registry dependency;
 #   2. stray-reference scan of the copied sources, manifests, scripts, tests and docs (`adaptif-gatotkaca/`,
 #      `../adaptif-gatotkaca` not followed by `-`, `/Users/`), with an explicit allow-list (STRAY_ALLOW below);
 #   3. `cargo metadata` guard: it must succeed, and no `adaptif-gatotkaca-*` package may come from outside the closure
 #      (the only crates.io ones allowed are named in EXTERNAL_OK);
-#   4. `cargo fmt --check`, `cargo build --all-targets`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
+#   4. `cargo fmt --check`, `cargo build`, `cargo clippy -- -D warnings`, `cargo test`, for the workspace, all targets.
 # Usage: [STANDALONE_CHECK_ONLY=1] scripts/standalone-check.sh [--keep]
-#   STANDALONE_CHECK_ONLY=1  stop after the scans and `cargo check --all-targets`
+#   STANDALONE_CHECK_ONLY=1  stop after the scans and `cargo check --workspace --all-targets`
 #   STANDALONE_TMP=dir       parent of the scratch directory (default $HOME/standalone-check-scratch; must not be below a directory that holds the
 #                            main repo; keep it on a large volume). The scratch path is printed; it is removed on success and
 #                            kept on failure (or with --keep).
@@ -17,9 +17,10 @@
 set -euo pipefail
 
 REPO=adaptif-gatotkaca-sqlite
-CLOSURE=()                                                                                         # sibling repositories this repo declares a dependency on
-EXTERNAL_OK="adaptif-gatotkaca-utils adaptif-gatotkaca-arc adaptif-gatotkaca-threadpool-interface" # crates.io packages named adaptif-gatotkaca-* that may appear in the graph
+CLOSURE=()                                                                                                                      # sibling repositories this repo declares a dependency on
+EXTERNAL_OK="adaptif-gatotkaca-utils adaptif-gatotkaca-arc adaptif-gatotkaca-threadpool-interface adaptif-gatotkaca-threadpool" # crates.io packages named adaptif-gatotkaca-* that may appear in the graph
 # Stray-reference allow-list: "file|extended regex" pairs (file relative to the repo root, regex matched against the hit line).
+TESTS="adaptif-gatotkaca-sqlite-tests" # the workspace's other member
 STRAY_ALLOW=('README.md|\.\./adaptif-gatotkaca')
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
@@ -62,13 +63,9 @@ want="$(printf '%s\n' "$REPO" ${CLOSURE[@]+"${CLOSURE[@]}"} | sort | tr '\n' ' '
 have="$(ls "$scratch" | sort | tr '\n' ' ')"
 [ "$have" = "$want" ] || fail "unexpected content in $scratch: $have (wanted $want)"
 
-# ---- 1. manifests: path dependencies only into the closure, no git/registry dependency, no root [workspace]
+# ---- 1. manifests: path dependencies only into the closure, no git/registry dependency
 scan_manifests() {
     local f v rest first c found resolved bad=0
-    if grep -nE '^\[workspace' Cargo.toml; then
-        echo "root Cargo.toml has a [workspace] table" >&2
-        bad=1
-    fi
     while IFS= read -r f; do
         if grep -nE '^[[:space:]]*(git|registry|index)[[:space:]]*=|\{[^}]*[[:space:]](git|registry)[[:space:]]*=' "$f"; then
             echo "$f: git or registry dependency" >&2
@@ -134,7 +131,7 @@ check_metadata() {
     local meta="$scratch/metadata.json" closure_names="$REPO" c bad
     for c in ${CLOSURE[@]+"${CLOSURE[@]}"}; do closure_names="$closure_names $c"; done
     cargo metadata --format-version 1 >"$meta" || fail "cargo metadata failed"
-    bad="$(jq -r --arg scratch "$scratch" --arg closure "$closure_names" --arg external "$EXTERNAL_OK" '
+    bad="$(jq -r --arg scratch "$scratch" --arg closure "$closure_names" --arg external "$EXTERNAL_OK" --arg tests "$TESTS" '
         ($closure | split(" ") | map(select(. != ""))) as $closure
         | ($external | split(" ") | map(select(. != ""))) as $external
         | .packages[] | . as $p
@@ -143,7 +140,7 @@ check_metadata() {
             # a path package: it must live inside one repo of the closure
             if (any($closure[]; . as $c | ($p.manifest_path | startswith($scratch + "/" + $c + "/"))) | not) then
                 "path package \(.name) outside the closure: \(.manifest_path)"
-            elif $ours and (($closure | index($p.name)) == null) then
+            elif $ours and (([$closure[], $tests] | index($p.name)) == null) then
                 "unexpected path package \(.name) at \(.manifest_path)"
             else empty end
           elif $ours and (($external | index($p.name)) == null) then
@@ -165,13 +162,12 @@ for d in "$REPO" ${CLOSURE[@]+"${CLOSURE[@]}"}; do scan_stray "$d"; done
 check_metadata
 
 if [ -n "${STANDALONE_CHECK_ONLY:-}" ]; then
-    cargo check --all-targets
+    cargo check --workspace --all-targets
 else
     cargo fmt --all --check
-    cargo build --all-targets
-    cargo clippy --all-targets -- -D warnings
-    cargo test
-    cargo test --manifest-path pool-tests/Cargo.toml --target-dir "$CARGO_TARGET_DIR/pool-tests"
+    cargo build --workspace --all-targets
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo test --workspace
 fi
 ok=1
 echo "standalone check passed: $REPO"

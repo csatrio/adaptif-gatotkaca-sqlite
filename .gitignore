@@ -1,7 +1,7 @@
 /target/
 /Cargo.lock
-/pool-tests/Cargo.lock
-/pool-tests/target/
 .DS_Store
 *.log
 skills
+# Work plans: local only, never tracked (AGENTS.md, "Plans")
+/temporary_planning/
