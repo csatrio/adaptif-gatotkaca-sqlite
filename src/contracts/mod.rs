@@ -16,9 +16,9 @@
 //! transaction or a savepoint:
 //!
 //! ```
-//! use adaptif_gatotkaca_sqlite::{GkSqliteError, contracts::GkStatements};
+//! use adaptif_gatotkaca_sqlite::contracts::GkStatements;
 //!
-//! fn add(to: &impl GkStatements, x: i64) -> Result<i64, GkSqliteError> {
+//! fn add(to: &impl GkStatements, x: i64) -> std::io::Result<i64> {
 //!     to.execute_insert("INSERT INTO t (x) VALUES (?1)", (x,))
 //! }
 //! ```

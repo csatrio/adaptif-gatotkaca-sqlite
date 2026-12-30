@@ -10,6 +10,7 @@ use crate::contracts::*;
 use crate::error;
 use crate::{helpers::contain::contain_message, reader, writer::records_from_conn};
 use rusqlite::{Connection, Row};
+use std::io;
 use std::{
     future::Future,
     pin::Pin,
@@ -116,38 +117,41 @@ impl<T: Send> GkSqliteFuture<T> {
     }
 }
 
+/// The writer's answer, or why it never came.
+fn told<T>(reply: Result<Result<T, GkSqliteError>, GkReplyError>) -> io::Result<T> {
+    Ok(reply??)
+}
+
 impl<T: Send> Future for GkSqliteFuture<T> {
-    type Output = Result<T, GkSqliteError>;
+    type Output = io::Result<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let state = &mut self.get_mut().state;
         // BRANCH: finished at call time, or poll the writer's reply
         match state {
-            GkFutureState::Ready(result) => Poll::Ready(
-                result
-                    .take()
-                    .unwrap_or(Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.error())),
-            ),
+            GkFutureState::Ready(result) => {
+                let result = result.take();
+                Poll::Ready(result.map_or_else(
+                    || Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.into()),
+                    |result| result.map_err(io::Error::from),
+                ))
+            }
             GkFutureState::Pending(rx) => {
                 let reply = std::task::ready!(Pin::new(rx).poll(cx));
                 *state = GkFutureState::Ready(None);
-                Poll::Ready(reply.unwrap_or_else(|lost| Err(lost.into())))
+                Poll::Ready(told(reply))
             }
             GkFutureState::Outcome(rx, outcome) => {
                 let outcome = *outcome;
                 let reply = std::task::ready!(Pin::new(rx).poll(cx));
                 *state = GkFutureState::Ready(None);
-                Poll::Ready(
-                    reply
-                        .unwrap_or_else(|lost| Err(lost.into()))
-                        .and_then(outcome),
-                )
+                Poll::Ready(told(reply).and_then(|write| Ok(outcome(write)?)))
             }
             GkFutureState::Rows(rx, rows) => {
                 let rows = *rows;
                 let reply = std::task::ready!(Pin::new(rx).poll(cx));
                 *state = GkFutureState::Ready(None);
-                Poll::Ready(reply.unwrap_or_else(|lost| Err(lost.into())).map(rows))
+                Poll::Ready(told(reply).map(rows))
             }
         }
     }
@@ -165,12 +169,12 @@ impl GkSqliteDb {
         pool: &P,
         input: rusqlite::Result<I>,
         read: F,
-    ) -> impl Future<Output = Result<T, GkSqliteError>> + Send + 'static
+    ) -> impl Future<Output = io::Result<T>> + Send + 'static
     where
         P: GkDbAsyncRead,
         I: Send + 'static,
         T: Send + 'static,
-        F: FnOnce(&GkSqliteDb, I) -> Result<T, GkSqliteError> + Send + 'static,
+        F: FnOnce(&GkSqliteDb, I) -> io::Result<T> + Send + 'static,
     {
         let input = self.tell_owed().and_then(|()| Ok(input?));
         let started = match (input, self.counted()) {
@@ -184,15 +188,17 @@ impl GkSqliteDb {
             (Ok(_), None) => Err(GkSqliteError::invalid(error::POOLED_READ_NOT_IN_A_GKARC)),
             (Ok(input), Some(db)) => Ok(pool.spawn_read(move || {
                 let result = contain_message(|| read(&db, input)).unwrap_or_else(|message| {
-                    Err(GkSqliteErrorCode::PANIC_POOLED_READ.because(message.into()))
+                    Err(GkSqliteErrorCode::PANIC_POOLED_READ
+                        .because(message.into())
+                        .into())
                 });
                 // If it is the database's last handle, the database closes here. A panic in that (a hook's) is
                 // told as an error.
                 match contain_message(move || drop(db)) {
                     // BRANCH: the read worked, and this future is the one left to hear of it
-                    Err(message) if result.is_ok() => {
-                        Err(GkSqliteErrorCode::CLOSE_PANICKED.because(message.into()))
-                    }
+                    Err(message) if result.is_ok() => Err(GkSqliteErrorCode::CLOSE_PANICKED
+                        .because(message.into())
+                        .into()),
                     _ => result,
                 }
             })),
@@ -201,8 +207,8 @@ impl GkSqliteDb {
             match started {
                 Ok(answer) => answer
                     .await
-                    .unwrap_or(Err(GkSqliteErrorCode::READ_NOT_RUN.error())),
-                Err(e) => Err(e),
+                    .unwrap_or_else(|| Err(GkSqliteErrorCode::READ_NOT_RUN.into())),
+                Err(e) => Err(e.into()),
             }
         }
     }
@@ -334,14 +340,14 @@ impl GkPooledReads for GkSqliteDb {
         &self,
         pool: &P,
         f: F,
-    ) -> impl Future<Output = Result<T, GkSqliteError>> + Send + 'static
+    ) -> impl Future<Output = io::Result<T>> + Send + 'static
     where
         P: GkDbAsyncRead,
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T, GkSqliteError> + Send + 'static,
     {
         self.pooled(pool, Ok::<_, rusqlite::Error>(()), move |db, ()| {
-            db.with_reader(f)
+            Ok(db.with_reader(f)?)
         })
     }
 
@@ -351,7 +357,7 @@ impl GkPooledReads for GkSqliteDb {
         sql: impl Into<GkSqlText>,
         params: impl GkParams,
         f: F,
-    ) -> impl Future<Output = Result<T, GkSqliteError>> + Send + 'static
+    ) -> impl Future<Output = io::Result<T>> + Send + 'static
     where
         P: GkDbAsyncRead,
         T: Send + 'static,
@@ -370,7 +376,7 @@ impl GkPooledReads for GkSqliteDb {
         sql: impl Into<GkSqlText>,
         params: impl GkParams,
         f: F,
-    ) -> impl Future<Output = Result<Vec<T>, GkSqliteError>> + Send + 'static
+    ) -> impl Future<Output = io::Result<Vec<T>>> + Send + 'static
     where
         P: GkDbAsyncRead,
         T: Send + 'static,
@@ -388,7 +394,7 @@ impl GkPooledReads for GkSqliteDb {
         pool: &P,
         sql: impl Into<GkSqlText>,
         params: impl GkParams,
-    ) -> impl Future<Output = Result<Vec<GkSqliteRowRecord>, GkSqliteError>> + Send + 'static
+    ) -> impl Future<Output = io::Result<Vec<GkSqliteRowRecord>>> + Send + 'static
     where
         P: GkDbAsyncRead,
     {

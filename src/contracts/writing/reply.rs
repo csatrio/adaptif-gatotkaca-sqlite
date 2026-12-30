@@ -20,10 +20,10 @@ pub struct GkReplySender<T>(pub(crate) Option<GkOneshotSender<Option<T>, Waker>>
 /// poll it with `try_take`.
 pub struct GkReplyReceiver<T>(pub(crate) GkOneshotReceiver<Option<T>, Waker>);
 
-/// Why a reply could not be obtained. A `#[repr(transparent)]` newtype over `u8`.
+/// Why a reply could not be obtained. A `#[repr(transparent)]` newtype over `i32`.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GkReplyError(pub u8);
+pub struct GkReplyError(pub(crate) i32);
 
 // ============================================================================
 // Contract Definition

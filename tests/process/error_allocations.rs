@@ -2,13 +2,13 @@
 //! in the allocator of the process (each thread for itself).
 
 use adaptif_gatotkaca_sqlite::contracts::*;
-use adaptif_gatotkaca_sqlite::{GkErrorCause, GkSqliteDb, GkSqliteError, GkSqliteErrorCode};
+use adaptif_gatotkaca_sqlite::{GkSqliteDb, GkSqliteError, GkSqliteErrorCode, rusqlite};
+use rusqlite::Connection;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    borrow::Cow,
     cell::Cell,
     hint::black_box,
-    io::{self, ErrorKind},
+    io,
     pin::pin,
     task::{Context, Poll, Waker},
 };
@@ -50,55 +50,67 @@ fn counted<T>(f: impl FnOnce() -> T) -> (T, usize) {
 }
 
 /// The error of a future that is finished at its first poll.
-fn error_of<T>(future: impl Future<Output = Result<T, GkSqliteError>>) -> GkSqliteError {
+fn error_of<T>(future: impl Future<Output = io::Result<T>>) -> io::Error {
     match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(Err(error)) => error,
         _ => panic!("not a finished failure"),
     }
 }
 
-#[test]
-fn the_crates_own_errors_allocate_nothing_and_conversions_the_least() {
-    let (error, made) = counted(|| GkSqliteError::from(GkSqliteErrorCode::WRITER_DEAD));
-    assert_eq!(made, 0);
-    // As the cause of another: the code goes over, and the kind with it.
-    let (cause, made) = counted(|| GkErrorCause::from(error));
-    assert_eq!(made, 0);
-    assert!(matches!(
-        cause,
-        GkErrorCause::Code(GkSqliteErrorCode::WRITER_DEAD)
-    ));
-    let background = GkSqliteError {
-        cause,
-        code: GkSqliteErrorCode::TRANSACTION_NOT_ENDED,
-    };
-    // Into std's error: the box of the error, and std's own around it. Out again: none.
-    let (std_error, made) = counted(|| io::Error::from(background));
-    assert_eq!(made, 2);
-    assert_eq!(std_error.kind(), ErrorKind::NotConnected);
-    let (error, made) = counted(|| GkSqliteError::from(std_error));
-    assert_eq!(made, 0);
-    assert_eq!(error.code, GkSqliteErrorCode::TRANSACTION_NOT_ENDED);
+/// What std takes for any error with a message: the error, and std's box around it. The crate adds none.
+const OF_STD: usize = 2;
 
-    // The message of a panic is taken over.
-    let text = String::from("taken over");
-    let (_, made) = counted(|| GkErrorCause::from(text));
+#[test]
+fn an_error_costs_what_std_takes_and_passing_it_on_nothing() {
+    let (error, made) = counted(|| GkSqliteError::from(GkSqliteErrorCode::WRITER_DEAD));
+    assert_eq!(made, OF_STD);
+    let (error, made) = counted(|| io::Error::from(error));
     assert_eq!(made, 0);
-    let (cause, made) = counted(|| GkErrorCause::from(Cow::Borrowed("fixed")));
+    let (error, made) = counted(|| GkSqliteError::from(error));
     assert_eq!(made, 0);
-    assert!(matches!(cause, GkErrorCause::Text("fixed")));
+    let (code, made) = counted(|| error.error_code());
+    assert_eq!((code, made), (GkSqliteErrorCode::WRITER_DEAD, 0));
+    let (_, made) = counted(|| GkSqliteError::from(rusqlite::Error::InvalidQuery));
+    assert_eq!(made, OF_STD);
+}
+
+/// An error is made when it happens, not kept ready (`ok_or`): a call that works pays for none.
+#[test]
+fn a_call_that_works_makes_no_error() {
+    let db = GkSqliteDb::open_in_memory().unwrap();
+    let read = || {
+        db.query_row("SELECT 1", (), |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    read();
+    // rusqlite's own, for the statement it keeps.
+    let plain = Connection::open_in_memory().unwrap();
+    let plain_read = || {
+        let mut statement = plain.prepare_cached("SELECT 1").unwrap();
+        statement.query_row((), |row| row.get::<_, i64>(0)).unwrap()
+    };
+    plain_read();
+    let rusqlites = counted(plain_read).1;
+    assert_eq!(counted(read), (1, rusqlites));
+    let nothing = || {
+        db.query_row("SELECT 1 WHERE 0", (), |row| row.get::<_, i64>(0))
+            .optional()
+            .unwrap()
+    };
+    nothing();
+    assert_eq!(counted(nothing), (None, rusqlites + OF_STD));
 }
 
 #[test]
-fn a_future_carries_a_refusal_without_an_allocation() {
+fn a_future_carries_a_refusal_as_it_is() {
     let db = GkSqliteDb::open_in_memory().unwrap();
     db.execute("BEGIN", ()).unwrap();
     // What the first call sets up for the thread is not the error's.
     let refused = || error_of(db.query_row_async("SELECT 1", (), |row| row.get::<_, i64>(0)));
     refused();
     let (error, made) = counted(refused);
-    assert_eq!(error.code, GkSqliteErrorCode::INVALID_INPUT);
-    assert_eq!(made, 0);
+    assert_eq!(error.error_code(), GkSqliteErrorCode::INVALID_INPUT);
+    assert_eq!(made, OF_STD);
     db.execute("ROLLBACK", ()).unwrap();
 
     let mut done = pin!(db.query_row_async("SELECT 1", (), |row| row.get::<_, i64>(0)));
@@ -107,42 +119,30 @@ fn a_future_carries_a_refusal_without_an_allocation() {
         done.as_mut().poll(&mut context),
         Poll::Ready(Ok(1))
     ));
-    let (again, made) = counted(|| done.as_mut().poll(&mut context));
     assert!(matches!(
-        again,
-        Poll::Ready(Err(GkSqliteError {
-            code: GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN,
-            ..
-        }))
+        done.as_mut().poll(&mut context),
+        Poll::Ready(Err(e)) if e.error_code() == GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN
     ));
-    assert_eq!(made, 0);
 }
 
-/// The panic is caught on the writer thread, and its text reaches the caller as it was: the fixed one without a copy.
+/// The panic is caught on the writer thread, and its text reaches the caller as it was.
 #[test]
 fn a_panicking_closure_tells_its_message() {
     let db = GkSqliteDb::open_in_memory().unwrap();
-    let fixed = db.transaction(|_| -> Result<(), GkSqliteError> { panic!("expected by the test") });
-    assert!(
-        matches!(
-            fixed,
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::PANIC_TRANSACTION_BODY,
-                cause: GkErrorCause::Text("expected by the test"),
+    for (panics, text) in [
+        (
+            (|| panic!("expected by the test")) as fn(),
+            ": expected by the test",
+        ),
+        (|| panic!("expected: {}", black_box(7)), ": expected: 7"),
+    ] {
+        let told = db
+            .transaction(move |_| -> Result<(), GkSqliteError> {
+                panics();
+                Ok(())
             })
-        ),
-        "{fixed:?}"
-    );
-    let built =
-        db.transaction(|_| -> Result<(), GkSqliteError> { panic!("expected: {}", black_box(7)) });
-    assert!(
-        matches!(
-            &built,
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::PANIC_TRANSACTION_BODY,
-                cause: GkErrorCause::Message(text),
-            }) if text == "expected: 7"
-        ),
-        "{built:?}"
-    );
+            .unwrap_err();
+        assert_eq!(told.error_code(), GkSqliteErrorCode::PANIC_TRANSACTION_BODY);
+        assert!(told.to_string().ends_with(text), "{told}");
+    }
 }

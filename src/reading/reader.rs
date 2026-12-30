@@ -11,6 +11,7 @@ use crate::helpers::{
 };
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::{Connection, OpenFlags, Params, Row, Rows};
+use std::io;
 use std::{
     cell::{Cell, RefCell, UnsafeCell},
     ptr,
@@ -367,7 +368,7 @@ pub(crate) fn with_slot<R>(
 /// Whether `result` is the refusal of a read while another of the same thread and database is under way: its row
 /// callback called back.
 pub(crate) fn refused_in_callback<T>(result: &Result<T, GkSqliteError>) -> bool {
-    matches!(result, Err(GkSqliteError { cause: GkErrorCause::Text(why), .. }) if *why == error::READ_IN_CALLBACK)
+    matches!(result, Err(e) if e.is_invalid(error::READ_IN_CALLBACK))
 }
 
 /// Remembers what this thread's last write of database `id` reported, in its slot, made first if there is none. `None`:
@@ -387,6 +388,11 @@ pub(crate) fn note_last_write(
         .store(last_insert_rowid, Ordering::Relaxed);
     slot.changes.store(changes, Ordering::Relaxed);
     Some(created)
+}
+
+/// Whether this thread is exiting and its slots, of every database, are gone.
+pub(crate) fn thread_is_exiting() -> bool {
+    SLOTS.try_with(|_| ()).is_err()
 }
 
 /// Whether this thread's transaction on database `id` was rolled back without its asking, and it has yet to be told.
@@ -435,9 +441,10 @@ pub(crate) fn set_thread_memory(
             (_, None) => Ok(()),
         }
     });
-    applied.unwrap_or(Err(GkSqliteError::invalid(
-        error::MEMORY_CHANGE_IN_CALLBACK,
-    )))
+    match applied {
+        Some(applied) => Ok(applied?),
+        None => Err(GkSqliteError::invalid(error::MEMORY_CHANGE_IN_CALLBACK)),
+    }
 }
 
 /// This thread's own memory budget for its reader of database `id`, if it set one.
@@ -534,7 +541,7 @@ impl GkSqliteReader {
                 Some(slot_in(&mut map, target.id, target.registry))
             })
             .map_err(|_| GkSqliteErrorCode::PANIC_THREAD_EXITING.error())?
-            .ok_or(GkSqliteError::invalid(error::READ_IN_CALLBACK))?;
+            .ok_or_else(|| GkSqliteError::invalid(error::READ_IN_CALLBACK))?;
         *created = made;
         // BRANCH: an outer read of this database on this thread holds the connection
         let Some(mut slot) = slot.enter() else {
@@ -577,7 +584,7 @@ impl GkSqliteReader {
             && let Err(e) = budget.pragmas().apply(&reader.conn)
         {
             owned.reader = None;
-            return Err(e);
+            return Err(e.into());
         }
         let conn = &mut reader.conn;
         let result = f(conn);
@@ -614,27 +621,28 @@ impl GkReaders for GkSqliteReader {
         }
     }
 
-    fn query_row<T, P, F>(conn: &Connection, sql: &str, params: P, f: F) -> Result<T, GkSqliteError>
+    fn query_row<T, P, F>(conn: &Connection, sql: &str, params: P, f: F) -> io::Result<T>
     where
         P: Params,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
-        let mut stmt = conn.prepare_cached(sql)?;
-        first_row(stmt.query(params)?, f)
+        let mut stmt = conn.prepare_cached(sql).map_err(GkSqliteError::from)?;
+        Ok(first_row(
+            stmt.query(params).map_err(GkSqliteError::from)?,
+            f,
+        )?)
     }
 
-    fn query_map<T, P, F>(
-        conn: &Connection,
-        sql: &str,
-        params: P,
-        f: F,
-    ) -> Result<Vec<T>, GkSqliteError>
+    fn query_map<T, P, F>(conn: &Connection, sql: &str, params: P, f: F) -> io::Result<Vec<T>>
     where
         P: Params,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
     {
-        let mut stmt = conn.prepare_cached(sql)?;
-        all_rows(stmt.query(params)?, f)
+        let mut stmt = conn.prepare_cached(sql).map_err(GkSqliteError::from)?;
+        Ok(all_rows(
+            stmt.query(params).map_err(GkSqliteError::from)?,
+            f,
+        )?)
     }
 }
 

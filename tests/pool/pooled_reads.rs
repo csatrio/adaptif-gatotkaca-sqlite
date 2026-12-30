@@ -6,8 +6,7 @@ use crate::fixtures::block_on;
 use crate::fixtures::open_with;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkDbAsyncRead, GkErrorCause, GkReadPool, GkSqliteConfig, GkSqliteDb, GkSqliteError,
-    GkSqliteErrorCode,
+    GkArc, GkDbAsyncRead, GkReadPool, GkSqliteConfig, GkSqliteDb, GkSqliteError, GkSqliteErrorCode,
 };
 use adaptif_gatotkaca_threadpool::GkThreadPool;
 use std::{
@@ -148,10 +147,7 @@ fn a_pooled_read_is_refused_inside_the_threads_transaction() {
     assert!(
         matches!(
             read,
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::INVALID_INPUT,
-                ..
-            })
+            Err(ref e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
         ),
         "{read:?}"
     );
@@ -163,14 +159,12 @@ fn a_panicking_read_is_an_error_and_the_thread_goes_on() {
     let (_dir, db) = open_seeded();
     let pool = pool(1, 4);
     let read: Result<(), _> = block_on(db.read_on(&pool, |_| panic!("expected by the test")));
-    // The panic's own text is the cause: a fixed one as it is, without a copy.
+    // The panic's own text is the cause.
     assert!(
         matches!(
             &read,
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::PANIC_POOLED_READ,
-                cause: GkErrorCause::Text("expected by the test"),
-            })
+            Err(e) if e.error_code() == GkSqliteErrorCode::PANIC_POOLED_READ
+                && e.to_string().ends_with(": expected by the test")
         ),
         "{read:?}"
     );
@@ -179,10 +173,8 @@ fn a_panicking_read_is_an_error_and_the_thread_goes_on() {
     assert!(
         matches!(
             &read,
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::PANIC_POOLED_READ,
-                cause: GkErrorCause::Message(text),
-            }) if text == "expected: 7"
+            Err(e) if e.error_code() == GkSqliteErrorCode::PANIC_POOLED_READ
+                && e.to_string().ends_with(": expected: 7")
         ),
         "{read:?}"
     );
@@ -237,10 +229,7 @@ fn a_thread_pool_given_to_the_read_pool_outlives_it() {
     assert!(
         matches!(
             read,
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::READ_NOT_RUN,
-                ..
-            })
+            Err(ref e) if e.error_code() == GkSqliteErrorCode::READ_NOT_RUN
         ),
         "{read:?}"
     );
@@ -322,10 +311,7 @@ fn a_database_taken_out_of_its_gkarc_refuses_reads_that_would_outlive_the_call()
     assert!(
         matches!(
             read,
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::INVALID_INPUT,
-                ..
-            })
+            Err(ref e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
         ),
         "{read:?}"
     );
@@ -333,10 +319,7 @@ fn a_database_taken_out_of_its_gkarc_refuses_reads_that_would_outlive_the_call()
     assert!(
         matches!(
             begun,
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::INVALID_INPUT,
-                ..
-            })
+            Err(ref e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
         ),
         "{:?}",
         begun.err()
@@ -442,11 +425,8 @@ fn a_pooled_read_whose_panic_payload_panics_when_dropped_still_answers() {
     let answer = std::pin::pin!(read).poll(&mut Context::from_waker(Waker::noop()));
     assert!(
         matches!(
-            answer,
-            Poll::Ready(Err(GkSqliteError {
-                code: GkSqliteErrorCode::PANIC_POOLED_READ,
-                ..
-            }))
+            &answer,
+            Poll::Ready(Err(e)) if e.error_code() == GkSqliteErrorCode::PANIC_POOLED_READ
         ),
         "{answer:?}"
     );

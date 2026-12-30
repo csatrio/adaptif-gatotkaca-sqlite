@@ -5,8 +5,9 @@
 // ============================================================================
 
 use crate::contracts::GkParams;
-use crate::{GkSqliteError, GkSqliteRowRecord, GkSqliteWriteOutcome};
+use crate::{GkSqliteRowRecord, GkSqliteWriteOutcome};
 use rusqlite::Row;
+use std::io;
 
 // ============================================================================
 // Contract Definition
@@ -20,11 +21,7 @@ pub trait GkStatements {
     /// The statement is classified by its text and a thread-local cache first, then, when those cannot tell, by
     /// `conn.prepare(sql)` on the reader: not `prepare_cached`, so that a write's statement does not fill the reader's
     /// statement cache. Returns `GkSqliteWriteOutcome` containing rows affected and assigned sequence token.
-    fn execute(
-        &self,
-        sql: &str,
-        params: impl GkParams,
-    ) -> Result<GkSqliteWriteOutcome, GkSqliteError>;
+    fn execute(&self, sql: &str, params: impl GkParams) -> io::Result<GkSqliteWriteOutcome>;
 
     /// Executes an arbitrary batch of statements.
     /// Non-readonly batches are routed to the dedicated writer thread.
@@ -32,35 +29,32 @@ pub trait GkStatements {
     /// A batch without transaction control is atomic, and shares its commit with other writes. One with `BEGIN`,
     /// `COMMIT` and the like runs as SQLite runs a script: it stops at the first error, and a transaction it leaves
     /// open stays this thread's.
-    fn execute_batch(&self, sql: &str) -> Result<GkSqliteWriteOutcome, GkSqliteError>;
+    fn execute_batch(&self, sql: &str) -> io::Result<GkSqliteWriteOutcome>;
 
     /// Runs an `INSERT` of one row and returns its rowid. A statement that inserts no row (`INSERT OR IGNORE` on a
     /// duplicate) or several is `StatementChangedRows(n)`, as rusqlite's `Statement::insert` has it.
-    fn execute_insert(&self, sql: &str, params: impl GkParams) -> Result<i64, GkSqliteError>;
+    fn execute_insert(&self, sql: &str, params: impl GkParams) -> io::Result<i64>;
 
     /// Executes a read query expecting a single row on a thread-local reader connection.
     /// A write this thread was acknowledged for is already committed, so the read sees it.
-    fn query_row<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteError>
+    fn query_row<T, P, F>(&self, sql: &str, params: P, f: F) -> io::Result<T>
     where
         P: GkParams,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>;
 
     /// Executes a read query mapping all rows on a thread-local reader connection.
-    fn query_map<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<Vec<T>, GkSqliteError>
+    fn query_map<T, P, F>(&self, sql: &str, params: P, f: F) -> io::Result<Vec<T>>
     where
         P: GkParams,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>;
 
     /// Executes a read query returning concrete row records.
-    fn query_records(
-        &self,
-        sql: &str,
-        params: impl GkParams,
-    ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteError>;
+    fn query_records(&self, sql: &str, params: impl GkParams)
+    -> io::Result<Vec<GkSqliteRowRecord>>;
 
     /// A query that must return exactly one row, as rusqlite's `query_one`: `QueryReturnedNoRows` without one,
     /// `QueryReturnedMoreThanOneRow` with more.
-    fn query_one<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteError>
+    fn query_one<T, P, F>(&self, sql: &str, params: P, f: F) -> io::Result<T>
     where
         P: GkParams,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>;
@@ -73,14 +67,14 @@ pub trait GkDatabaseStatements: GkStatements {
         &self,
         sql: &str,
         params: impl IntoIterator<Item = P>,
-    ) -> Result<GkSqliteWriteOutcome, GkSqliteError>;
+    ) -> io::Result<GkSqliteWriteOutcome>;
 
     /// `query_row` with a closure that returns an error type of the caller's, as rusqlite's `query_row_and_then`.
     fn query_row_and_then<T, E, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, E>
     where
         P: GkParams,
         F: FnOnce(&Row<'_>) -> Result<T, E>,
-        E: From<GkSqliteError>;
+        E: From<io::Error>;
 
     /// `query_map` with a closure that returns an error type of the caller's, as rusqlite's `Statement::query_and_then`
     /// collected: the rows up to the first error, which is returned.
@@ -88,5 +82,5 @@ pub trait GkDatabaseStatements: GkStatements {
     where
         P: GkParams,
         F: FnMut(&Row<'_>) -> Result<T, E>,
-        E: From<GkSqliteError>;
+        E: From<io::Error>;
 }

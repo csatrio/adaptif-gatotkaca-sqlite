@@ -58,7 +58,6 @@
 
 use crate::contracts::constants;
 use crate::contracts::*;
-use crate::error;
 use crate::helpers::channel::{send_end_marker, send_slot};
 use crate::helpers::refcount::intrusive_refcount;
 use crate::helpers::text::write_all;
@@ -87,37 +86,29 @@ static QUEUE_ID: AtomicU64 = AtomicU64::new(1);
 
 impl GkQueueError {
     /// The receiver is gone.
-    pub const CLOSED: Self = Self(1);
+    pub const CLOSED: Self = Self(GkSqliteErrorCode::QUEUE_CLOSED.0);
 
     /// Every [`GkWriterTx`] is gone and nothing is left to receive.
-    pub const DISCONNECTED: Self = Self(2);
+    pub const DISCONNECTED: Self = Self(GkSqliteErrorCode::QUEUE_DISCONNECTED.0);
 
     /// `recv_timeout` found nothing in time.
-    pub const TIMEOUT: Self = Self(3);
+    pub const TIMEOUT: Self = Self(GkSqliteErrorCode::QUEUE_TIMEOUT.0);
 
     /// The channel's memory had no room.
-    pub const OUT_OF_MEMORY: Self = Self(4);
+    pub const OUT_OF_MEMORY: Self = Self(GkSqliteErrorCode::QUEUE_OUT_OF_MEMORY.0);
 
     /// The configuration cannot be used (capacity 0, or rejected by the channel).
-    pub const INVALID_CONFIG: Self = Self(5);
+    pub const INVALID_CONFIG: Self = Self(GkSqliteErrorCode::QUEUE_INVALID_CONFIG.0);
 }
 
 impl GkErrorCode for GkQueueError {
     #[inline(always)]
-    fn code(self) -> u8 {
+    fn code(self) -> i32 {
         self.0
     }
 
     fn message(self) -> &'static str {
-        // BRANCH: one arm per named constant
-        match self.0 {
-            1 => error::QUEUE_CLOSED,
-            2 => error::QUEUE_DISCONNECTED,
-            3 => error::QUEUE_TIMEOUT,
-            4 => error::QUEUE_OUT_OF_MEMORY,
-            5 => error::QUEUE_CONFIG_INVALID,
-            _ => error::QUEUE_ERROR_UNKNOWN,
-        }
+        GkSqliteErrorCode(self.0).message()
     }
 }
 
@@ -127,7 +118,7 @@ impl fmt::Debug for GkQueueError {
             f,
             &[
                 constants::QUEUE_ERROR_DEBUG_START,
-                GkDecimal::from(u32::from(self.0)).as_str(),
+                GkSqliteErrorCode(self.0).row().name,
                 constants::COLON_SPACE,
                 self.message(),
                 constants::CLOSE_PAREN,

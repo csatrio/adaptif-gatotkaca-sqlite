@@ -9,12 +9,13 @@ use crate::contracts::constants;
 use crate::contracts::*;
 use crate::helpers::{blocking::refuse_if_blocking_forbidden, sql::replay_sql};
 use crate::{
-    queue, reader,
+    error, queue, reader,
     router::{self, is_explicit_transaction_sql},
     writer::records_from_conn,
 };
 use rusqlite::{Connection, Row};
 use std::cell::Cell;
+use std::io;
 
 // ============================================================================
 // Writes And Reads Definition
@@ -68,7 +69,14 @@ impl GkSqliteDb {
             Some(done) => done?,
             None => self
                 .writer
-                .call(|reply| GkSqliteMsg::Write { caller, cmd, reply })?,
+                .call(|reply| GkSqliteMsg::Write { caller, cmd, reply })
+                .inspect_err(|e| {
+                    // BRANCH: a transaction that cannot be followed, begun as this thread exits. The writer refuses what
+                    // the thread had queued behind it; what it sends now, told, is not that, and runs.
+                    if e.is_invalid(error::SLOTLESS_TRANSACTION) && reader::thread_is_exiting() {
+                        GkCallerId::renew();
+                    }
+                })?,
         };
         if !control {
             self.note_write(&outcome);
@@ -214,31 +222,27 @@ impl GkSqliteDb {
 }
 
 impl GkStatements for GkSqliteDb {
-    fn execute(
-        &self,
-        sql: &str,
-        params: impl GkParams,
-    ) -> Result<GkSqliteWriteOutcome, GkSqliteError> {
+    fn execute(&self, sql: &str, params: impl GkParams) -> io::Result<GkSqliteWriteOutcome> {
         self.tell_owed_before(sql)?;
-        self.execute_now(sql, params)
+        Ok(self.execute_now(sql, params)?)
     }
 
-    fn execute_batch(&self, sql: &str) -> Result<GkSqliteWriteOutcome, GkSqliteError> {
+    fn execute_batch(&self, sql: &str) -> io::Result<GkSqliteWriteOutcome> {
         self.tell_owed_before(sql)?;
-        self.execute_batch_now(sql)
+        Ok(self.execute_batch_now(sql)?)
     }
 
-    fn execute_insert(&self, sql: &str, params: impl GkParams) -> Result<i64, GkSqliteError> {
-        inserted_rowid(self.execute(sql, params)?)
+    fn execute_insert(&self, sql: &str, params: impl GkParams) -> io::Result<i64> {
+        Ok(inserted_rowid(self.execute(sql, params)?)?)
     }
 
-    fn query_row<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteError>
+    fn query_row<T, P, F>(&self, sql: &str, params: P, f: F) -> io::Result<T>
     where
         P: GkParams,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
         self.tell_owed()?;
-        let params = params.into_params()?;
+        let params = params.into_params().map_err(GkSqliteError::from)?;
 
         // BRANCH: Write statement returning data (e.g. INSERT ... RETURNING) -> route to writer
         if !self.classify_statement(sql)? {
@@ -247,20 +251,20 @@ impl GkStatements for GkSqliteDb {
                 params,
             };
             let records = self.query_on_writer(cmd)?;
-            return Self::map_first_record(records, f);
+            return Ok(Self::map_first_record(records, f)?);
         }
 
         // Execute directly on thread-local reader connection
-        self.with_reader(|conn| reader::query_row_bound(conn, sql, &params, f))
+        Ok(self.with_reader(|conn| reader::query_row_bound(conn, sql, &params, f))?)
     }
 
-    fn query_map<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<Vec<T>, GkSqliteError>
+    fn query_map<T, P, F>(&self, sql: &str, params: P, f: F) -> io::Result<Vec<T>>
     where
         P: GkParams,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
     {
         self.tell_owed()?;
-        let params = params.into_params()?;
+        let params = params.into_params().map_err(GkSqliteError::from)?;
 
         if !self.classify_statement(sql)? {
             let cmd = GkSqliteReadCommand::QueryAll {
@@ -268,19 +272,19 @@ impl GkStatements for GkSqliteDb {
                 params,
             };
             let records = self.query_on_writer(cmd)?;
-            return Self::map_records(records, f);
+            return Ok(Self::map_records(records, f)?);
         }
 
-        self.with_reader(|conn| reader::query_map_bound(conn, sql, &params, f))
+        Ok(self.with_reader(|conn| reader::query_map_bound(conn, sql, &params, f))?)
     }
 
     fn query_records(
         &self,
         sql: &str,
         params: impl GkParams,
-    ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteError> {
+    ) -> io::Result<Vec<GkSqliteRowRecord>> {
         self.tell_owed()?;
-        let params_val = params.into_params()?;
+        let params_val = params.into_params().map_err(GkSqliteError::from)?;
 
         // BRANCH: Write statement returning data (e.g. INSERT RETURNING) routes to writer
         if !self.classify_statement(sql)? {
@@ -288,14 +292,14 @@ impl GkStatements for GkSqliteDb {
                 sql: GkSqlText::from_copy(sql),
                 params: params_val,
             };
-            return self.query_on_writer(cmd);
+            return Ok(self.query_on_writer(cmd)?);
         }
 
         // BRANCH: Execute directly on thread-local reader connection
-        self.with_reader(|conn| records_from_conn(conn, sql, &params_val))
+        Ok(self.with_reader(|conn| records_from_conn(conn, sql, &params_val))?)
     }
 
-    fn query_one<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteError>
+    fn query_one<T, P, F>(&self, sql: &str, params: P, f: F) -> io::Result<T>
     where
         P: GkParams,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
@@ -309,7 +313,7 @@ impl GkStatements for GkSqliteDb {
             }
             None => Err(rusqlite::Error::QueryReturnedMoreThanOneRow),
         })?;
-        value.ok_or(GkSqliteError::from(rusqlite::Error::QueryReturnedNoRows))
+        value.ok_or_else(|| GkSqliteError::from(rusqlite::Error::QueryReturnedNoRows).into())
     }
 }
 
@@ -318,22 +322,23 @@ impl GkDatabaseStatements for GkSqliteDb {
         &self,
         sql: &str,
         params: impl IntoIterator<Item = P>,
-    ) -> Result<GkSqliteWriteOutcome, GkSqliteError> {
+    ) -> io::Result<GkSqliteWriteOutcome> {
         self.tell_owed()?;
         // One text for every row: shared, so that a clone is a count, and the writer sees the same text each time.
         let shared = GkSqlText::shared(sql);
         let statements = params
             .into_iter()
             .map(|p| Ok((shared.clone(), p.into_params()?)))
-            .collect::<rusqlite::Result<_>>()?;
-        self.send_write(GkSqliteWriteCommand::TransactionStatements { statements })
+            .collect::<rusqlite::Result<_>>()
+            .map_err(GkSqliteError::from)?;
+        Ok(self.send_write(GkSqliteWriteCommand::TransactionStatements { statements })?)
     }
 
     fn query_row_and_then<T, E, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, E>
     where
         P: GkParams,
         F: FnOnce(&Row<'_>) -> Result<T, E>,
-        E: From<GkSqliteError>,
+        E: From<io::Error>,
     {
         let mut outcome = None;
         self.query_row(sql, params, |row| {
@@ -341,18 +346,14 @@ impl GkDatabaseStatements for GkSqliteDb {
             Ok(())
         })?;
         // `query_row` succeeded, so the closure ran.
-        outcome.unwrap_or_else(|| {
-            Err(E::from(GkSqliteError::from(
-                rusqlite::Error::QueryReturnedNoRows,
-            )))
-        })
+        outcome.unwrap_or_else(|| Err(E::from(io::Error::from(GkSqliteErrorCode::NO_ROWS))))
     }
 
     fn query_and_then<T, E, P, F>(&self, sql: &str, params: P, mut f: F) -> Result<Vec<T>, E>
     where
         P: GkParams,
         F: FnMut(&Row<'_>) -> Result<T, E>,
-        E: From<GkSqliteError>,
+        E: From<io::Error>,
     {
         let mut rows = Vec::new();
         let mut failed = None;
@@ -448,14 +449,14 @@ impl GkSqliteDb {
 }
 
 impl GkSessions for GkSqliteDb {
-    fn begin_session(&self) -> Result<u64, GkSqliteError> {
+    fn begin_session(&self) -> io::Result<u64> {
         self.begin_session_with_behavior(rusqlite::TransactionBehavior::Immediate)
     }
 
     fn begin_session_with_behavior(
         &self,
         behavior: rusqlite::TransactionBehavior,
-    ) -> Result<u64, GkSqliteError> {
+    ) -> io::Result<u64> {
         // Before anything is sent: a session begun for a caller that panics in the wait would be nobody's to end.
         refuse_if_blocking_forbidden(
             constants::CALL_BEGIN_SESSION,
@@ -463,11 +464,11 @@ impl GkSessions for GkSqliteDb {
         );
         self.tell_owed()?;
         let caller = self.caller();
-        self.writer.call(|reply| GkSqliteMsg::BeginSession {
+        Ok(self.writer.call(|reply| GkSqliteMsg::BeginSession {
             caller,
             behavior,
             reply,
-        })
+        })?)
     }
 
     fn session_execute(
@@ -475,12 +476,12 @@ impl GkSessions for GkSqliteDb {
         session_id: u64,
         sql: &str,
         params: impl GkParams,
-    ) -> Result<GkSqliteWriteOutcome, GkSqliteError> {
+    ) -> io::Result<GkSqliteWriteOutcome> {
         let cmd = GkSqliteWriteCommand::Execute {
             sql: GkSqlText::from_copy(sql),
-            params: params.into_params()?,
+            params: params.into_params().map_err(GkSqliteError::from)?,
         };
-        self.session_write(session_id, cmd)
+        Ok(self.session_write(session_id, cmd)?)
     }
 
     fn session_execute_insert(
@@ -488,19 +489,21 @@ impl GkSessions for GkSqliteDb {
         session_id: u64,
         sql: &str,
         params: impl GkParams,
-    ) -> Result<i64, GkSqliteError> {
-        inserted_rowid(self.session_execute(session_id, sql, params)?)
+    ) -> io::Result<i64> {
+        Ok(inserted_rowid(
+            self.session_execute(session_id, sql, params)?,
+        )?)
     }
 
     fn session_execute_batch(
         &self,
         session_id: u64,
         sql: &str,
-    ) -> Result<GkSqliteWriteOutcome, GkSqliteError> {
+    ) -> io::Result<GkSqliteWriteOutcome> {
         let cmd = GkSqliteWriteCommand::ExecuteBatch {
             sql: GkSqlText::from_copy(sql),
         };
-        self.session_write(session_id, cmd)
+        Ok(self.session_write(session_id, cmd)?)
     }
 
     fn session_query_map<T, P, F>(
@@ -509,17 +512,17 @@ impl GkSessions for GkSqliteDb {
         sql: &str,
         params: P,
         f: F,
-    ) -> Result<Vec<T>, GkSqliteError>
+    ) -> io::Result<Vec<T>>
     where
         P: GkParams,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
     {
         let cmd = GkSqliteReadCommand::QueryAll {
             sql: GkSqlText::from_copy(sql),
-            params: params.into_params()?,
+            params: params.into_params().map_err(GkSqliteError::from)?,
         };
         let records = self.session_query(session_id, cmd)?;
-        Self::map_records(records, f)
+        Ok(Self::map_records(records, f)?)
     }
 
     fn session_query_records(
@@ -527,12 +530,12 @@ impl GkSessions for GkSqliteDb {
         session_id: u64,
         sql: &str,
         params: impl GkParams,
-    ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteError> {
+    ) -> io::Result<Vec<GkSqliteRowRecord>> {
         let cmd = GkSqliteReadCommand::QueryAll {
             sql: GkSqlText::from_copy(sql),
-            params: params.into_params()?,
+            params: params.into_params().map_err(GkSqliteError::from)?,
         };
-        self.session_query(session_id, cmd)
+        Ok(self.session_query(session_id, cmd)?)
     }
 
     fn session_query_row<T, P, F>(
@@ -541,37 +544,29 @@ impl GkSessions for GkSqliteDb {
         sql: &str,
         params: P,
         f: F,
-    ) -> Result<T, GkSqliteError>
+    ) -> io::Result<T>
     where
         P: GkParams,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
         let cmd = GkSqliteReadCommand::QueryRow {
             sql: GkSqlText::from_copy(sql),
-            params: params.into_params()?,
+            params: params.into_params().map_err(GkSqliteError::from)?,
         };
         let records = self.session_query(session_id, cmd)?;
-        Self::map_first_record(records, f)
+        Ok(Self::map_first_record(records, f)?)
     }
 
-    fn session_savepoint(
-        &self,
-        session_id: u64,
-        action: GkSavepointAction,
-    ) -> Result<(), GkSqliteError> {
+    fn session_savepoint(&self, session_id: u64, action: GkSavepointAction) -> io::Result<()> {
         self.tell_owed()?;
-        self.writer.call(|reply| GkSqliteMsg::SessionSavepoint {
+        Ok(self.writer.call(|reply| GkSqliteMsg::SessionSavepoint {
             session_id,
             action,
             reply,
-        })
+        })?)
     }
 
-    fn end_session(
-        &self,
-        session_id: u64,
-        commit: bool,
-    ) -> Result<GkSqliteWriteOutcome, GkSqliteError> {
+    fn end_session(&self, session_id: u64, commit: bool) -> io::Result<GkSqliteWriteOutcome> {
         // BRANCH: not committed, and not left open either: the caller takes a failed end for the end
         let owed = if commit { self.tell_owed() } else { Ok(()) };
         let ended = self.writer.call(|reply| GkSqliteMsg::EndSession {
@@ -579,6 +574,6 @@ impl GkSessions for GkSqliteDb {
             commit: commit && owed.is_ok(),
             reply: Some(reply),
         });
-        owed.and(ended)
+        Ok(owed.and(ended)?)
     }
 }

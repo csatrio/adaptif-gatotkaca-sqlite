@@ -4,11 +4,11 @@
 
 use crate::contracts::constants;
 use crate::contracts::*;
-use crate::error;
 use crate::helpers::connection::is_known_pragma;
 use crate::helpers::sqlscan::{valid_pragma_name, valid_pragma_text};
 use rusqlite::Connection;
 use std::fmt;
+use std::io;
 
 // ============================================================================
 // Error Definition
@@ -16,28 +16,23 @@ use std::fmt;
 
 impl GkPragmaError {
     /// A pragma name in `extra` is empty, too long or not `[A-Za-z_][A-Za-z0-9_]*`.
-    pub const INVALID_NAME: Self = Self(1);
+    pub const INVALID_NAME: Self = Self(GkSqliteErrorCode::PRAGMA_INVALID_NAME.0);
 
     /// A value is out of range, or an `extra` text value is empty, too long or has characters outside `[A-Za-z0-9_.-]`.
-    pub const INVALID_VALUE: Self = Self(2);
+    pub const INVALID_VALUE: Self = Self(GkSqliteErrorCode::PRAGMA_INVALID_VALUE.0);
 
     /// An `extra` entry names a pragma that has a typed field (set it through the field instead).
-    pub const FORBIDDEN: Self = Self(3);
+    pub const FORBIDDEN: Self = Self(GkSqliteErrorCode::PRAGMA_FORBIDDEN.0);
 }
 
 impl GkErrorCode for GkPragmaError {
-    fn code(self) -> u8 {
+    #[inline(always)]
+    fn code(self) -> i32 {
         self.0
     }
 
     fn message(self) -> &'static str {
-        // BRANCH: map the code to its message
-        match self.0 {
-            1 => error::PRAGMA_NAME_INVALID,
-            2 => error::PRAGMA_VALUE_INVALID,
-            3 => error::PRAGMA_HAS_A_FIELD,
-            _ => error::PRAGMA_ERROR_UNKNOWN,
-        }
+        GkSqliteErrorCode(self.0).message()
     }
 }
 
@@ -48,13 +43,6 @@ impl fmt::Display for GkPragmaError {
 }
 
 impl std::error::Error for GkPragmaError {}
-
-/// A pragma value that does not validate is the caller's invalid input.
-impl From<GkPragmaError> for GkSqliteError {
-    fn from(err: GkPragmaError) -> Self {
-        Self::invalid(err.message())
-    }
-}
 
 // ============================================================================
 // Pragma Set
@@ -285,16 +273,18 @@ impl GkPragmaSet for GkSqlitePragmas {
         Ok(())
     }
 
-    fn apply(&self, conn: &Connection) -> Result<(), GkSqliteError> {
+    fn apply(&self, conn: &Connection) -> io::Result<()> {
         self.validate()
             .map_err(|err| GkSqliteError::invalid(err.message()))?;
         // SQLite ignores a pragma it does not know, with no error: a misspelt extra would do nothing, unnoticed.
         for (name, _) in &self.extra {
             if !is_known_pragma(conn, name) {
-                return Err(GkSqliteErrorCode::UNKNOWN_PRAGMA.because(name.clone().into()));
+                return Err(GkSqliteErrorCode::UNKNOWN_PRAGMA
+                    .because(name.clone().into())
+                    .into());
             }
         }
-        self.for_each_step(|name, arg| {
+        Ok(self.for_each_step(|name, arg| {
             // BRANCH: integer or keyword argument
             match arg {
                 // SQLite answers a journal mode it cannot set with the one it kept, not with an error: that is
@@ -313,7 +303,7 @@ impl GkPragmaSet for GkSqlitePragmas {
                 GkPragmaArg::Text(v) => Ok(conn.pragma_update(None, name, v)?),
                 GkPragmaArg::Int(v) => Ok(conn.pragma_update(None, name, v)?),
             }
-        })
+        })?)
     }
 
     fn to_sql_statements(&self) -> Result<Vec<String>, GkPragmaError> {

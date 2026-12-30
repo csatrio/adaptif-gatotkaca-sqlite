@@ -90,10 +90,7 @@ fn any_to_sql_value_binds_in_every_parameter_form() {
     assert!(
         matches!(
             too_big,
-            Err(GkSqliteError {
-                cause: GkErrorCause::Sqlite(rusqlite::Error::ToSqlConversionFailure(_)),
-                ..
-            })
+            Err(ref e) if matches!(e.sqlite_error(), Some(rusqlite::Error::ToSqlConversionFailure(_)))
         ),
         "{too_big:?}"
     );
@@ -207,10 +204,7 @@ fn any_to_sql_type_binds_through_the_wrapper() {
     assert!(
         matches!(
             refused,
-            Err(GkSqliteError {
-                cause: GkErrorCause::Sqlite(rusqlite::Error::ToSqlConversionFailure(_)),
-                ..
-            })
+            Err(ref e) if matches!(e.sqlite_error(), Some(rusqlite::Error::ToSqlConversionFailure(_)))
         ),
         "{refused:?}"
     );
@@ -269,13 +263,19 @@ fn a_type_of_a_rusqlite_feature_binds_too() {
 
 #[derive(Debug)]
 enum MyError {
-    Db(GkSqliteError),
+    Db(std::io::Error),
     Odd(i64),
+}
+
+impl From<std::io::Error> for MyError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Db(e)
+    }
 }
 
 impl From<GkSqliteError> for MyError {
     fn from(e: GkSqliteError) -> Self {
-        Self::Db(e)
+        Self::Db(e.into())
     }
 }
 
@@ -296,18 +296,12 @@ fn query_helpers_behave_as_rusqlites() {
     });
     assert!(matches!(
         none,
-        Err(GkSqliteError {
-            cause: GkErrorCause::Sqlite(rusqlite::Error::QueryReturnedNoRows),
-            ..
-        })
+        Err(e) if matches!(e.sqlite_error(), Some(rusqlite::Error::QueryReturnedNoRows))
     ));
     let many = db.query_one("SELECT name FROM t", (), |r| r.get::<_, String>(0));
     assert!(matches!(
         many,
-        Err(GkSqliteError {
-            cause: GkErrorCause::Sqlite(rusqlite::Error::QueryReturnedMoreThanOneRow),
-            ..
-        })
+        Err(e) if matches!(e.sqlite_error(), Some(rusqlite::Error::QueryReturnedMoreThanOneRow))
     ));
 
     let checked: Result<i64, MyError> =
@@ -347,13 +341,7 @@ fn query_helpers_behave_as_rusqlites() {
     let Err(MyError::Db(inner)) = failed else {
         panic!("{failed:?}");
     };
-    assert!(matches!(
-        inner,
-        GkSqliteError {
-            code: GkSqliteErrorCode::SQLITE,
-            ..
-        }
-    ));
+    assert!(inner.sqlite_error().is_some());
 }
 
 #[test]
@@ -520,10 +508,7 @@ fn a_setting_that_ends_the_open_transaction_is_refused() {
     let ended = db.apply_to_connections(|conn, _| conn.execute_batch("ROLLBACK"));
     assert!(matches!(
         ended,
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
     ));
     // The transaction is gone: what follows runs on its own.
     assert!(!db.in_transaction());
@@ -694,10 +679,7 @@ fn a_setting_that_leaves_a_transaction_open_is_refused() {
     let opened = db.apply_to_connections(|conn, _| conn.execute_batch("BEGIN"));
     assert!(matches!(
         opened,
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
     ));
     // Rolled back: writes commit, and the readers never got it.
     db.execute("INSERT INTO t (id, name) VALUES (1, 'a')", ())
@@ -1197,10 +1179,7 @@ fn a_small_system_sets_every_connections_memory_when_opening() {
         .build();
     assert!(matches!(
         bad,
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
     ));
 }
 
@@ -1240,17 +1219,11 @@ fn memory_is_changed_at_run_time_for_every_connection_and_for_one_thread() {
     assert_eq!(reader_memory(&db), (8 << 20, -4096));
     assert!(matches!(
         db.set_memory(GkMemoryBudget::new(0, 0)),
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
     ));
     assert!(matches!(
         db.set_thread_reader_memory(Some(GkMemoryBudget::new(-5, 10))),
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
     ));
 }
 
@@ -1357,10 +1330,7 @@ fn memory_is_sized_from_the_database_by_default() {
     for bad in [0, -1, i64::from(i32::MAX) + 1] {
         assert!(matches!(
             GkSqliteConfig::builder().max_auto_cache_kib(bad).build(),
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::INVALID_INPUT,
-                ..
-            })
+            Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
         ));
     }
 
@@ -1438,10 +1408,7 @@ fn a_journal_mode_sqlite_refuses_at_run_time_is_an_error() {
     assert!(
         matches!(
             &refused,
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::JOURNAL_MODE_REFUSED,
-                ..
-            })
+            Err(e) if e.error_code() == GkSqliteErrorCode::JOURNAL_MODE_REFUSED
         ),
         "{refused:?}"
     );
@@ -1554,10 +1521,7 @@ fn a_panic_on_a_connection_does_not_claim_a_rollback() {
     });
     assert!(matches!(
         outcome,
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::PANIC_CONNECTION_CLOSURE,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::PANIC_CONNECTION_CLOSURE
     ));
 }
 
@@ -1568,17 +1532,11 @@ fn the_temp_schema_is_not_copied_and_an_empty_database_serializes() {
     let nothing = None::<fn(rusqlite::backup::Progress)>;
     assert!(matches!(
         db.backup("TEMP", dir.path().join("copy.db"), nothing),
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
     ));
     assert!(matches!(
         db.serialize("temp"),
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
     ));
     let memory = GkSqliteDb::open_in_memory().unwrap();
     assert!(memory.serialize("main").unwrap().is_empty());

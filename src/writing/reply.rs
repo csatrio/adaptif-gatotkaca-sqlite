@@ -10,7 +10,6 @@
 
 use crate::contracts::constants;
 use crate::contracts::*;
-use crate::error;
 use crate::helpers::blocking::{blocking_forbidden, with_waiter};
 use crate::helpers::contain::contain;
 use crate::spin::wait_for_reply;
@@ -40,28 +39,23 @@ const POOLED_REPLIES: usize = 64;
 
 impl GkReplyError {
     /// The sender was dropped without sending a value (for example the writer thread died).
-    pub const DISCONNECTED: Self = Self(1);
+    pub const DISCONNECTED: Self = Self(GkSqliteErrorCode::REPLY_DISCONNECTED.0);
 
     /// The deadline passed before a value arrived; a value arriving later is dropped.
-    pub const TIMEOUT: Self = Self(2);
+    pub const TIMEOUT: Self = Self(GkSqliteErrorCode::REPLY_TIMEOUT.0);
 
     /// The writer thread caught a panic in the call this was the answer of, and goes on.
-    pub const PANICKED: Self = Self(3);
+    pub const PANICKED: Self = Self(GkSqliteErrorCode::REPLY_PANICKED.0);
 }
 
 impl GkErrorCode for GkReplyError {
-    fn code(self) -> u8 {
+    #[inline(always)]
+    fn code(self) -> i32 {
         self.0
     }
 
     fn message(self) -> &'static str {
-        // BRANCH: map the code to its message
-        match self.0 {
-            1 => error::REPLY_DISCONNECTED,
-            2 => error::REPLY_TIMEOUT,
-            3 => error::REPLY_PANICKED,
-            _ => error::REPLY_ERROR_UNKNOWN,
-        }
+        GkSqliteErrorCode(self.0).message()
     }
 }
 

@@ -5,13 +5,12 @@
 // ============================================================================
 
 use crate::GkArc;
-use crate::contracts::{
-    GkBackgroundErrors, GkSqliteCommitCounter, GkSqliteError, GkSqliteMsg, GkWriterTx,
-};
+use crate::contracts::{GkBackgroundErrors, GkSqliteCommitCounter, GkSqliteMsg, GkWriterTx};
 use crate::reader::GkSlotRegistry;
 use crate::setup::GkSetupList;
 use crate::writer::{GkWriterFlags, GkWriterSeat};
 use rusqlite::InterruptHandle;
+use std::io;
 use std::thread::JoinHandle;
 
 // ============================================================================
@@ -54,16 +53,16 @@ pub trait GkWriterControl {
     fn is_autocommit_mode(&self) -> bool;
 
     /// Turns autocommit mode on or off. It takes effect at once.
-    fn set_autocommit_mode(&self, enabled: bool) -> Result<(), GkSqliteError>;
+    fn set_autocommit_mode(&self, enabled: bool) -> io::Result<()>;
 
     /// Turns batching on or off at run time: see [`GkSqliteConfig::autobatch`](crate::GkSqliteConfig::autobatch).
-    fn set_autobatch(&self, enabled: bool) -> Result<(), GkSqliteError>;
+    fn set_autobatch(&self, enabled: bool) -> io::Result<()>;
 
     /// Whether writes of different callers may share a transaction.
     fn is_autobatch(&self) -> bool;
 
     /// A passive WAL checkpoint. It waits, up to `busy_timeout`, for a transaction another thread holds to end.
-    fn checkpoint(&self) -> Result<(), GkSqliteError>;
+    fn checkpoint(&self) -> io::Result<()>;
 }
 
 /// The handle of the writer thread.
@@ -79,5 +78,5 @@ pub trait GkWriterHandle: GkWriterControl {
 
     /// Stops the writer after it has run what is queued (an open session is rolled back instead) and joins it.
     /// `WRITER_DEAD` when the writer had panicked.
-    fn shutdown(&mut self) -> Result<(), GkSqliteError>;
+    fn shutdown(&mut self) -> io::Result<()>;
 }

@@ -7,7 +7,6 @@
 use crate::contracts::constants;
 use crate::helpers::sql::schema_sql;
 use rusqlite::Connection;
-use std::io::ErrorKind;
 
 // ============================================================================
 // Connection Definition
@@ -121,24 +120,4 @@ pub(crate) fn breaks_a_deferred_key(conn: &Connection) -> bool {
         )
     };
     code == rusqlite::ffi::SQLITE_OK && current != 0
-}
-
-/// The kind std would give an error of SQLite's. `Other` for what std has no kind for. So is an interrupted statement: `Interrupted` tells a reader to try again.
-pub(crate) fn sqlite_kind(error: &rusqlite::Error) -> ErrorKind {
-    use rusqlite::ErrorCode;
-    match error {
-        rusqlite::Error::QueryReturnedNoRows => ErrorKind::NotFound,
-        rusqlite::Error::SqliteFailure(failure, _) => match failure.code {
-            ErrorCode::DiskFull => ErrorKind::StorageFull,
-            ErrorCode::OutOfMemory => ErrorKind::OutOfMemory,
-            ErrorCode::ReadOnly => ErrorKind::ReadOnlyFilesystem,
-            ErrorCode::PermissionDenied | ErrorCode::AuthorizationForStatementDenied => {
-                ErrorKind::PermissionDenied
-            }
-            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => ErrorKind::InvalidData,
-            ErrorCode::DatabaseLocked => ErrorKind::ResourceBusy,
-            _ => ErrorKind::Other,
-        },
-        _ => ErrorKind::Other,
-    }
 }

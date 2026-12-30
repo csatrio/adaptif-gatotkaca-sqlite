@@ -69,9 +69,9 @@ Everything the crate does is a method of a trait in `contracts`, so bring those 
 
 ```rust
 use adaptif_gatotkaca_sqlite::contracts::*;
-use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb, GkSqliteError, GkSqliteWriteOutcome};
+use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb, GkSqliteWriteOutcome};
 
-fn main() -> Result<(), GkSqliteError> {
+fn main() -> std::io::Result<()> {
     // Open a WAL database with read/write routing
     let db = GkSqliteDb::open("app.db", GkSqliteConfig::default())?;
 
@@ -113,7 +113,7 @@ fn main() -> Result<(), GkSqliteError> {
 The types (`GkSqliteDb`, `GkTransaction`, `GkSqliteConfig`, ...) and the traits that say what they can do are in `adaptif_gatotkaca_sqlite::contracts`, one trait for each subject. The crate's root has every one of them too, and there is no other path. Without the trait in scope the compiler does not find the method, and names the trait to import. Take a trait instead of a type, and the code runs on whatever keeps it: this one on a database, a transaction or a savepoint.
 
 ```rust
-fn add_user(to: &impl GkStatements, name: &str) -> Result<i64, GkSqliteError> {
+fn add_user(to: &impl GkStatements, name: &str) -> std::io::Result<i64> {
     to.execute_insert("INSERT INTO users (name) VALUES (?1)", (name,))
 }
 ```
@@ -122,7 +122,7 @@ fn add_user(to: &impl GkStatements, name: &str) -> Result<i64, GkSqliteError> {
 |---|---|
 | `GkDatabase`, `GkStatements`, `GkDatabaseStatements`, `GkTransactions`, `GkSessions`, `GkWriterControl` | the database: opening, statements, transactions, sessions, the writer's modes |
 | `GkAsyncDatabase`, `GkAsyncTransactions`, `GkPooledReads` | its async API, and reads through a pool |
-| `GkErrorCode`, `GkErrorInbox`, `GkOptionalExtension` | errors: their codes, those no call returned, `optional()` |
+| `GkErrorInfo`, `GkErrorCode`, `GkErrorInbox`, `GkOptionalExtension` | errors: what one is, its code, those no call returned, `optional()` |
 | `GkConnectionAccess`, `GkConnectionState`, `GkConnectionSettings`, `GkPragmaStatements` | rusqlite's `Connection`, as the database mirrors it |
 | `GkSqlFunctions`, `GkWindowFunctions`, `GkCollations`, `GkLimits`, `GkExtensions`, `GkTracing`, `GkHooks`, `GkBackups`, `GkBlobs`, `GkSerialization` | the same, behind their cargo features |
 | `GkGuard`, `GkTransactionGuard`, `GkSavepointGuard`, and `GkAsync...` of each | the guards |
@@ -541,21 +541,29 @@ txn.commit().await?;
 
 ## Errors
 
-Every call returns a `GkSqliteError`: a `code`, which is a constant to compare with, and its `cause`.
+Every call returns `std::io::Result`. `kind()` is std's, and `error_code()` (the trait `GkErrorInfo`) says exactly which error it is:
 
 ```rust
 match db.execute("INSERT INTO users (id) VALUES (1)", ()) {
-    Err(e) if e.code == GkSqliteErrorCode::TIMEOUT => retry_later(),
-    Err(e) => eprintln!("{:?}: {e}", e.code), // SQLITE: SQLite error: UNIQUE constraint failed: users.id
+    Err(e) if e.error_code() == GkSqliteErrorCode::TIMEOUT => retry_later(),
+    Err(e) if e.error_code().code() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => already_there(),
+    Err(e) => eprintln!("{:?}: {e}", e.error_code()), // SQLITE_CONSTRAINT_NOTNULL: NOT NULL constraint failed: users.name
     Ok(_) => {}
 }
 ```
 
-It is a `std::error::Error` whose `source()` is the cause: SQLite's own error (`rusqlite::Error`, also as `GkErrorCause::Sqlite`) or the system's. A cause that is only a text, such as the message of a panic, has no `source()`: it is `GkErrorCause::Text` or `Message`, and is printed with the error. The crate's own errors allocate nothing, and a text with a value in it once; SQLite's errors come with the message rusqlite copied. In a function that returns `std::io::Result`, `?` turns it into a `std::io::Error` of a fitting kind (`TimedOut`, `NotFound` for no row, `StorageFull`, ...), with the whole error inside for `downcast`. The other way, a closure given to `transaction` may use `?` on `rusqlite` and on `std::io` calls.
+The code is an `i32`. SQLite's are its own extended result codes, all positive; the crate's are the constants of `GkSqliteErrorCode`, all negative, so no number means two things. It is not the system's error number: `raw_os_error()` is `None`.
+
+- **What is inside.** For an error of SQLite's or rusqlite's, the `rusqlite::Error` itself: `e.sqlite_error()` lends it, `e.downcast::<rusqlite::Error>()` takes it. Any other error of the crate prints its message and then its cause; a cause that is an error is its `source()`.
+- **The kind.** `TimedOut` for a wait that was too long, `NotFound` for no row, `AlreadyExists` for a key that is taken, `StorageFull`, `OutOfMemory`, `ReadOnlyFilesystem`, `PermissionDenied`, `InvalidData` for a damaged file, `InvalidInput`, `NotConnected` for a writer that stopped; `Other` where std has none.
+- **Closures.** One that is given a connection (`transaction`, `read`, `writer_connection`, ...) returns `Result<T, GkSqliteError>`. That is a `std::io::Error` in a wrapper of one field, there because Rust lets nobody write the conversion from `rusqlite::Error` to `std::io::Error`: with it, `?` works in the closure on rusqlite's calls and on std's. Where you call rusqlite yourself in a function that returns `std::io::Result`, write `.map_err(GkSqliteError::from)?`.
+- **Cost.** An error takes two small allocations, as any `std::io::Error` with a message does; a call that works makes none for it.
 
 | Code | Meaning |
 |---|---|
-| `SQLITE` | the statement failed in SQLite: the cause says how |
+| a positive number | the statement failed in SQLite: its extended result code, such as `SQLITE_CONSTRAINT_UNIQUE` |
+| `NO_ROWS`, `MORE_THAN_ONE_ROW` | the query did not return the one row asked for; `optional()` makes the first an `Ok(None)` |
+| `RUSQLITE` | another error of rusqlite's own, such as a column of another type: `sqlite_error()` says which |
 | `TIMEOUT` | waited longer than `busy_timeout` behind another's transaction or file lock. `SQLITE_BUSY` is never returned |
 | `WRITER_DEAD` | the writer thread stopped |
 | `USE_TRANSACTION_API` | transaction control (`BEGIN`, `COMMIT`, ...) through a method that can't run it |
@@ -566,7 +574,9 @@ It is a `std::error::Error` whose `source()` is the cause: SQLite's own error (`
 | `JOURNAL_MODE_REFUSED` | SQLite kept another journal mode than the one asked for: WAL on an in-memory database or a filesystem without shared memory. The cause says why and what to set; see [In-memory databases cannot use WAL](#in-memory-databases-cannot-use-wal) |
 | `WRITER_SPAWN`, `FILE_UNREADABLE` | the system would not start the writer thread, or tell the size of the database file, at `open` |
 | `READ_NOT_RUN` | a read handed to a `GkDbAsyncRead` was dropped without being run (the pool was shut down, or refused it) |
-| `IO` | an `std::io::Error` your own closure returned |
+| `IO` | neither SQLite's nor the crate's: an `std::io::Error` your own closure returned, as it was |
+| `ROLLBACK_REFUSED` | the writer holds a failed transaction whose `ROLLBACK` an authorizer or a progress handler refused, and runs nothing until it can |
+| `COLUMN_NAME_NOT_UTF8` | a column's name is not UTF-8 |
 | `PANIC_...` | something panicked or would have: `PANIC_TRANSACTION_BODY`, `PANIC_CONNECTION_HOOK`, `PANIC_FUTURE_POLLED_AGAIN`, `PANIC_THREAD_EXITING`, ... After `PANIC_WRITER` this call is lost, a transaction open on the writer was rolled back, and the writer goes on. The cause has the message of a panic of your own code |
 | the rest | an earlier failure: see [Background errors](#background-errors) |
 
@@ -887,13 +897,13 @@ All tests of the public API but two are one binary, `sqlite_suite` (`tests/suite
 | | `pragma.rs` | the pragma module |
 | | `edges.rs` | a cancelling progress handler loses no acknowledged write; function encodings; attached databases; a backup onto the database itself; the writer stack floor |
 | | `settled.rs` | a read in a transaction lost for being idle; sequence tokens; readers tried at `open`; reader memory across `close`; row callbacks without WAL; a `RELEASE` with nothing open; functions for two encodings |
-| | `background_errors.rs` | failures no call was waiting for: the next call returns them, before it runs; conversion to and from `std::io::Error` |
+| | `background_errors.rs` | failures no call was waiting for: the next call returns them, before it runs; their cause is their source |
 | | `surface.rs` | compile test: every public path of this crate (including `FastU64Map`, and `GkArc` from `adaptif-gatotkaca-arc`) still resolves |
 | `pool/` | `pooled_reads.rs` | reads through a `GkReadPool` over a `GkThreadPool` |
 | `unit/` | a file for each file of `src/` | target `sqlite_unit`: what is private, such as the queue's senders, the registrations and the slots of threads. It is the library compiled from its sources with these tests in it (`tests/unit_suite.rs`). `writing/stand_in.rs` puts a stand-in without SQLite behind the queue and the futures, for errors and interleavings (`just miri-stand-in`) |
 | `process/` | `relative_path.rs` | target `sqlite_relative_path`: a relative path names one file wherever the process goes (alone in its binary: it changes the process's directory) |
 | | `param_scratch.rs` | target `sqlite_param_scratch`: the per-thread connection of `GkToSql` / `from_to_sql` goes away with its thread (alone: it measures the memory of the process) |
-| | `error_allocations.rs` | target `sqlite_error_allocations`: what an error allocates, made, converted and returned by a future; a panic's message reaches the caller (alone: it counts in the process's allocator) |
+| | `error_allocations.rs` | target `sqlite_error_allocations`: what an error allocates, made and returned by a future, and that a call that works makes none; a panic's message reaches the caller (alone: it counts in the process's allocator) |
 
 The benchmarks are ignored tests, each a target of its own: `cargo test --release -p adaptif-gatotkaca-sqlite-tests --test <target> -- --ignored --nocapture`.
 

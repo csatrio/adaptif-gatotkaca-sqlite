@@ -29,6 +29,7 @@ use rusqlite::{
     Batch, CachedStatement, Connection, InterruptHandle, OpenFlags, Row, Statement,
     TransactionBehavior, fallible_iterator::FallibleIterator,
 };
+use std::io;
 use std::{
     cell::{Cell, UnsafeCell},
     collections::VecDeque,
@@ -660,7 +661,7 @@ impl GkSqliteWriterHandle {
             let stopped = self.shutdown();
             // SAFETY: the writer has stopped: nothing else unlinks.
             unsafe { slots.close_all() };
-            return stopped;
+            return Ok(stopped?);
         }
         Ok(())
     }
@@ -721,7 +722,7 @@ impl GkWriterHandle for GkSqliteWriterHandle {
         &self.committed
     }
 
-    fn shutdown(&mut self) -> Result<(), GkSqliteError> {
+    fn shutdown(&mut self) -> io::Result<()> {
         // `Err`: the writer is gone already, which is what was asked for.
         let _ = self.sender.send(GkSqliteMsg::Control {
             cmd: CTL_SHUTDOWN,
@@ -744,13 +745,13 @@ impl GkWriterHandle for GkSqliteWriterHandle {
         }
         // The writer is gone; free this thread's now-useless sender slab.
         self.sender.release_thread_sender();
-        result
+        Ok(result?)
     }
 }
 
 impl GkWriterControl for GkSqliteWriterHandle {
-    fn set_autocommit_mode(&self, enabled: bool) -> Result<(), GkSqliteError> {
-        self.control(CTL_SET_AUTOCOMMIT, u64::from(enabled))
+    fn set_autocommit_mode(&self, enabled: bool) -> io::Result<()> {
+        Ok(self.control(CTL_SET_AUTOCOMMIT, u64::from(enabled))?)
     }
 
     #[inline(always)]
@@ -758,8 +759,8 @@ impl GkWriterControl for GkSqliteWriterHandle {
         self.flags.autocommit.load(Ordering::Acquire) == 1
     }
 
-    fn set_autobatch(&self, enabled: bool) -> Result<(), GkSqliteError> {
-        self.control(CTL_SET_AUTOBATCH, u64::from(enabled))
+    fn set_autobatch(&self, enabled: bool) -> io::Result<()> {
+        Ok(self.control(CTL_SET_AUTOBATCH, u64::from(enabled))?)
     }
 
     #[inline(always)]
@@ -767,12 +768,12 @@ impl GkWriterControl for GkSqliteWriterHandle {
         self.flags.autobatch.load(Ordering::Acquire) == 1
     }
 
-    fn checkpoint(&self) -> Result<(), GkSqliteError> {
+    fn checkpoint(&self) -> io::Result<()> {
         // BRANCH: it would wait for the end of the caller's own transaction
         if self.holds_transaction() {
-            return Err(GkSqliteError::invalid(error::CHECKPOINT_IN_TRANSACTION));
+            return Err(GkSqliteError::invalid(error::CHECKPOINT_IN_TRANSACTION).into());
         }
-        self.control(CTL_CHECKPOINT, 0)
+        Ok(self.control(CTL_CHECKPOINT, 0)?)
     }
 }
 
@@ -1070,8 +1071,7 @@ impl GkWriter {
         if self.lease.is_none() && self.batch_len == 0 && !self.conn.is_autocommit() {
             self.rollback();
             if !self.conn.is_autocommit() {
-                let refused = GkSqliteErrorCode::SQLITE
-                    .because(GkErrorCause::Text(error::WRITER_ROLLBACK_REFUSED));
+                let refused = GkSqliteErrorCode::ROLLBACK_REFUSED.error();
                 return job.fail(caller, refused, &self.errors);
             }
         }
@@ -1533,11 +1533,8 @@ impl GkWriter {
         let result = execute_write_isolated(&self.conn, &cmd, &self.errors);
         // BRANCH: such a statement further into a batch. What ran before it was undone: run it all as written.
         if matches!(
-            result,
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::USE_TRANSACTION_API,
-                ..
-            })
+            &result,
+            Err(e) if e.error_code() == GkSqliteErrorCode::USE_TRANSACTION_API
         ) && matches!(cmd, GkSqliteWriteCommand::ExecuteBatch { .. })
             && !self.conn.is_autocommit()
         {
@@ -1965,8 +1962,9 @@ impl GkWriter {
             if let Err(e) = undone.map_err(GkSqliteError::from)
                 && !e.is_no_savepoint()
             {
-                self.unwind_failed
-                    .get_or_insert(GkSqliteErrorCode::SAVEPOINT_NOT_ENDED.because(e.into()));
+                self.unwind_failed.get_or_insert_with(|| {
+                    GkSqliteErrorCode::SAVEPOINT_NOT_ENDED.because(e.into())
+                });
             }
         }
         self.end_if_closed();
@@ -2175,14 +2173,15 @@ impl GkWriter {
             if let Some(r) = reply {
                 r.send(match gone {
                     // BRANCH: a rollback of a session already rolled back: done, as asked
-                    GkSqliteError {
-                        code: GkSqliteErrorCode::TRANSACTION_ABORTED,
-                        ..
-                    } if !commit => Ok(GkSqliteWriteOutcome {
-                        rows: 0,
-                        seq: self.committed.load(Ordering::Acquire),
-                        last_insert_rowid: self.conn.last_insert_rowid(),
-                    }),
+                    gone if !commit
+                        && gone.error_code() == GkSqliteErrorCode::TRANSACTION_ABORTED =>
+                    {
+                        Ok(GkSqliteWriteOutcome {
+                            rows: 0,
+                            seq: self.committed.load(Ordering::Acquire),
+                            last_insert_rowid: self.conn.last_insert_rowid(),
+                        })
+                    }
                     gone => Err(gone),
                 });
             }
@@ -2980,9 +2979,7 @@ pub(crate) fn records_from_conn(
 fn column_names_of(stmt: &Statement<'_>) -> Result<GkArc<GkColumnNames>, GkSqliteError> {
     contain(|| stmt.column_names().map(str::to_owned).collect())
         .map(GkColumnNames::new)
-        .ok_or_else(|| {
-            GkSqliteErrorCode::SQLITE.because(GkErrorCause::Text(error::COLUMN_NAME_NOT_UTF8))
-        })
+        .ok_or_else(|| GkSqliteErrorCode::COLUMN_NAME_NOT_UTF8.error())
 }
 
 fn record_from_row(

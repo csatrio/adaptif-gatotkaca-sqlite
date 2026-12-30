@@ -7,7 +7,7 @@
 use crate::fixtures::{block_on, tempdir};
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkBackgroundErrors, GkSqliteConfig, GkSqliteDb, GkSqliteError, GkSqliteErrorCode,
+    GkArc, GkBackgroundErrors, GkSqliteConfig, GkSqliteDb, GkSqliteErrorCode,
     rusqlite::DropBehavior,
 };
 use std::{
@@ -39,7 +39,7 @@ fn next(errors: &GkBackgroundErrors) -> GkSqliteErrorCode {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(error) = errors.take() {
-            return error.code;
+            return error.error_code();
         }
         assert!(Instant::now() < deadline, "no background error came");
         thread::sleep(Duration::from_millis(2));
@@ -47,7 +47,7 @@ fn next(errors: &GkBackgroundErrors) -> GkSqliteErrorCode {
 }
 
 fn taken(errors: &GkBackgroundErrors) -> Option<GkSqliteErrorCode> {
-    errors.take().map(|error| error.code)
+    errors.take().map(|error| error.error_code())
 }
 
 fn rows(db: &GkSqliteDb) -> i64 {
@@ -56,18 +56,15 @@ fn rows(db: &GkSqliteDb) -> i64 {
 }
 
 /// What `result` says went wrong earlier, with SQLite's own message.
-fn earlier<T>(result: Result<T, GkSqliteError>) -> (GkSqliteErrorCode, String) {
+fn earlier<T>(result: std::io::Result<T>) -> (GkSqliteErrorCode, String) {
     let error = result
         .err()
         .expect("the call to return the earlier failure");
     assert!(error.is_background(), "{error}");
-    let cause = match &error.cause {
-        GkErrorCause::Text(text) => (*text).to_owned(),
-        GkErrorCause::Message(text) => text.clone(),
-        _ => std::error::Error::source(&error).map_or(String::new(), ToString::to_string),
-    };
-    assert!(error.to_string().ends_with(&cause), "{error}");
-    (error.code, cause)
+    let code = error.error_code();
+    let text = error.to_string();
+    let (_, cause) = text.split_once(code.message()).expect("the code's message");
+    (code, cause.trim_start_matches(": ").to_owned())
 }
 
 /// Loses a write: the guard was to commit it when it dropped, and a deferred foreign key refuses that.
@@ -111,7 +108,7 @@ fn the_next_call_returns_what_a_dropped_guard_could_not_and_does_not_run() {
 /// Each way into the database, a read included.
 #[test]
 fn every_kind_of_call_returns_it() {
-    type GkCall = fn(&GkArc<GkSqliteDb>) -> Option<GkSqliteError>;
+    type GkCall = fn(&GkArc<GkSqliteDb>) -> Option<std::io::Error>;
     let calls: [GkCall; 11] = [
         |db| db.query_row("SELECT 1", (), |_| Ok(())).err(),
         |db| db.query_records("SELECT 1", ()).err(),
@@ -129,7 +126,11 @@ fn every_kind_of_call_returns_it() {
     for (at, call) in calls.into_iter().enumerate() {
         lose_a_write(&db);
         let error = call(&db).unwrap_or_else(|| panic!("call {at} said nothing"));
-        assert_eq!(error.code, GkSqliteErrorCode::TRANSACTION_NOT_ENDED, "{at}");
+        assert_eq!(
+            error.error_code(),
+            GkSqliteErrorCode::TRANSACTION_NOT_ENDED,
+            "{at}"
+        );
         assert_eq!(rows(&db), 0, "{at}");
     }
 }
@@ -212,7 +213,10 @@ fn a_failed_commit_is_told_once_and_not_tried_again() {
     guard.set_drop_behavior(DropBehavior::Commit);
     guard.execute("INSERT INTO child VALUES (7)", ()).unwrap();
     let refused = guard.commit().unwrap_err();
-    assert_eq!(refused.code, GkSqliteErrorCode::SQLITE);
+    assert_eq!(
+        refused.error_code().code(),
+        rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+    );
     assert_eq!(rows(&db), 0);
 }
 
@@ -262,7 +266,7 @@ fn an_idle_transaction_is_kept_and_its_thread_told() {
         GkSqliteErrorCode::TRANSACTION_IDLE
     );
     let told = db.execute("INSERT INTO t VALUES (1)", ()).unwrap_err();
-    assert_eq!(told.code, GkSqliteErrorCode::TRANSACTION_ABORTED);
+    assert_eq!(told.error_code(), GkSqliteErrorCode::TRANSACTION_ABORTED);
     db.execute("ROLLBACK", ()).unwrap();
 }
 
@@ -296,7 +300,10 @@ fn a_closure_that_panics_when_dropped_unrun_is_told() {
         std::mem::forget(held);
         Ok(())
     });
-    assert_eq!(refused.unwrap_err().code, GkSqliteErrorCode::TIMEOUT);
+    assert_eq!(
+        refused.unwrap_err().error_code(),
+        GkSqliteErrorCode::TIMEOUT
+    );
     db.end_session(session, false).unwrap();
     let (code, cause) = earlier(db.execute("INSERT INTO t VALUES (1)", ()));
     assert_eq!(code, GkSqliteErrorCode::CLOSURE_DROP_PANICKED);
@@ -334,10 +341,9 @@ fn a_rollback_the_writer_cannot_make_is_reported() {
     }))
     .unwrap();
     let failed: Result<(), _> = db.transaction(|_| {
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            cause: GkErrorCause::Text("expected by the test"),
-        })
+        Err(GkSqliteError::from(std::io::Error::other(
+            "expected by the test",
+        )))
     });
     assert!(failed.is_err());
     assert_eq!(
@@ -375,18 +381,18 @@ fn only_so_many_are_kept() {
     assert_eq!(kept, 64);
 }
 
-/// For a caller that speaks std's errors.
+/// An earlier failure keeps SQLite's own as its source, and takes its kind.
 #[test]
-fn an_error_becomes_one_of_stds_and_comes_back() {
+fn an_earlier_failure_has_its_cause_as_its_source() {
     let (_dir, db) = open();
-    let count =
-        || -> std::io::Result<i64> { Ok(db.query_row("SELECT id FROM t", (), |row| row.get(0))?) };
-    let error = count().unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-    let own = GkSqliteError::from(error);
-    assert_eq!(own.code, GkSqliteErrorCode::SQLITE);
-    let foreign = GkSqliteError::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
-    assert_eq!(foreign.code, GkSqliteErrorCode::IO);
-    let timeout = std::io::Error::from(GkSqliteError::from(GkSqliteErrorCode::TIMEOUT));
-    assert_eq!(timeout.kind(), std::io::ErrorKind::TimedOut);
+    lose_a_write(&db);
+    let error = db.execute("SELECT 1", ()).unwrap_err();
+    assert!(error.is_background() && error.sqlite_error().is_none());
+    let source = std::error::Error::source(&error)
+        .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+        .expect("the cause");
+    assert_eq!(
+        source.error_code().code(),
+        rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+    );
 }

@@ -120,7 +120,7 @@ fn error_codes_and_display() {
         error.to_string()
     }
     assert!(!text(GkReplyError::DISCONNECTED).is_empty());
-    assert_eq!(std::mem::size_of::<GkReplyError>(), 1);
+    assert_eq!(std::mem::size_of::<GkReplyError>(), 4);
 }
 
 #[test]

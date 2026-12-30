@@ -125,16 +125,15 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
 }
 
 /// Whether `result` is what a caller is to hear of a write that did `sql`.
-fn told_rightly<T>(sql: &str, result: &Result<T, GkSqliteError>) -> bool {
+fn told_rightly<T>(sql: &str, result: &std::io::Result<T>) -> bool {
     match (sql, result) {
         (WORKS, Ok(_)) => true,
         (FAILS, Err(error)) => {
-            error.code == GkSqliteErrorCode::SQLITE
-                && matches!(&error.cause, GkErrorCause::Sqlite(rusqlite::Error::SqliteFailure(_, Some(text))) if text == "refused")
+            matches!(error.sqlite_error(), Some(rusqlite::Error::SqliteFailure(_, Some(text))) if text == "refused")
         }
-        (BUSY, Err(error)) => error.code == GkSqliteErrorCode::TIMEOUT,
-        (PANICS, Err(error)) => error.code == GkSqliteErrorCode::PANIC_WRITER,
-        (STOPS, Err(error)) => error.code == GkSqliteErrorCode::WRITER_DEAD,
+        (BUSY, Err(error)) => error.error_code() == GkSqliteErrorCode::TIMEOUT,
+        (PANICS, Err(error)) => error.error_code() == GkSqliteErrorCode::PANIC_WRITER,
+        (STOPS, Err(error)) => error.error_code() == GkSqliteErrorCode::WRITER_DEAD,
         _ => false,
     }
 }

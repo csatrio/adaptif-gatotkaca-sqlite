@@ -30,13 +30,10 @@ use std::{
 const LIMIT: Duration = Duration::from_secs(20);
 
 /// Whether it is what a caller is told that waited too long behind a transaction.
-fn timed_out<T>(result: &Result<T, GkSqliteError>) -> bool {
+fn timed_out<T>(result: &std::io::Result<T>) -> bool {
     matches!(
         result,
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::TIMEOUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::TIMEOUT
     )
 }
 
@@ -76,10 +73,7 @@ fn builder_rejects_invalid_config() {
     for pragmas in [exclusive, read_only] {
         assert!(matches!(
             GkSqliteConfig::builder().writer_pragmas(pragmas).build(),
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::INVALID_INPUT,
-                ..
-            })
+            Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
         ));
     }
     // BRANCH: a reader that locks out the writer
@@ -89,10 +83,7 @@ fn builder_rejects_invalid_config() {
         GkSqliteConfig::builder()
             .reader_pragmas(exclusive_reader)
             .build(),
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
     ));
     // BRANCH: open() validates too
     let cfg = GkSqliteConfig {
@@ -201,10 +192,7 @@ fn dead_writer_reports_writer_dead_instead_of_hanging() {
             // BRANCH: stop once the writer is reported dead
             if matches!(
                 last,
-                Err(GkSqliteError {
-                    code: GkSqliteErrorCode::WRITER_DEAD,
-                    ..
-                })
+                Err(ref e) if e.error_code() == GkSqliteErrorCode::WRITER_DEAD
             ) {
                 break;
             }
@@ -214,10 +202,7 @@ fn dead_writer_reports_writer_dead_instead_of_hanging() {
     });
     assert!(matches!(
         result,
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::WRITER_DEAD,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::WRITER_DEAD
     ));
 }
 
@@ -261,10 +246,7 @@ fn async_api_round_trip() {
     // BRANCH: errors
     assert!(matches!(
         block_on(db.query_row_async("INSERT INTO t (n) VALUES (1)", (), |r| r.get::<_, i64>(0))),
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
     ));
     assert!(
         block_on(db.query_row_async("SELECT nope FROM missing", (), |r| r.get::<_, i64>(0)))
@@ -651,18 +633,12 @@ fn a_transaction_hands_back_its_result_on_every_path() {
     });
     assert!(matches!(
         failed,
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::SQLITE,
-            ..
-        })
+        Err(e) if e.error_code().code() == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
     ));
     let panicked = db.transaction(|_| -> Result<String, GkSqliteError> { panic!("boom") });
     assert!(matches!(
         panicked,
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::PANIC_TRANSACTION_BODY,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::PANIC_TRANSACTION_BODY
     ));
     assert_eq!(db.transaction(|_| Ok(7_u64)).unwrap(), 7);
 }
@@ -680,10 +656,7 @@ fn a_session_ends_when_sqlite_rolls_its_transaction_back() {
     // Without a transaction this would be committed on its own.
     assert!(matches!(
         db.session_execute(session, "INSERT INTO t VALUES (3)", ()),
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
     ));
     db.execute("INSERT INTO t VALUES (4)", ()).unwrap();
     assert_eq!(ids(&db), [1, 4]);
@@ -768,7 +741,7 @@ fn committed_ids(db: &GkArc<GkSqliteDb>) -> Vec<i64> {
     thread::scope(|scope| scope.spawn(|| ids(db)).join().unwrap())
 }
 
-fn run(db: &GkSqliteDb, sql: &str) -> Result<(), GkSqliteError> {
+fn run(db: &GkSqliteDb, sql: &str) -> std::io::Result<()> {
     db.execute(sql, ()).map(|_| ())
 }
 
@@ -907,10 +880,7 @@ fn transaction_closures_and_execute_many_nest_in_a_transaction() {
     assert_eq!(ids(&db), [1, 2, 3]);
     assert!(matches!(
         db.begin_session(),
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
     ));
     run(&db, "ROLLBACK").unwrap();
     assert_eq!(ids(&db), [1]);
@@ -937,10 +907,7 @@ fn an_idle_transaction_is_rolled_back_and_its_thread_is_told() {
     assert!(!db.in_transaction());
     assert!(matches!(
         run(&db, "INSERT INTO t VALUES (3)"),
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::TRANSACTION_ABORTED,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::TRANSACTION_ABORTED
     ));
     run(&db, "ROLLBACK").unwrap();
     assert_eq!(ids(&db), [1]);
@@ -1021,10 +988,7 @@ fn async_transaction_control_works() {
     // These two run on a reader, which could not see the row.
     assert!(matches!(
         block_on(db.query_row_async("SELECT count(*) FROM t", (), |r| r.get::<_, i64>(0))),
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
     ));
     block_on(db.execute_async("COMMIT", ())).unwrap();
     assert_eq!(committed_ids(&db), [1, 2]);
@@ -1046,13 +1010,10 @@ fn a_session_ends_when_its_sql_ends_the_transaction() {
 #[test]
 fn methods_that_cannot_control_transactions_say_so() {
     let (_dir, db) = open_seeded();
-    let refused = |result| {
+    let refused = |result: std::io::Result<_>| {
         matches!(
             result,
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::USE_TRANSACTION_API,
-                ..
-            })
+            Err(e) if e.error_code() == GkSqliteErrorCode::USE_TRANSACTION_API
         )
     };
     assert!(refused(db.execute_many("COMMIT", vec![()]).map(drop)));
@@ -1062,8 +1023,8 @@ fn methods_that_cannot_control_transactions_say_so() {
 
 // ==== Panics ====
 
-fn panicked(result: Result<(), GkSqliteError>, expected: GkSqliteErrorCode) -> bool {
-    matches!(result, Err(GkSqliteError { code, .. }) if code == expected)
+fn panicked(result: std::io::Result<()>, expected: GkSqliteErrorCode) -> bool {
+    matches!(result, Err(e) if e.error_code() == expected)
 }
 
 #[test]
@@ -1180,17 +1141,10 @@ fn a_failed_commit_keeps_its_error_code() {
     let (_dir, db) = open_with_deferred_foreign_keys();
     let error = db.execute("INSERT INTO child VALUES (9)", ()).unwrap_err();
     // BRANCH: a caller retries on BUSY, which a broken constraint must not claim to be
-    let GkSqliteError {
-        cause: GkErrorCause::Sqlite(rusqlite::Error::SqliteFailure(failure, _)),
-        ..
-    } = &error
-    else {
-        panic!("unexpected error: {error:?}");
-    };
     assert_eq!(
-        failure.code,
-        rusqlite::ErrorCode::ConstraintViolation,
-        "{error}"
+        error.error_code().code(),
+        rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY,
+        "{error:?}"
     );
 }
 
@@ -1201,10 +1155,9 @@ fn a_write_that_cannot_be_undone_alone_is_not_committed() {
     let outcome: Result<(), _> = db.transaction(|conn| {
         conn.execute("INSERT INTO t VALUES (2)", [])?;
         conn.execute_batch("RELEASE gk_sp")?;
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            cause: GkErrorCause::Text("changed my mind"),
-        })
+        Err(GkSqliteError::from(std::io::Error::other(
+            "changed my mind",
+        )))
     });
     assert!(outcome.is_err());
     assert_eq!(ids(&db), [1]);
@@ -1216,10 +1169,7 @@ fn a_reader_left_inside_a_transaction_is_replaced() {
     let left_open: Result<(), _> = block_on(db.read(|conn| Ok(conn.execute_batch("BEGIN")?)));
     assert!(matches!(
         left_open,
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::NOT_AUTOCOMMIT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::NOT_AUTOCOMMIT
     ));
     assert_eq!(ids(&db), [1]);
 }
@@ -1254,10 +1204,7 @@ fn a_busy_timeout_sqlite_cannot_hold_is_rejected() {
         .build();
     assert!(matches!(
         built,
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
     ));
 }
 
@@ -1270,10 +1217,7 @@ fn an_idle_transaction_timeout_must_be_usable() {
         assert!(
             matches!(
                 built,
-                Err(GkSqliteError {
-                    code: GkSqliteErrorCode::INVALID_INPUT,
-                    ..
-                })
+                Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
             ),
             "{timeout:?}"
         );
@@ -1752,12 +1696,9 @@ fn a_batch_whose_commit_fails_reports_sqlites_message() {
     .unwrap();
     // Checked at COMMIT, which the writer runs for the batch.
     let failed = block_on(db.execute_async("INSERT INTO c VALUES (7)", ()));
-    let message = match failed {
-        Err(GkSqliteError {
-            cause: GkErrorCause::Sqlite(rusqlite::Error::SqliteFailure(_, message)),
-            ..
-        }) => message,
-        other => panic!("{other:?}"),
+    let error = failed.unwrap_err();
+    let Some(rusqlite::Error::SqliteFailure(_, message)) = error.sqlite_error() else {
+        panic!("{error:?}");
     };
     assert!(
         message
@@ -1792,10 +1733,7 @@ mod pooled_reads {
         assert!(
             matches!(
                 read,
-                Err(GkSqliteError {
-                    code: GkSqliteErrorCode::READ_NOT_RUN,
-                    ..
-                })
+                Err(ref e) if e.error_code() == GkSqliteErrorCode::READ_NOT_RUN
             ),
             "{read:?}"
         );
@@ -2018,10 +1956,7 @@ mod async_guards {
         assert!(
             matches!(
                 ended,
-                Err(GkSqliteError {
-                    code: GkSqliteErrorCode::TRANSACTION_ABORTED,
-                    ..
-                })
+                Err(ref e) if e.error_code() == GkSqliteErrorCode::TRANSACTION_ABORTED
             ),
             "{ended:?}"
         );
@@ -2459,10 +2394,7 @@ fn a_refused_batch_changes_no_setting() {
         thread::sleep(Duration::from_millis(200));
         assert!(matches!(
             db.execute_batch(refused),
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::TRANSACTION_ABORTED,
-                ..
-            })
+            Err(e) if e.error_code() == GkSqliteErrorCode::TRANSACTION_ABORTED
         ));
         let _ = db.execute_batch("ROLLBACK");
         let on: i64 = db
@@ -2571,17 +2503,13 @@ fn a_commit_made_by_a_failing_closure_is_published() {
     let before = db.last_committed();
     let outcome: Result<(), _> = db.transaction(|conn| {
         conn.execute_batch("INSERT INTO t VALUES (1); COMMIT")?;
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            cause: GkErrorCause::Text("after the commit"),
-        })
+        Err(GkSqliteError::from(std::io::Error::other(
+            "after the commit",
+        )))
     });
     assert!(matches!(
         outcome,
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::IO
     ));
     assert!(db.last_committed() > before);
     assert_eq!(ids(&db), [1]);
@@ -2706,10 +2634,7 @@ fn execute_many_counts_only_the_rows_it_changed() {
 }
 
 fn failed() -> GkSqliteError {
-    GkSqliteError {
-        code: GkSqliteErrorCode::INVALID_INPUT,
-        cause: GkErrorCause::Text("by the test"),
-    }
+    GkSqliteError::from(std::io::Error::other("by the test"))
 }
 
 #[test]
@@ -2742,10 +2667,7 @@ fn a_connection_closure_after_a_lost_transaction_is_refused_until_acknowledged()
     assert!(
         matches!(
             outcome,
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::TRANSACTION_ABORTED,
-                ..
-            })
+            Err(ref e) if e.error_code() == GkSqliteErrorCode::TRANSACTION_ABORTED
         ),
         "{outcome:?}"
     );
@@ -2777,7 +2699,7 @@ fn a_transaction_with_a_savepoint_that_could_not_be_undone_does_not_commit() {
         savepoint.execute("INSERT INTO t VALUES (1)", ()).unwrap();
     }
     let refused = transaction.commit().unwrap_err();
-    assert_eq!(refused.code, GkSqliteErrorCode::SAVEPOINT_NOT_ENDED);
+    assert_eq!(refused.error_code(), GkSqliteErrorCode::SAVEPOINT_NOT_ENDED);
     assert!(ids(&db).is_empty());
 
     // The async guard's too.
@@ -2787,7 +2709,7 @@ fn a_transaction_with_a_savepoint_that_could_not_be_undone_does_not_commit() {
         block_on(savepoint.execute("INSERT INTO t VALUES (1)", ())).unwrap();
     }
     let refused = block_on(transaction.commit()).unwrap_err();
-    assert_eq!(refused.code, GkSqliteErrorCode::SAVEPOINT_NOT_ENDED);
+    assert_eq!(refused.error_code(), GkSqliteErrorCode::SAVEPOINT_NOT_ENDED);
     assert!(ids(&db).is_empty());
 }
 

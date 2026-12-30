@@ -13,6 +13,7 @@ use crate::helpers::{
 };
 use crate::{reader, setup};
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
+use std::io;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 // ============================================================================
@@ -57,11 +58,11 @@ impl GkSqliteDb {
 static DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 impl GkDatabase for GkSqliteDb {
-    fn open(path: &str, config: GkSqliteConfig) -> Result<GkArc<Self>, GkSqliteError> {
+    fn open(path: &str, config: GkSqliteConfig) -> io::Result<GkArc<Self>> {
         config.validate()?;
         // BRANCH: SQLite would give the writer and every reader a database of its own
         if gives_each_connection_its_own(path) {
-            return Err(GkSqliteError::invalid(error::PATH_IS_PRIVATE));
+            return Err(GkSqliteError::invalid(error::PATH_IS_PRIVATE).into());
         }
         let id = DB_COUNTER.fetch_add(1, Ordering::Relaxed);
         // Memory map and page cache, from the database's size unless set: before any connection opens, so that a new
@@ -188,7 +189,7 @@ impl GkDatabase for GkSqliteDb {
         self.writer.sender().clone()
     }
 
-    fn close(this: &mut GkArc<Self>) -> Result<(), GkSqliteError> {
+    fn close(this: &mut GkArc<Self>) -> io::Result<()> {
         GkSqliteReader::close_thread_reader(this.id);
         if let Some(db) = GkArc::get_mut(this) {
             // The calling thread's own memory budget goes with its slot: kept, for the reader it opens next.
@@ -200,17 +201,17 @@ impl GkDatabase for GkSqliteDb {
                 let mut created = false;
                 reader::set_thread_memory(db.id, &db.slots, memory, &mut created)?;
             }
-            closed.and(stopped)?;
+            closed.and(stopped.map_err(GkSqliteError::from))?;
             // The last chance: the database is closed, but not all went well.
             return match db.background_errors().unheard() {
-                Some(error) => Err(error),
+                Some(error) => Err(error.into()),
                 None => Ok(()),
             };
         }
-        this.tell_owed()
+        Ok(this.tell_owed()?)
     }
 
-    fn open_in_memory() -> Result<GkArc<Self>, GkSqliteError> {
+    fn open_in_memory() -> io::Result<GkArc<Self>> {
         Self::open(constants::MEMORY_PATH, GkSqliteConfig::default())
     }
 }
@@ -225,11 +226,11 @@ impl GkWriterControl for GkSqliteDb {
         self.writer.is_autocommit_mode()
     }
 
-    fn set_autocommit_mode(&self, enabled: bool) -> Result<(), GkSqliteError> {
+    fn set_autocommit_mode(&self, enabled: bool) -> io::Result<()> {
         self.writer.set_autocommit_mode(enabled)
     }
 
-    fn set_autobatch(&self, enabled: bool) -> Result<(), GkSqliteError> {
+    fn set_autobatch(&self, enabled: bool) -> io::Result<()> {
         self.writer.set_autobatch(enabled)
     }
 
@@ -237,7 +238,7 @@ impl GkWriterControl for GkSqliteDb {
         self.writer.is_autobatch()
     }
 
-    fn checkpoint(&self) -> Result<(), GkSqliteError> {
+    fn checkpoint(&self) -> io::Result<()> {
         self.writer.checkpoint()
     }
 }

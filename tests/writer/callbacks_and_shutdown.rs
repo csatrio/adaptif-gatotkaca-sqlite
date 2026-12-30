@@ -4,7 +4,7 @@
 use crate::fixtures::open;
 use crate::fixtures::shared;
 use adaptif_gatotkaca_sqlite::contracts::*;
-use adaptif_gatotkaca_sqlite::{CTL_SHUTDOWN, GkSqliteDb, GkSqliteError, GkSqliteMsg};
+use adaptif_gatotkaca_sqlite::{CTL_SHUTDOWN, GkSqliteDb, GkSqliteMsg};
 use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
@@ -20,10 +20,10 @@ fn shutdown(db: &GkSqliteDb) {
     });
 }
 
-fn kind<T>(result: &Result<T, GkSqliteError>) -> String {
+fn kind<T>(result: &std::io::Result<T>) -> String {
     match result {
         Ok(_) => "Ok".into(),
-        Err(e) => format!("{:?}", e.code),
+        Err(e) => format!("{:?}", e.error_code()),
     }
 }
 

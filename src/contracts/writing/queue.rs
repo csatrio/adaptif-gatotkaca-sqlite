@@ -56,7 +56,7 @@ pub struct GkWriterRx<T: Send + 'static> {
 /// Why a queue call failed.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GkQueueError(pub(crate) u8);
+pub struct GkQueueError(pub(crate) i32);
 
 // ============================================================================
 // Contract Definition

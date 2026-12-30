@@ -6,10 +6,10 @@
 
 use crate::GkArc;
 use crate::contracts::{
-    GkConnectionHook, GkConnectionRole, GkMemorySizing, GkSqliteError, GkSqlitePragmas,
-    GkThreadOptions,
+    GkConnectionHook, GkConnectionRole, GkMemorySizing, GkSqlitePragmas, GkThreadOptions,
 };
 use rusqlite::Connection;
+use std::io;
 use std::time::Duration;
 
 // ============================================================================
@@ -116,7 +116,7 @@ pub trait GkConfiguration: Sized {
     fn low_memory() -> Self;
 
     /// Checks the pieces that can be wrong before any thread or file is touched.
-    fn validate(&self) -> Result<(), GkSqliteError>;
+    fn validate(&self) -> io::Result<()>;
 }
 
 /// Building a configuration step by step.
@@ -186,5 +186,5 @@ pub trait GkConfigurationBuilder: Sized {
     fn caller_spin(self, v: bool) -> Self;
 
     /// Checks the configuration and returns it.
-    fn build(self) -> Result<GkSqliteConfig, GkSqliteError>;
+    fn build(self) -> io::Result<GkSqliteConfig>;
 }

@@ -13,6 +13,7 @@ use crate::contracts::{
 };
 use rusqlite::{Connection, Row, TransactionBehavior};
 use std::future::Future;
+use std::io;
 use std::marker::PhantomData;
 
 // ============================================================================
@@ -162,7 +163,7 @@ pub trait GkPooledReads {
         &self,
         pool: &P,
         f: F,
-    ) -> impl Future<Output = Result<T, GkSqliteError>> + Send + 'static
+    ) -> impl Future<Output = io::Result<T>> + Send + 'static
     where
         P: GkDbAsyncRead,
         T: Send + 'static,
@@ -177,7 +178,7 @@ pub trait GkPooledReads {
         sql: impl Into<GkSqlText>,
         params: impl GkParams,
         f: F,
-    ) -> impl Future<Output = Result<T, GkSqliteError>> + Send + 'static
+    ) -> impl Future<Output = io::Result<T>> + Send + 'static
     where
         P: GkDbAsyncRead,
         T: Send + 'static,
@@ -191,7 +192,7 @@ pub trait GkPooledReads {
         sql: impl Into<GkSqlText>,
         params: impl GkParams,
         f: F,
-    ) -> impl Future<Output = Result<Vec<T>, GkSqliteError>> + Send + 'static
+    ) -> impl Future<Output = io::Result<Vec<T>>> + Send + 'static
     where
         P: GkDbAsyncRead,
         T: Send + 'static,
@@ -204,7 +205,7 @@ pub trait GkPooledReads {
         pool: &P,
         sql: impl Into<GkSqlText>,
         params: impl GkParams,
-    ) -> impl Future<Output = Result<Vec<GkSqliteRowRecord>, GkSqliteError>> + Send + 'static
+    ) -> impl Future<Output = io::Result<Vec<GkSqliteRowRecord>>> + Send + 'static
     where
         P: GkDbAsyncRead;
 }
@@ -214,7 +215,7 @@ pub trait GkAsyncTransactions {
     /// The guard of a transaction, which may be held across `.await` and moved between threads.
     type AsyncTransaction: GkAsyncTransactionGuard + Send + 'static;
     /// The future of a transaction.
-    type Begin: Future<Output = Result<Self::AsyncTransaction, GkSqliteError>> + Send + 'static;
+    type Begin: Future<Output = io::Result<Self::AsyncTransaction>> + Send + 'static;
 
     /// Begins a transaction for async code, `DEFERRED` as
     /// [`unchecked_transaction`](crate::contracts::GkTransactions::unchecked_transaction), which takes the write lock
@@ -292,15 +293,13 @@ pub trait GkAsyncGuard: GkAsyncStatements + Sized {
     fn session_id(&self) -> u64;
 
     /// A savepoint inside this, as rusqlite's `savepoint`. The guard is borrowed until the savepoint ends.
-    fn savepoint(
-        &mut self,
-    ) -> impl Future<Output = Result<Self::Savepoint<'_>, GkSqliteError>> + Send + '_;
+    fn savepoint(&mut self) -> impl Future<Output = io::Result<Self::Savepoint<'_>>> + Send + '_;
 
     /// A savepoint of the given name inside this, as rusqlite's `savepoint_with_name`.
     fn savepoint_with_name(
         &mut self,
         name: &str,
-    ) -> impl Future<Output = Result<Self::Savepoint<'_>, GkSqliteError>> + Send + '_;
+    ) -> impl Future<Output = io::Result<Self::Savepoint<'_>>> + Send + '_;
 }
 
 /// Ending an async transaction by hand.

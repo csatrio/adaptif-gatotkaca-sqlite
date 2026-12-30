@@ -5,7 +5,7 @@
 // ============================================================================
 
 use crate::contracts::*;
-use crate::{GkArc, GkSqliteError, GkSqliteErrorCode};
+use crate::{GkArc, GkSqliteErrorCode};
 use std::time::{Duration, Instant};
 
 // ============================================================================
@@ -50,19 +50,16 @@ fn a_panic_of_the_writers_own_code_is_survived_every_time() {
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             if let Some(error) = errors.take() {
-                return error.code == GkSqliteErrorCode::WRITER_PANICKED;
+                return error.error_code() == GkSqliteErrorCode::WRITER_PANICKED;
             }
             std::thread::yield_now();
         }
         false
     };
-    let lost = |result: Result<GkSqliteWriteOutcome, GkSqliteError>| {
+    let lost = |result: std::io::Result<GkSqliteWriteOutcome>| {
         matches!(
             result,
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::PANIC_WRITER,
-                ..
-            })
+            Err(e) if e.error_code() == GkSqliteErrorCode::PANIC_WRITER
         )
     };
     // The last number there is goes to the `BEGIN`: the panic comes in an open transaction.
@@ -72,10 +69,7 @@ fn a_panic_of_the_writers_own_code_is_survived_every_time() {
     // The transaction is gone and its thread is told; the `ROLLBACK` acknowledges it.
     assert!(matches!(
         db.execute("INSERT INTO t VALUES (2)", ()),
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::TRANSACTION_ABORTED,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::TRANSACTION_ABORTED
     ));
     db.execute("ROLLBACK", ()).unwrap();
     for id in 0..20 {

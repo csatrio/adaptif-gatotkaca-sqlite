@@ -13,7 +13,8 @@ Scope: `src/`. Above it: [root](../AGENTS.md). Architecture: `DESIGN.md`.
 | `sql/` | statements and values | [sql/AGENTS.md](sql/AGENTS.md) |
 | `settings/` | what a database is opened with, and what is set later | [settings/AGENTS.md](settings/AGENTS.md) |
 | `helpers/` | every helper | [helpers/AGENTS.md](helpers/AGENTS.md) |
-| `error.rs` | `GkSqliteError`'s implementation, the error codes and their messages, every fixed error message | below |
+| `error.rs` | how an error is made, read and converted; the background errors; every fixed text that is a cause | below |
+| `error_codes.rs` | the table: each code with its name, kind and message | below |
 | `lib.rs` | modules and public paths | below |
 
 - `contracts` is the only public module; the root re-exports all of it.
@@ -40,14 +41,19 @@ Failure:
 - **No `unwrap()`, `expect()`, `unwrap_err()` or `expect_err()`**, and no `#[allow]` for one. Only the owner grants an
   exception: ask first. Return the error, `match`, `let .. else` or `unwrap_or`; if it "cannot happen", handle it and comment
   why.
-- **Error messages are constants in `error.rs` and do not allocate.** One with a value in it is built only on failure:
-  `[error::PREFIX, name].concat()` as a `GkErrorCause::Message`, or the format of a `panic!`. Never `io::Error::other(text)`,
-  which allocates twice more. Where an owned message is demanded (`SqliteFailure`), its text is still a constant there.
+- **Every public method returns `std::io::Result`** (owner). `GkSqliteError`, its wrapper, is for `?` on a rusqlite call: what a
+  closure on a connection returns, and the crate inside. `Ok(x?)` turns one into the other.
+- **An error is a row of `error_codes.rs`** (owner): an `i32`, a name, a kind, a message. The crate's are negative and never used
+  twice; SQLite's are its own. A new one: a row there, one in the README.
+- **Making an error allocates twice**: `ok_or_else` and `unwrap_or_else`, never `ok_or(..error())` on the way of a call that works
+  (`tests/process/error_allocations.rs`).
+- **Never `io::Error::from_raw_os_error` with one of these codes**: 5 is `EIO` there.
+- **A cause that is text is a constant in `error.rs`.** One with a value in it is built only on failure:
+  `[error::PREFIX, name].concat()`, or the format of a `panic!`. Where an owned message is demanded (`SqliteFailure`), its text is
+  still a constant there.
 - **A caught panic is told with its message** (`contain_message`), as the cause.
 - **No logging, and no `log` crate** (owner). An error is returned to the call that waits. Where none does (`Drop`, the writer
   after its answer), it is left with `GkBackgroundErrors::report`, for whose next call returns it.
-- **An error is a constant of `GkSqliteErrorCode` and a cause** (owner; as `SnapError` of `adaptif-gatotkaca-snap`), never an enum
-  with a variant for each. A new one: a number, a message, its name in `Debug`, a kind in `kind_of`, a row in the README.
 - **An error that says "failed" is followed by no commit of what failed**, and one returned instead of running says so
   (`is_background`): `tell_owed` comes before anything a call does, `tell_owed_before` where the call may be a `ROLLBACK`.
 - **Every other string is in `contracts/constants.rs`, once**, used as `constants::NAME`. Exceptions: attributes, `cfg!`,

@@ -59,7 +59,7 @@ impl GkSqliteDb {
             // its table was the database's, and is the writer's alone now, fails when it is stepped: forgotten here,
             // so that the next look at the text (`reader_prepares`) prepares it anew and sends it to the writer.
             if running
-                && matches!(&result, Err(GkSqliteError { cause: GkErrorCause::Sqlite(e), .. }) if is_sql_error(e))
+                && matches!(&result, Err(e) if e.sqlite_error().is_some_and(is_sql_error))
                 && self.writer.has_private_schema()
             {
                 conn.flush_prepared_statement_cache();
@@ -214,16 +214,10 @@ impl GkSqliteDb {
         });
         *had = asked;
         match answer {
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::SQLITE,
-                ..
-            }) if self.writer.has_private_schema() => Ok(false),
+            Err(e) if e.sqlite_error().is_some() && self.writer.has_private_schema() => Ok(false),
             // BRANCH: the thread is exiting and its reader is gone (a thread-local destructor): the writer runs the
             // statement, whatever it is, instead of a write being refused for want of a reader to ask
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::PANIC_THREAD_EXITING,
-                ..
-            }) => Ok(false),
+            Err(e) if e.error_code() == GkSqliteErrorCode::PANIC_THREAD_EXITING => Ok(false),
             result => result,
         }
     }
@@ -240,10 +234,7 @@ impl GkSqliteDb {
         *had = asked;
         match prepared {
             Ok(()) => Ok(true),
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::SQLITE,
-                ..
-            }) => Ok(false),
+            Err(e) if e.sqlite_error().is_some() => Ok(false),
             Err(e) => Err(e),
         }
     }

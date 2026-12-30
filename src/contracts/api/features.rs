@@ -16,7 +16,7 @@ pub trait GkSqlFunctions {
         n_arg: std::ffi::c_int,
         flags: rusqlite::functions::FunctionFlags,
         f: F,
-    ) -> Result<(), crate::GkSqliteError>
+    ) -> std::io::Result<()>
     where
         F: Fn(&mut rusqlite::functions::Context<'_>) -> rusqlite::Result<T>
             + Clone
@@ -33,18 +33,14 @@ pub trait GkSqlFunctions {
         n_arg: std::ffi::c_int,
         flags: rusqlite::functions::FunctionFlags,
         aggregate: D,
-    ) -> Result<(), crate::GkSqliteError>
+    ) -> std::io::Result<()>
     where
         A: std::panic::RefUnwindSafe + std::panic::UnwindSafe + Send,
         D: rusqlite::functions::Aggregate<A, T> + Clone + Send + Sync + 'static,
         T: rusqlite::functions::SqlFnOutput;
 
     /// Removes an SQL function from every connection, as rusqlite's `remove_function`.
-    fn remove_function(
-        &self,
-        name: &str,
-        n_arg: std::ffi::c_int,
-    ) -> Result<(), crate::GkSqliteError>;
+    fn remove_function(&self, name: &str, n_arg: std::ffi::c_int) -> std::io::Result<()>;
 }
 
 /// Window functions, on every connection.
@@ -57,7 +53,7 @@ pub trait GkWindowFunctions {
         n_arg: std::ffi::c_int,
         flags: rusqlite::functions::FunctionFlags,
         aggregate: W,
-    ) -> Result<(), crate::GkSqliteError>
+    ) -> std::io::Result<()>
     where
         A: std::panic::RefUnwindSafe + std::panic::UnwindSafe + Send,
         W: rusqlite::functions::WindowAggregate<A, T> + Clone + Send + Sync + 'static,
@@ -69,7 +65,7 @@ pub trait GkWindowFunctions {
 pub trait GkCollations {
     /// Adds a collation to every connection, as rusqlite's `create_collation`. Each connection gets a clone of
     /// `compare`.
-    fn create_collation<C>(&self, name: &str, compare: C) -> Result<(), crate::GkSqliteError>
+    fn create_collation<C>(&self, name: &str, compare: C) -> std::io::Result<()>
     where
         C: Fn(&str, &str) -> std::cmp::Ordering + Clone + Send + Sync + 'static;
 
@@ -78,24 +74,20 @@ pub trait GkCollations {
     fn collation_needed(
         &self,
         needed: fn(&rusqlite::Connection, &str) -> rusqlite::Result<()>,
-    ) -> Result<(), crate::GkSqliteError>;
+    ) -> std::io::Result<()>;
 
     /// Removes a collation from every connection, as rusqlite's `remove_collation`.
-    fn remove_collation(&self, name: &str) -> Result<(), crate::GkSqliteError>;
+    fn remove_collation(&self, name: &str) -> std::io::Result<()>;
 }
 
 /// Run-time limits.
 #[cfg(feature = "limits")]
 pub trait GkLimits {
     /// A run-time limit of the writer connection, as rusqlite's `limit`.
-    fn limit(&self, limit: rusqlite::limits::Limit) -> Result<i32, crate::GkSqliteError>;
+    fn limit(&self, limit: rusqlite::limits::Limit) -> std::io::Result<i32>;
 
     /// Sets a run-time limit on every connection, as rusqlite's `set_limit`. Returns the writer's earlier value.
-    fn set_limit(
-        &self,
-        limit: rusqlite::limits::Limit,
-        value: i32,
-    ) -> Result<i32, crate::GkSqliteError>;
+    fn set_limit(&self, limit: rusqlite::limits::Limit, value: i32) -> std::io::Result<i32>;
 }
 
 /// Loadable extensions.
@@ -111,7 +103,7 @@ pub trait GkExtensions {
         &self,
         path: impl AsRef<std::path::Path>,
         entry_point: Option<&str>,
-    ) -> Result<(), crate::GkSqliteError>;
+    ) -> std::io::Result<()>;
 }
 
 /// Tracing.
@@ -123,7 +115,7 @@ pub trait GkTracing {
         &self,
         mask: rusqlite::trace::TraceEventCodes,
         trace: Option<F>,
-    ) -> Result<(), crate::GkSqliteError>
+    ) -> std::io::Result<()>
     where
         F: FnMut(rusqlite::trace::TraceEvent<'_>) + Clone + Send + Sync + 'static;
 }
@@ -134,18 +126,18 @@ pub trait GkHooks {
     /// Called on every commit of the writer, as rusqlite's `commit_hook`; returning `true` turns it into a rollback.
     /// The writer commits batches: one commit may carry the writes of many callers, and turning it into a rollback
     /// fails them all. `None` removes it.
-    fn commit_hook<F>(&self, hook: Option<F>) -> Result<(), crate::GkSqliteError>
+    fn commit_hook<F>(&self, hook: Option<F>) -> std::io::Result<()>
     where
         F: FnMut() -> bool + Send + 'static;
 
     /// Called on every rollback of the writer, as rusqlite's `rollback_hook`. The writer rolls back on its own too: a
     /// failed write's savepoint is not a rollback, but an idle transaction's end is. `None` removes it.
-    fn rollback_hook<F>(&self, hook: Option<F>) -> Result<(), crate::GkSqliteError>
+    fn rollback_hook<F>(&self, hook: Option<F>) -> std::io::Result<()>
     where
         F: FnMut() + Send + 'static;
 
     /// Called for every row the writer inserts, updates or deletes, as rusqlite's `update_hook`. `None` removes it.
-    fn update_hook<F>(&self, hook: Option<F>) -> Result<(), crate::GkSqliteError>
+    fn update_hook<F>(&self, hook: Option<F>) -> std::io::Result<()>
     where
         F: FnMut(rusqlite::hooks::Action, &str, &str, i64) + Send + 'static;
 
@@ -153,7 +145,7 @@ pub trait GkHooks {
     ///
     /// The commit has been made when it runs, and it may carry many callers' writes: an error it returns is not given
     /// to them, but is a [background error](crate::GkDatabase::background_errors).
-    fn wal_hook<F>(&self, hook: Option<F>) -> Result<(), crate::GkSqliteError>
+    fn wal_hook<F>(&self, hook: Option<F>) -> std::io::Result<()>
     where
         F: FnMut(&mut rusqlite::hooks::Wal, std::ffi::c_int) -> rusqlite::Result<()>
             + Send
@@ -167,7 +159,7 @@ pub trait GkHooks {
         &self,
         num_ops: std::ffi::c_int,
         handler: Option<F>,
-    ) -> Result<(), crate::GkSqliteError>
+    ) -> std::io::Result<()>
     where
         F: FnMut() -> bool + Clone + Send + Sync + 'static;
 
@@ -177,7 +169,7 @@ pub trait GkHooks {
     /// The writer's own statements are asked about too: it wraps writes in `BEGIN`, `SAVEPOINT`, `RELEASE`, `COMMIT`
     /// and `ROLLBACK`, so a hook that denies `Transaction` or `Savepoint` actions fails batches, closures and
     /// transactions.
-    fn authorizer<F>(&self, hook: Option<F>) -> Result<(), crate::GkSqliteError>
+    fn authorizer<F>(&self, hook: Option<F>) -> std::io::Result<()>
     where
         F: for<'r> FnMut(rusqlite::hooks::AuthContext<'r>) -> rusqlite::hooks::Authorization
             + Clone
@@ -202,7 +194,7 @@ pub trait GkBackups {
         schema: &str,
         dst_path: impl AsRef<std::path::Path>,
         progress: Option<F>,
-    ) -> Result<(), crate::GkSqliteError>
+    ) -> std::io::Result<()>
     where
         F: Fn(rusqlite::backup::Progress);
 
@@ -213,7 +205,7 @@ pub trait GkBackups {
         schema: &str,
         src_path: impl AsRef<std::path::Path>,
         progress: Option<F>,
-    ) -> Result<(), crate::GkSqliteError>
+    ) -> std::io::Result<()>
     where
         F: Fn(rusqlite::backup::Progress) + Send + 'static;
 }
@@ -232,7 +224,7 @@ pub trait GkBlobs {
         column: &str,
         row_id: i64,
         f: impl FnOnce(&mut rusqlite::blob::Blob<'_>) -> Result<R, crate::GkSqliteError>,
-    ) -> Result<R, crate::GkSqliteError>;
+    ) -> std::io::Result<R>;
 
     /// Opens a blob for writing, as rusqlite's `blob_open(.., read_only = false)`, and runs `f` on it in a transaction
     /// on the writer: what `f` writes is committed with it, or rolled back if `f` fails.
@@ -243,7 +235,7 @@ pub trait GkBlobs {
         column: &str,
         row_id: i64,
         f: F,
-    ) -> Result<R, crate::GkSqliteError>
+    ) -> std::io::Result<R>
     where
         F: FnOnce(&mut rusqlite::blob::Blob<'_>) -> Result<R, crate::GkSqliteError>
             + Send
@@ -256,5 +248,5 @@ pub trait GkBlobs {
 pub trait GkSerialization {
     /// The bytes of database `schema` as it is committed, as rusqlite's `serialize`, copied out of this thread's
     /// reader. (`deserialize` has no counterpart: it would give one connection a private copy, not the database.)
-    fn serialize(&self, schema: &str) -> Result<Vec<u8>, crate::GkSqliteError>;
+    fn serialize(&self, schema: &str) -> std::io::Result<Vec<u8>>;
 }

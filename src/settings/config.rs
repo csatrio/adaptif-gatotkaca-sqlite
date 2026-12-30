@@ -8,6 +8,7 @@ use crate::error;
 use crate::helpers::{contain::contain_message, refcount::intrusive_refcount};
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::Connection;
+use std::io;
 use std::{fmt, time::Duration};
 
 // ============================================================================
@@ -79,7 +80,7 @@ impl GkBudget for GkMemoryBudget {
             .with_cache_size_kib(self.cache_size_kib)
     }
 
-    fn validate(self) -> Result<(), GkSqliteError> {
+    fn validate(self) -> io::Result<()> {
         Ok(self.pragmas().validate()?)
     }
 }
@@ -162,18 +163,21 @@ fn check_idle_transaction_timeout(timeout: Duration) -> Result<(), GkSqliteError
 // ============================================================================
 
 impl GkConnectionInit for GkConnectionOptions {
-    fn initialise(&self, conn: &Connection) -> Result<(), GkSqliteError> {
+    fn initialise(&self, conn: &Connection) -> io::Result<()> {
         check_busy_timeout(self.busy_timeout)?;
         // First, so that a pragma which needs a lock waits as long as every later statement does.
-        conn.busy_timeout(self.busy_timeout)?;
+        conn.busy_timeout(self.busy_timeout)
+            .map_err(GkSqliteError::from)?;
         self.pragmas.apply(conn)?;
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         // BRANCH: user hook registered. It is the application's code, and runs on the writer thread for the writer:
         // contained, its panic payload included.
         if let Some(hook) = &self.hook {
-            contain_message(|| hook.call(conn, self.role)).map_err(|message| {
-                GkSqliteErrorCode::PANIC_CONNECTION_HOOK.because(message.into())
-            })??;
+            contain_message(|| hook.call(conn, self.role))
+                .map_err(|message| {
+                    GkSqliteErrorCode::PANIC_CONNECTION_HOOK.because(message.into())
+                })?
+                .map_err(GkSqliteError::from)?;
         }
         Ok(())
     }
@@ -278,10 +282,10 @@ impl GkConfiguration for GkSqliteConfig {
         }
     }
 
-    fn validate(&self) -> Result<(), GkSqliteError> {
+    fn validate(&self) -> io::Result<()> {
         // BRANCH: zero queue size cannot hold a message
         if self.writer_queue_size == 0 {
-            return Err(GkSqliteError::invalid(error::WRITER_QUEUE_EMPTY));
+            return Err(GkSqliteError::invalid(error::WRITER_QUEUE_EMPTY).into());
         }
         // BRANCH: a stack SQLite cannot run on: the writer thread would overflow it, which aborts the process
         if self
@@ -289,7 +293,7 @@ impl GkConfiguration for GkSqliteConfig {
             .stack_size_bytes()
             .is_some_and(|bytes| bytes < MIN_WRITER_STACK)
         {
-            return Err(GkSqliteError::invalid(error::WRITER_STACK_TOO_SMALL));
+            return Err(GkSqliteError::invalid(error::WRITER_STACK_TOO_SMALL).into());
         }
         check_busy_timeout(self.busy_timeout)?;
         if let Some(timeout) = self.idle_transaction_timeout {
@@ -297,7 +301,7 @@ impl GkConfiguration for GkSqliteConfig {
         }
         // BRANCH: a cap SQLite's cache_size cannot take
         if !(1..=i64::from(i32::MAX)).contains(&self.max_auto_cache_kib) {
-            return Err(GkSqliteError::invalid(error::MAX_AUTO_CACHE_OUT_OF_RANGE));
+            return Err(GkSqliteError::invalid(error::MAX_AUTO_CACHE_OUT_OF_RANGE).into());
         }
         for sizing in [self.reader_memory, self.writer_memory] {
             if let GkMemorySizing::Fixed(budget) = sizing {
@@ -307,16 +311,16 @@ impl GkConfiguration for GkSqliteConfig {
         self.writer_pragmas.validate()?;
         // BRANCH: an exclusive lock on the writer keeps every reader out, past `busy_timeout`, on every read
         if self.writer_pragmas.locking_mode == Some(GkLockingMode::Exclusive) {
-            return Err(GkSqliteError::invalid(error::WRITER_LOCKING_EXCLUSIVE));
+            return Err(GkSqliteError::invalid(error::WRITER_LOCKING_EXCLUSIVE).into());
         }
         // BRANCH: a read-only writer refuses every write
         if self.writer_pragmas.query_only == Some(true) {
-            return Err(GkSqliteError::invalid(error::WRITER_QUERY_ONLY));
+            return Err(GkSqliteError::invalid(error::WRITER_QUERY_ONLY).into());
         }
         self.reader_pragmas.validate()?;
         // BRANCH: an exclusive lock on a reader keeps the writer out (and, in WAL mode, fails its first write)
         if self.reader_pragmas.locking_mode == Some(GkLockingMode::Exclusive) {
-            return Err(GkSqliteError::invalid(error::READER_LOCKING_EXCLUSIVE));
+            return Err(GkSqliteError::invalid(error::READER_LOCKING_EXCLUSIVE).into());
         }
         Ok(())
     }
@@ -419,7 +423,7 @@ impl GkConfigurationBuilder for GkSqliteConfigBuilder {
         self
     }
 
-    fn build(self) -> Result<GkSqliteConfig, GkSqliteError> {
+    fn build(self) -> io::Result<GkSqliteConfig> {
         self.config.validate()?;
         Ok(self.config)
     }

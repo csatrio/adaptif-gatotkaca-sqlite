@@ -6,7 +6,7 @@ use crate::fixtures::ints;
 use crate::fixtures::open_in;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkSqliteConfig, GkSqliteDb, GkSqliteError, GkSqliteFuture, GkSqliteWriteOutcome, rusqlite,
+    GkSqliteConfig, GkSqliteDb, GkSqliteFuture, GkSqliteWriteOutcome, rusqlite,
 };
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -25,18 +25,15 @@ fn with_foreign_keys() -> GkSqliteConfig {
         .unwrap()
 }
 
-fn kind<T>(r: &Result<T, GkSqliteError>) -> String {
+fn kind<T>(r: &std::io::Result<T>) -> String {
     match r {
         Ok(_) => "Ok".into(),
-        Err(GkSqliteError {
-            cause: GkErrorCause::Sqlite(e),
-            ..
-        }) => format!("Err({e})"),
+        Err(e) if e.sqlite_error().is_some() => format!("Err({e})"),
         Err(e) => format!("Err({e:?})"),
     }
 }
 
-type GkWrite = Result<GkSqliteWriteOutcome, GkSqliteError>;
+type GkWrite = std::io::Result<GkSqliteWriteOutcome>;
 
 /// Sends two statements so that the writer takes them in ONE batch (one `BEGIN IMMEDIATE` .. `COMMIT`), and returns
 /// their answers. No timing is relied on: the writer is kept in a `writer_connection` closure until both are queued,

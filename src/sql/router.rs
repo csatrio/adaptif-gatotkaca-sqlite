@@ -9,6 +9,7 @@ use crate::helpers::sqlscan::{
     calls_function, explains_a_pragma, skip_blank, split_name, split_word, sql_words,
 };
 use rusqlite::{Batch, Connection, fallible_iterator::FallibleIterator};
+use std::io;
 use std::{cell::RefCell, collections::HashMap};
 
 // ============================================================================
@@ -604,11 +605,11 @@ impl GkSqlClassification for str {
         cached_readonly(self)
     }
 
-    fn is_readonly_statement(&self, conn: &Connection) -> Result<bool, GkSqliteError> {
-        is_readonly_statement(conn, self)
+    fn is_readonly_statement(&self, conn: &Connection) -> io::Result<bool> {
+        Ok(is_readonly_statement(conn, self)?)
     }
 
-    fn is_readonly_batch(&self, conn: &Connection) -> Result<bool, GkSqliteError> {
-        is_readonly_batch(conn, self)
+    fn is_readonly_batch(&self, conn: &Connection) -> io::Result<bool> {
+        Ok(is_readonly_batch(conn, self)?)
     }
 }

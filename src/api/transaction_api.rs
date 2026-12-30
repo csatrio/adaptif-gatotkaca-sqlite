@@ -19,6 +19,7 @@ use crate::helpers::{
 use crate::reply::GkStackSlot;
 use adaptif_gatotkaca_utils::gk_allow_blocking;
 use rusqlite::{DropBehavior, Row, TransactionBehavior};
+use std::io;
 use std::marker::PhantomData;
 
 // ============================================================================
@@ -28,23 +29,19 @@ use std::marker::PhantomData;
 /// The statement methods of a guard: the database's own, which run in the thread's transaction.
 macro_rules! guard_statements {
     () => {
-        fn execute(
-            &self,
-            sql: &str,
-            params: impl GkParams,
-        ) -> Result<GkSqliteWriteOutcome, GkSqliteError> {
+        fn execute(&self, sql: &str, params: impl GkParams) -> io::Result<GkSqliteWriteOutcome> {
             self.db.execute(sql, params)
         }
 
-        fn execute_batch(&self, sql: &str) -> Result<GkSqliteWriteOutcome, GkSqliteError> {
+        fn execute_batch(&self, sql: &str) -> io::Result<GkSqliteWriteOutcome> {
             self.db.execute_batch(sql)
         }
 
-        fn execute_insert(&self, sql: &str, params: impl GkParams) -> Result<i64, GkSqliteError> {
+        fn execute_insert(&self, sql: &str, params: impl GkParams) -> io::Result<i64> {
             self.db.execute_insert(sql, params)
         }
 
-        fn query_row<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteError>
+        fn query_row<T, P, F>(&self, sql: &str, params: P, f: F) -> io::Result<T>
         where
             P: GkParams,
             F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
@@ -52,7 +49,7 @@ macro_rules! guard_statements {
             self.db.query_row(sql, params, f)
         }
 
-        fn query_map<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<Vec<T>, GkSqliteError>
+        fn query_map<T, P, F>(&self, sql: &str, params: P, f: F) -> io::Result<Vec<T>>
         where
             P: GkParams,
             F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
@@ -64,11 +61,11 @@ macro_rules! guard_statements {
             &self,
             sql: &str,
             params: impl GkParams,
-        ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteError> {
+        ) -> io::Result<Vec<GkSqliteRowRecord>> {
             self.db.query_records(sql, params)
         }
 
-        fn query_one<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteError>
+        fn query_one<T, P, F>(&self, sql: &str, params: P, f: F) -> io::Result<T>
         where
             P: GkParams,
             F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
@@ -93,10 +90,10 @@ macro_rules! guard_ends {
             self.drop_behavior = drop_behavior;
         }
 
-        fn savepoint(&mut self) -> Result<GkSavepoint<'_>, GkSqliteError> {
+        fn savepoint(&mut self) -> io::Result<GkSavepoint<'_>> {
             self.db.tell_owed()?;
             let depth = self.depth + 1;
-            GkSavepoint::start(
+            Ok(GkSavepoint::start(
                 self.db,
                 depth,
                 [
@@ -105,15 +102,20 @@ macro_rules! guard_ends {
                 ]
                 .concat(),
                 true,
-            )
+            )?)
         }
 
-        fn savepoint_with_name(&mut self, name: &str) -> Result<GkSavepoint<'_>, GkSqliteError> {
+        fn savepoint_with_name(&mut self, name: &str) -> io::Result<GkSavepoint<'_>> {
             self.db.tell_owed()?;
-            GkSavepoint::start(self.db, self.depth + 1, name.into(), true)
+            Ok(GkSavepoint::start(
+                self.db,
+                self.depth + 1,
+                name.into(),
+                true,
+            )?)
         }
 
-        fn finish(mut self) -> Result<(), GkSqliteError> {
+        fn finish(mut self) -> io::Result<()> {
             // Said also of a commit that is refused because of an earlier failure: rolled back, below.
             let owed = match self.drop_behavior {
                 DropBehavior::Commit => self.may_commit(),
@@ -121,7 +123,7 @@ macro_rules! guard_ends {
             };
             let ended = self.end();
             self.done = true;
-            owed.and(ended)
+            Ok(owed.and(ended)?)
         }
     };
 }
@@ -209,15 +211,15 @@ impl GkGuard for GkTransaction<'_> {
 }
 
 impl GkTransactionGuard for GkTransaction<'_> {
-    fn commit(mut self) -> Result<GkSqliteWriteOutcome, GkSqliteError> {
+    fn commit(mut self) -> io::Result<GkSqliteWriteOutcome> {
         self.may_commit()?;
         // BRANCH: failed, the guard is dropped as it is, and ends by its drop behavior
         let committed = self.db.execute_now(constants::COMMIT, ());
         self.done = committed.is_ok();
-        never_commit_after(&mut self.drop_behavior, committed)
+        Ok(never_commit_after(&mut self.drop_behavior, committed)?)
     }
 
-    fn rollback(mut self) -> Result<(), GkSqliteError> {
+    fn rollback(mut self) -> io::Result<()> {
         self.db.control(constants::ROLLBACK)?;
         self.done = true;
         Ok(())
@@ -371,17 +373,18 @@ impl<'a> GkSavepointGuard for GkSavepoint<'a> {
         &self.name
     }
 
-    fn commit(mut self) -> Result<(), GkSqliteError> {
+    fn commit(mut self) -> io::Result<()> {
         self.may_commit()?;
         // BRANCH: failed, the guard is dropped as it is, and ends by its drop behavior
         let released = self.release();
         self.done = released.is_ok();
-        never_commit_after(&mut self.drop_behavior, released)
+        Ok(never_commit_after(&mut self.drop_behavior, released)?)
     }
 
-    fn rollback(&mut self) -> Result<(), GkSqliteError> {
-        self.db
-            .control(&savepoint_sql(constants::ROLLBACK_TO_PREFIX, &self.name))
+    fn rollback(&mut self) -> io::Result<()> {
+        Ok(self
+            .db
+            .control(&savepoint_sql(constants::ROLLBACK_TO_PREFIX, &self.name))?)
     }
 }
 
@@ -395,10 +398,12 @@ impl Drop for GkSavepoint<'_> {
                     // BRANCH: undone as it was to be, only the savepoint could not be released
                     Err(_) if self.done && self.drop_behavior != DropBehavior::Commit => Ok(()),
                     // BRANCH: undone already, with its transaction, as it was to be
-                    Err(GkSqliteError {
-                        code: GkSqliteErrorCode::TRANSACTION_ABORTED,
-                        ..
-                    }) if self.drop_behavior != DropBehavior::Commit => Ok(()),
+                    Err(e)
+                        if e.error_code() == GkSqliteErrorCode::TRANSACTION_ABORTED
+                            && self.drop_behavior != DropBehavior::Commit =>
+                    {
+                        Ok(())
+                    }
                     ended => ended,
                 },
             );
@@ -434,7 +439,7 @@ impl GkTransactions for GkSqliteDb {
     type Transaction<'db> = GkTransaction<'db>;
     type Savepoint<'db> = GkSavepoint<'db>;
 
-    fn transaction<F, R>(&self, f: F) -> Result<R, GkSqliteError>
+    fn transaction<F, R>(&self, f: F) -> io::Result<R>
     where
         F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteError> + Send + 'static,
         R: Send + 'static,
@@ -461,17 +466,19 @@ impl GkTransactions for GkSqliteDb {
             reply,
         })?;
         self.note_write(&acknowledged);
-        result.take().ok_or(GkSqliteErrorCode::WRITER_DEAD.error())
+        result
+            .take()
+            .ok_or_else(|| GkSqliteErrorCode::WRITER_DEAD.into())
     }
 
-    fn unchecked_transaction(&self) -> Result<GkTransaction<'_>, GkSqliteError> {
+    fn unchecked_transaction(&self) -> io::Result<GkTransaction<'_>> {
         self.transaction_with_behavior(TransactionBehavior::Deferred)
     }
 
     fn transaction_with_behavior(
         &self,
         behavior: TransactionBehavior,
-    ) -> Result<GkTransaction<'_>, GkSqliteError> {
+    ) -> io::Result<GkTransaction<'_>> {
         // Before anything is sent: a transaction begun for a caller that panics in the wait would be nobody's to end.
         refuse_if_blocking_forbidden(
             constants::CALL_TRANSACTION,
@@ -488,16 +495,16 @@ impl GkTransactions for GkSqliteDb {
         })
     }
 
-    fn savepoint(&self) -> Result<GkSavepoint<'_>, GkSqliteError> {
+    fn savepoint(&self) -> io::Result<GkSavepoint<'_>> {
         self.savepoint_with_name(constants::SAVEPOINT_NAME_FIRST)
     }
 
-    fn savepoint_with_name(&self, name: &str) -> Result<GkSavepoint<'_>, GkSqliteError> {
+    fn savepoint_with_name(&self, name: &str) -> io::Result<GkSavepoint<'_>> {
         refuse_if_blocking_forbidden(
             constants::CALL_SAVEPOINT,
             constants::INSTEAD_TRANSACTION_ASYNC,
         );
         self.tell_owed()?;
-        GkSavepoint::start(self, 1, name.into(), false)
+        Ok(GkSavepoint::start(self, 1, name.into(), false)?)
     }
 }

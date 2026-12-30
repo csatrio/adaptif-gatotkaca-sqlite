@@ -14,8 +14,8 @@ use std::sync::atomic::AtomicU32;
 // ============================================================================
 
 /// The background errors of one database that nobody has been given yet, at most 64 of them: the later ones are dropped,
-/// except that the writer has stopped. Each is a [`GkSqliteError`](crate::GkSqliteError) that a later call returns
-/// ([`is_background`](crate::GkErrorOrigin::is_background)).
+/// except that the writer has stopped. Each is an error that a later call returns
+/// ([`is_background`](crate::GkErrorInfo::is_background)).
 ///
 /// [`GkDatabase::background_errors`](crate::GkDatabase::background_errors) gives it. A clone of that handle outlives the
 /// database, and then tells how its closing went.
@@ -45,5 +45,5 @@ pub(crate) const TO_NOBODY: u64 = u64::MAX;
 /// Background errors, for who does not wait for a call to return them.
 pub trait GkErrorInbox {
     /// Takes the oldest one out: no call will return it. `None`: there is none.
-    fn take(&self) -> Option<GkSqliteError>;
+    fn take(&self) -> Option<std::io::Error>;
 }

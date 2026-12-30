@@ -4,8 +4,9 @@
 // Import Definition
 // ============================================================================
 
-use crate::contracts::{GkCompactStr, GkSqliteError};
+use crate::contracts::GkCompactStr;
 use rusqlite::Connection;
+use std::io;
 
 // ============================================================================
 // Type Definition
@@ -43,7 +44,7 @@ pub struct GkSqlitePragmas {
 /// Why a pragma configuration was rejected. A `#[repr(transparent)]` code, no heap.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GkPragmaError(pub(crate) u8);
+pub struct GkPragmaError(pub(crate) i32);
 
 /// `PRAGMA journal_mode`. Default: `Wal`.
 ///
@@ -181,7 +182,7 @@ pub trait GkPragmaSet: Sized {
     /// Validates, then applies the pragmas to `conn` in a fixed order: `journal_mode`, `synchronous`,
     /// `locking_mode`, `temp_store`, `cache_size`, `mmap_size`, `wal_autocheckpoint`, `journal_size_limit`,
     /// `foreign_keys`, `query_only`, then the extras. A validation failure is `INVALID_INPUT`.
-    fn apply(&self, conn: &Connection) -> Result<(), GkSqliteError>;
+    fn apply(&self, conn: &Connection) -> io::Result<()>;
 
     /// The `PRAGMA name=value` statements `apply` runs, in order. Meant for logging and tests.
     fn to_sql_statements(&self) -> Result<Vec<String>, GkPragmaError>;

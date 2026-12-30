@@ -43,7 +43,7 @@ THAT. A CHANGE THAT BREAKS ANY GOAL IS NOT FINISHED.**
 What that asks of a change:
 
 - No caller is handed `SQLITE_BUSY`. SQLite errors convert through `From<rusqlite::Error>` (`src/error.rs`), which makes it
-  `TIMEOUT`; never put one in a `GkErrorCause` by hand. First make the busy condition impossible, then wait it out;
+  `TIMEOUT`; never put one in an `io::Error` by hand. First make the busy condition impossible, then wait it out;
   mapping is the last line.
 - Whatever may write begins `IMMEDIATE`: it waits there and cannot fail to upgrade later.
 - Every write goes through the writer's one connection.

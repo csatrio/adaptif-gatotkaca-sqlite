@@ -16,10 +16,14 @@
 - The features `csvtab`, `serde_json`, `preupdate_hook` and `session` are gone, and with `preupdate_hook` the method and trait of that name (`GkPreupdateHook`): they brought in `csv`, `serde_json` and `bindgen`, and with them the `memchr` crate. `modern-full` no longer turns the first two on. An application that needs one turns it on in a `rusqlite` dependency of its own (README, "rusqlite's API").
 - The features that only passed rusqlite's on are gone: `array`, `chrono`, `column_decltype`, `column_metadata`, `jiff`, `modern_sqlite`, `pointer`, `series`, `time`, `unlock_notify`, `url`, `uuid`, `vtab` and `wal`. Turn one on in a `rusqlite` dependency of your own. With every feature on, the crate and all it depends on are 14 packages.
 - `bundled` is a feature, on by default: with `default-features = false` the system's SQLite is linked. rusqlite's own default features are off, except `cache`.
-- `GkSqliteErrorEnum` is now `GkSqliteError`, a struct: `code`, a constant of `GkSqliteErrorCode`, and `cause`. `GkPanicError` is gone: its constants are codes too (`PANIC_TRANSACTION_BODY`, ...). Write `Err(e) if e.code == GkSqliteErrorCode::TIMEOUT` for `Err(GkSqliteErrorEnum::Timeout)`, and `GkErrorCause::Sqlite(e)` in `cause` for `SqliteError(e)`. `?` turns it into a `std::io::Error`, and makes it of one.
-- `GkErrorCause` has two more variants: `Message`, a text that was put together or a panic's (it was in `Io`), and `Code`, another of the crate's errors with no cause of its own. Neither `Text` nor `Message` has a `source()`.
+- Every method and future returns `std::io::Result`. `GkSqliteErrorEnum` and `GkPanicError` are gone; `error_code()`, of the new trait `GkErrorInfo`, tells which error a `std::io::Error` is:
+  - write `Err(e) if e.error_code() == GkSqliteErrorCode::TIMEOUT` for `Err(GkSqliteErrorEnum::Timeout)`, and `e.sqlite_error()` for the `rusqlite::Error` that was in `SqliteError(e)`. The panics are codes too (`PANIC_TRANSACTION_BODY`, ...).
+  - a code is an `i32`: SQLite's own extended one, or one of the crate's, which are negative. `GkErrorCode::code` returns `i32` (it was `u8`), and `GkPragmaError`, `GkReplyError` and `GkQueueError` have numbers of the same table.
+  - a closure that is given a connection returns `Result<T, GkSqliteError>`, a wrapper of `std::io::Error`, so that `?` takes rusqlite's errors and std's. In your own functions that return `std::io::Result`, rusqlite's calls need `.map_err(GkSqliteError::from)?`.
+  - the error type of `query_row_and_then` and `query_and_then` needs `From<std::io::Error>`.
+  - an error of SQLite's prints as rusqlite prints it, with no `SQLite error: ` before it.
 - A future whose call was lost to a panic the writer caught ends in `PANIC_WRITER`, as the synchronous call does; it said `WRITER_DEAD`. `GkReplyError::PANICKED` is new.
-- A column name that is not UTF-8, and a call refused because the writer cannot roll back, are `SQLITE` with a `Text` cause; they were a `rusqlite::Error`.
+- A column name that is not UTF-8 is `COLUMN_NAME_NOT_UTF8`, and a call refused because the writer cannot roll back `ROLLBACK_REFUSED`; they were a `rusqlite::Error`.
 - Text from SQLite that is not UTF-8, read as a `GkSqliteValue`, is `FromSqlError::Utf8Error`, as for a `String`; it was `Other`.
 - The crate logs nothing any more, and `log` is no longer a dependency. A failure that no call was waiting for is returned by the next call, which does not run (README, "Background errors"); `db.background_errors()` (`GkDatabase`) has them all.
 - An extra pragma SQLite does not know is `UNKNOWN_PRAGMA`, with its name; it was `InvalidInput`. A database file whose size cannot be read fails `open` (`FILE_UNREADABLE`); it was a warning.
@@ -29,12 +33,12 @@
 
 ### Changed
 - `PANIC_TRANSACTION_BODY`, `PANIC_CONNECTION_CLOSURE`, `PANIC_CONNECTION_HOOK`, `PANIC_REGISTRATION`, `PANIC_POOLED_READ` and `PANIC_WRITER_START` have the panic's message as their cause.
-- Errors allocate less: a panic's message is taken over instead of copied and boxed (none instead of up to three allocations), a text with a value in it takes one instead of three, and a refused commit copies its message only for the writes after the first.
 - `foldhash` is no longer a direct dependency: the part the crate uses is in `src/helpers/foldhash/`, under its Zlib license, so the crate's license is `(MIT OR Apache-2.0) AND MIT AND Zlib`, with the next entry. It hashes as before. rusqlite still brings the `foldhash` crate in, through `hashlink`.
 - `memchr` is no longer a dependency: the part the crate uses is in `src/helpers/memchr/`, under its MIT license. It finds what it found before. No feature brings the `memchr` crate in either.
 - The sources are in `src/`, in a folder for each part.
 
 ### Fixed
+- A write from a thread-local destructor, after a `BEGIN` there that was answered with an error, was refused with `TRANSACTION_ABORTED` when other threads kept the writer busy. It runs, as it did when they did not.
 - A panic in a caller's wait for a `transaction` or `writer_connection` closure ended the process. It unwinds like any other, once the writer is done with the closure.
 - If the writer's state were ever missing when the writer thread takes it back, the thread panicked and died. It stops without a panic, and callers are told `WRITER_DEAD`.
 - A guard with `DropBehavior::Commit` whose commit is refused when it drops lost its writes in silence. They are still rolled back, and the thread's next call says so.

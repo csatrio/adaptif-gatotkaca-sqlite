@@ -4,7 +4,8 @@
 // Import Definition
 // ============================================================================
 
-use crate::contracts::{GkSqliteError, GkSqlitePragmas};
+use crate::contracts::GkSqlitePragmas;
+use std::io;
 
 // ============================================================================
 // Type Definition
@@ -66,5 +67,5 @@ pub trait GkBudget: Sized {
     fn pragmas(self) -> GkSqlitePragmas;
 
     /// Checks the values: mmap at least 0, cache from 1 KiB to `i32::MAX` KiB.
-    fn validate(self) -> Result<(), GkSqliteError>;
+    fn validate(self) -> io::Result<()>;
 }

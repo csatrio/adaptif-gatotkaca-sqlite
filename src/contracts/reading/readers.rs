@@ -5,10 +5,11 @@
 // ============================================================================
 
 use crate::GkArc;
-use crate::contracts::{GkConnectionOptions, GkSqliteError};
+use crate::contracts::GkConnectionOptions;
 use crate::reader::GkSlotRegistry;
 use crate::setup::GkSetupList;
 use rusqlite::{Connection, Params, Row};
+use std::io;
 
 // ============================================================================
 // Type Definition
@@ -44,23 +45,13 @@ pub trait GkReaders {
     fn clear_thread_readers();
 
     /// The first row of a query on `conn`. The statement has ended when it returns.
-    fn query_row<T, P, F>(
-        conn: &Connection,
-        sql: &str,
-        params: P,
-        f: F,
-    ) -> Result<T, GkSqliteError>
+    fn query_row<T, P, F>(conn: &Connection, sql: &str, params: P, f: F) -> io::Result<T>
     where
         P: Params,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>;
 
     /// Every row of a query on `conn`. The statement has ended when it returns.
-    fn query_map<T, P, F>(
-        conn: &Connection,
-        sql: &str,
-        params: P,
-        f: F,
-    ) -> Result<Vec<T>, GkSqliteError>
+    fn query_map<T, P, F>(conn: &Connection, sql: &str, params: P, f: F) -> io::Result<Vec<T>>
     where
         P: Params,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>;

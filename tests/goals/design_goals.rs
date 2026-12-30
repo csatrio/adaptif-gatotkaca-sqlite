@@ -6,7 +6,7 @@
 use crate::fixtures::block_on;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkJournalMode, GkSqliteConfig, GkSqliteDb, GkSqliteError, GkSqlitePragmas, rusqlite,
+    GkArc, GkJournalMode, GkSqliteConfig, GkSqliteDb, GkSqlitePragmas, rusqlite,
 };
 use rusqlite::Connection;
 use std::{
@@ -46,9 +46,9 @@ fn count(db: &GkSqliteDb) -> i64 {
         .unwrap()
 }
 
-fn is_busy<T>(result: &Result<T, GkSqliteError>) -> bool {
-    matches!(result, Err(GkSqliteError { cause: GkErrorCause::Sqlite(rusqlite::Error::SqliteFailure(e, _)), .. })
-        if e.code == rusqlite::ErrorCode::DatabaseBusy)
+fn is_busy<T>(result: &std::io::Result<T>) -> bool {
+    matches!(result, Err(e) if e.error_code().code() > 0
+        && e.error_code().code() & 0xff == rusqlite::ffi::SQLITE_BUSY)
 }
 
 /// Has another connection try to write between the closure's read and its write.
@@ -112,10 +112,7 @@ fn a_caller_that_waits_too_long_is_told_timeout_never_busy() {
     assert!(
         matches!(
             waited,
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::TIMEOUT,
-                ..
-            })
+            Err(ref e) if e.error_code() == GkSqliteErrorCode::TIMEOUT
         ),
         "{waited:?}"
     );
@@ -136,10 +133,7 @@ fn a_caller_that_waits_too_long_is_told_timeout_never_busy() {
         assert!(
             matches!(
                 outcome,
-                Err(GkSqliteError {
-                    code: GkSqliteErrorCode::TIMEOUT,
-                    ..
-                })
+                Err(ref e) if e.error_code() == GkSqliteErrorCode::TIMEOUT
             ),
             "{outcome:?}"
         );
@@ -170,10 +164,7 @@ fn a_transaction_nobody_ends_is_rolled_back_by_default() {
     assert!(
         matches!(
             told,
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::TRANSACTION_ABORTED,
-                ..
-            })
+            Err(ref e) if e.error_code() == GkSqliteErrorCode::TRANSACTION_ABORTED
         ),
         "{told:?}"
     );
@@ -296,10 +287,7 @@ fn a_commit_refused_by_another_connection_is_waited_for_once() {
     for write in writes {
         assert!(matches!(
             block_on(write),
-            Err(GkSqliteError {
-                code: GkSqliteErrorCode::TIMEOUT,
-                ..
-            })
+            Err(e) if e.error_code() == GkSqliteErrorCode::TIMEOUT
         ));
     }
     assert!(started.elapsed() < Duration::from_secs(3));

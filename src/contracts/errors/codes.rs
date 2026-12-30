@@ -18,8 +18,8 @@ pub(crate) struct GkThreadNameHasNul;
 
 /// An error that is a number, with a fixed message.
 pub trait GkErrorCode {
-    /// The raw error code.
-    fn code(self) -> u8;
+    /// The number. No two errors of the crate have the same, and none has one of SQLite's.
+    fn code(self) -> i32;
 
     /// A static, human readable description of the error.
     fn message(self) -> &'static str;

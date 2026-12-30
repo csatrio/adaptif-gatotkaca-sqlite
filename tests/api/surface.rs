@@ -84,21 +84,15 @@ fn the_parameter_and_optional_helpers_resolve() {
         gk_named_params! { ":a": true }.unwrap(),
         GkSqliteParams::named([(":a", 1.into())])
     );
-    let missing: Result<(), GkSqliteError> = Err(rusqlite::Error::QueryReturnedNoRows.into());
+    let missing: std::io::Result<()> = Err(GkSqliteErrorCode::NO_ROWS.into());
     assert!(missing.optional().is_ok_and(|row| row.is_none()));
-    let invalid: GkSqliteError = adaptif_gatotkaca_sqlite::GkPragmaError::INVALID_NAME.into();
-    assert!(matches!(
-        invalid,
-        GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        }
-    ));
+    let invalid: std::io::Error = adaptif_gatotkaca_sqlite::GkPragmaError::INVALID_NAME.into();
+    assert_eq!(invalid.error_code(), GkSqliteErrorCode::INVALID_INPUT);
 }
 
 #[test]
 fn batching_rows_and_journal_mode_paths_resolve() {
-    use adaptif_gatotkaca_sqlite::{GkErrorCause, GkSqliteErrorCode, GkSqliteRows};
+    use adaptif_gatotkaca_sqlite::GkSqliteRows;
 
     let config = GkSqliteConfig::builder().autobatch(false).build().unwrap();
     assert!(!config.autobatch);
@@ -107,19 +101,14 @@ fn batching_rows_and_journal_mode_paths_resolve() {
         records: Vec::new(),
     };
     assert!(rows.records.is_empty());
-    let spawn = GkSqliteError {
-        code: GkSqliteErrorCode::WRITER_SPAWN,
-        cause: GkErrorCause::Io(std::io::Error::other("no threads")),
-    };
-    assert!(std::error::Error::source(&spawn).is_some());
-    let set: fn(&GkSqliteDb, bool) -> Result<(), GkSqliteError> = GkSqliteDb::set_autobatch;
+    let set: fn(&GkSqliteDb, bool) -> std::io::Result<()> = GkSqliteDb::set_autobatch;
     let _ = set;
     let budget = adaptif_gatotkaca_sqlite::GkMemoryBudget::SMALL;
     assert!(budget.validate().is_ok());
     let set_memory: fn(
         &GkSqliteDb,
         adaptif_gatotkaca_sqlite::GkMemoryBudget,
-    ) -> Result<(), GkSqliteError> = GkSqliteDb::set_memory;
+    ) -> std::io::Result<()> = GkSqliteDb::set_memory;
     let _ = set_memory;
 }
 
@@ -222,8 +211,9 @@ fn every_type_keeps_its_contracts() {
     fn keyword<T: contracts::GkPragmaKeyword>() {}
     fn code<T: contracts::GkErrorCode>() {}
     code::<GkSqliteErrorCode>();
-    fn origin<T: contracts::GkErrorOrigin>() {}
-    origin::<GkSqliteError>();
+    fn info<T: contracts::GkErrorInfo>() {}
+    info::<GkSqliteError>();
+    info::<std::io::Error>();
     fn inbox<T: contracts::GkErrorInbox>() {}
     inbox::<GkBackgroundErrors>();
     fn params<T: contracts::GkParams>() {}
@@ -298,7 +288,7 @@ fn every_type_keeps_its_contracts() {
     fn map<T: contracts::GkU64Map<u8>>() {}
     map::<FastU64Map<u8>>();
     fn optional<T: contracts::GkOptionalExtension<u8>>() {}
-    optional::<Result<u8, GkSqliteError>>();
+    optional::<std::io::Result<u8>>();
     code::<GkSqliteErrorCode>();
     code::<GkPragmaError>();
     code::<GkQueueError>();
@@ -329,10 +319,10 @@ fn a_database_keeps_the_contracts_of_the_features() {
 /// Code that names only contracts runs on a database, a transaction and a savepoint, and nests them.
 #[test]
 fn code_over_the_contracts_runs_on_every_type_that_keeps_them() {
-    fn add(to: &impl GkStatements, x: i64) -> Result<i64, GkSqliteError> {
+    fn add(to: &impl GkStatements, x: i64) -> std::io::Result<i64> {
         to.execute_insert("INSERT INTO t (x) VALUES (?1)", (x,))
     }
-    fn nested<D: GkTransactions + GkStatements>(db: &D) -> Result<i64, GkSqliteError> {
+    fn nested<D: GkTransactions + GkStatements>(db: &D) -> std::io::Result<i64> {
         add(db, 1)?;
         let mut tx = db.unchecked_transaction()?;
         add(&tx, 2)?;
@@ -346,7 +336,7 @@ fn code_over_the_contracts_runs_on_every_type_that_keeps_them() {
         tx.commit()?;
         db.query_row("SELECT sum(x) FROM t", (), |r| r.get(0))
     }
-    async fn asynchronous<D: GkAsyncTransactions>(db: &D) -> Result<(), GkSqliteError> {
+    async fn asynchronous<D: GkAsyncTransactions>(db: &D) -> std::io::Result<()> {
         let mut tx = db.transaction_async().await?;
         tx.execute("INSERT INTO t (x) VALUES (10)", ()).await?;
         let mut undone = tx.savepoint().await?;

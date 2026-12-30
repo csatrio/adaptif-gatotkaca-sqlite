@@ -7,6 +7,7 @@
 use crate::contracts::GkParam;
 use crate::{GkConnectionRole, GkMemoryBudget, GkSqliteError};
 use rusqlite::{Connection, InterruptHandle, Row, config::DbConfig};
+use std::io;
 use std::time::Duration;
 
 // ============================================================================
@@ -23,7 +24,7 @@ pub trait GkConnectionAccess {
     /// of that transaction, which `f` may commit or roll back (see RUSQLITE_PARITY.md).
     ///
     /// `f` must not call back into this database: that waits for the writer thread, which is the one running `f`.
-    fn writer_connection<F, R>(&self, f: F) -> Result<R, GkSqliteError>
+    fn writer_connection<F, R>(&self, f: F) -> io::Result<R>
     where
         F: FnOnce(&mut Connection) -> Result<R, GkSqliteError> + Send + 'static,
         R: Send + 'static;
@@ -38,7 +39,7 @@ pub trait GkConnectionAccess {
     ///
     /// Each call is kept, for the connections opened later: a setting changed again and again belongs in
     /// [`apply_to_connections_keyed`](Self::apply_to_connections_keyed), which keeps only the latest of a key.
-    fn apply_to_connections<F>(&self, f: F) -> Result<(), GkSqliteError>
+    fn apply_to_connections<F>(&self, f: F) -> io::Result<()>
     where
         F: Fn(&mut Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static;
 
@@ -50,7 +51,7 @@ pub trait GkConnectionAccess {
     /// registered, before everything registered since. So `f` must not depend on what was registered after the first
     /// call of its key (a function, say, that it calls): the writer and the readers already open would accept it, and
     /// every reader opened later would fail.
-    fn apply_to_connections_keyed<F>(&self, key: &str, f: F) -> Result<(), GkSqliteError>
+    fn apply_to_connections_keyed<F>(&self, key: &str, f: F) -> io::Result<()>
     where
         F: Fn(&mut Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static;
 }
@@ -59,17 +60,12 @@ pub trait GkConnectionAccess {
 pub trait GkPragmaStatements {
     /// The value of a pragma, as rusqlite's `pragma_query_value`: `PRAGMA schema.name`, its one row to `f`. Pragmas
     /// are about the writer's connection: readers' settings come from `reader_pragmas`.
-    fn pragma_query_value<T, F>(
-        &self,
-        schema: Option<&str>,
-        name: &str,
-        f: F,
-    ) -> Result<T, GkSqliteError>
+    fn pragma_query_value<T, F>(&self, schema: Option<&str>, name: &str, f: F) -> io::Result<T>
     where
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>;
 
     /// Each row of a pragma that returns several, as rusqlite's `pragma_query`.
-    fn pragma_query<F>(&self, schema: Option<&str>, name: &str, f: F) -> Result<(), GkSqliteError>
+    fn pragma_query<F>(&self, schema: Option<&str>, name: &str, f: F) -> io::Result<()>
     where
         F: FnMut(&Row<'_>) -> rusqlite::Result<()>;
 
@@ -80,7 +76,7 @@ pub trait GkPragmaStatements {
         name: &str,
         value: impl GkParam,
         f: F,
-    ) -> Result<(), GkSqliteError>
+    ) -> io::Result<()>
     where
         F: FnMut(&Row<'_>) -> rusqlite::Result<()>;
 
@@ -96,7 +92,7 @@ pub trait GkPragmaStatements {
         schema: Option<&str>,
         name: &str,
         value: impl GkParam,
-    ) -> Result<(), GkSqliteError>;
+    ) -> io::Result<()>;
 
     /// Sets a pragma and reads the one row it returns, as rusqlite's `pragma_update_and_check`.
     fn pragma_update_and_check<T, F>(
@@ -105,7 +101,7 @@ pub trait GkPragmaStatements {
         name: &str,
         value: impl GkParam,
         f: F,
-    ) -> Result<T, GkSqliteError>
+    ) -> io::Result<T>
     where
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>;
 }
@@ -123,7 +119,7 @@ pub trait GkConnectionState {
     fn changes(&self) -> u64;
 
     /// Rows changed through the writer connection since it opened, as rusqlite's `total_changes`.
-    fn total_changes(&self) -> Result<u64, GkSqliteError>;
+    fn total_changes(&self) -> io::Result<u64>;
 
     /// Whether the calling thread is outside any transaction of its own, as rusqlite's `is_autocommit`. Sessions and
     /// transaction guards are not the thread's: they are held by their id.
@@ -131,14 +127,14 @@ pub trait GkConnectionState {
 
     /// Whether the writer connection is in the middle of a statement, as rusqlite's `is_busy`. It is asked on the
     /// writer thread, between statements: `false`, unless a statement of the writer's is left unfinished.
-    fn is_busy(&self) -> Result<bool, GkSqliteError>;
+    fn is_busy(&self) -> io::Result<bool>;
 
     /// Whether database `schema` (`"main"`, `"temp"` or an attached name) is read-only for the writer, as
     /// rusqlite's `is_readonly`.
-    fn is_readonly(&self, schema: &str) -> Result<bool, GkSqliteError>;
+    fn is_readonly(&self, schema: &str) -> io::Result<bool>;
 
     /// The name of the writer's database at `index` (0 is `main`, 1 is `temp`), as rusqlite's `db_name`.
-    fn db_name(&self, index: usize) -> Result<String, GkSqliteError>;
+    fn db_name(&self, index: usize) -> io::Result<String>;
 
     /// Whether table `table` exists, as rusqlite's `table_exists`. Asked of this thread's reader, then of the writer
     /// when it has attached databases or temporary tables of its own; asked of the writer alone while this thread
@@ -146,16 +142,11 @@ pub trait GkConnectionState {
     ///
     /// What only the writer has may include tables of a transaction another caller has not committed yet; set
     /// [`GkSqliteConfig::committed_schema_only`](crate::GkSqliteConfig::committed_schema_only) to leave those out.
-    fn table_exists(&self, schema: Option<&str>, table: &str) -> Result<bool, GkSqliteError>;
+    fn table_exists(&self, schema: Option<&str>, table: &str) -> io::Result<bool>;
 
     /// Whether column `column` of `table` exists, as rusqlite's `column_exists`; asked as
     /// [`table_exists`](Self::table_exists) is.
-    fn column_exists(
-        &self,
-        schema: Option<&str>,
-        table: &str,
-        column: &str,
-    ) -> Result<bool, GkSqliteError>;
+    fn column_exists(&self, schema: Option<&str>, table: &str, column: &str) -> io::Result<bool>;
 
     /// Interrupts what the writer connection is running, from any thread, as rusqlite's `get_interrupt_handle`. The
     /// statement that is interrupted may be another caller's, or part of a batch of several callers' writes, which all
@@ -163,10 +154,10 @@ pub trait GkConnectionState {
     fn get_interrupt_handle(&self) -> &InterruptHandle;
 
     /// Writes the writer's dirty pages to the database file, as rusqlite's `cache_flush`.
-    fn cache_flush(&self) -> Result<(), GkSqliteError>;
+    fn cache_flush(&self) -> io::Result<()>;
 
     /// Frees what memory the writer connection and this thread's reader can, as rusqlite's `release_memory`.
-    fn release_memory(&self) -> Result<(), GkSqliteError>;
+    fn release_memory(&self) -> io::Result<()>;
 }
 
 /// Settings of every connection, or of one kind of them, at run time.
@@ -174,39 +165,38 @@ pub trait GkConnectionSettings {
     /// Sets the memory map and page cache of every connection, the writer's and every reader's, now and for the
     /// readers opened later: see [`GkMemoryBudget`](crate::GkMemoryBudget). A thread's own
     /// ([`set_thread_reader_memory`](Self::set_thread_reader_memory)) still goes over it for that thread's reader.
-    fn set_memory(&self, budget: GkMemoryBudget) -> Result<(), GkSqliteError>;
+    fn set_memory(&self, budget: GkMemoryBudget) -> io::Result<()>;
 
     /// Sets the memory map and page cache of every reader, now and for those opened later.
-    fn set_reader_memory(&self, budget: GkMemoryBudget) -> Result<(), GkSqliteError>;
+    fn set_reader_memory(&self, budget: GkMemoryBudget) -> io::Result<()>;
 
     /// Sets the memory map and page cache of the writer.
-    fn set_writer_memory(&self, budget: GkMemoryBudget) -> Result<(), GkSqliteError>;
+    fn set_writer_memory(&self, budget: GkMemoryBudget) -> io::Result<()>;
 
     /// Sets the memory map and page cache of the calling thread's reader alone, over the database's: a thread that
     /// reads little, or reads a lot, can have less, or more, than the others. It holds for this thread's reader until
     /// changed, also when the reader is opened again. `None` goes back to the database's settings.
-    fn set_thread_reader_memory(&self, budget: Option<GkMemoryBudget>)
-    -> Result<(), GkSqliteError>;
+    fn set_thread_reader_memory(&self, budget: Option<GkMemoryBudget>) -> io::Result<()>;
 
     /// Sets the busy timeout of every connection, as rusqlite's `busy_timeout`. It replaces a busy handler.
-    fn busy_timeout(&self, timeout: Duration) -> Result<(), GkSqliteError>;
+    fn busy_timeout(&self, timeout: Duration) -> io::Result<()>;
 
     /// Sets the busy handler of every connection, as rusqlite's `busy_handler`; `None` removes it. It replaces the busy
     /// timeout. Each connection gets a clone of `handler`.
-    fn busy_handler<F>(&self, handler: Option<F>) -> Result<(), GkSqliteError>
+    fn busy_handler<F>(&self, handler: Option<F>) -> io::Result<()>
     where
         F: FnMut(i32) -> bool + Clone + Send + Sync + 'static;
 
     /// Sets the statement cache capacity of every connection, as rusqlite's `set_prepared_statement_cache_capacity`.
-    fn set_prepared_statement_cache_capacity(&self, capacity: usize) -> Result<(), GkSqliteError>;
+    fn set_prepared_statement_cache_capacity(&self, capacity: usize) -> io::Result<()>;
 
     /// Empties the statement cache of every connection, as rusqlite's `flush_prepared_statement_cache`.
-    fn flush_prepared_statement_cache(&self) -> Result<(), GkSqliteError>;
+    fn flush_prepared_statement_cache(&self) -> io::Result<()>;
 
     /// A database configuration option of the writer connection, as rusqlite's `db_config`.
-    fn db_config(&self, config: DbConfig) -> Result<bool, GkSqliteError>;
+    fn db_config(&self, config: DbConfig) -> io::Result<bool>;
 
     /// Sets a database configuration option on every connection, as rusqlite's `set_db_config`. Returns the writer's
     /// new value.
-    fn set_db_config(&self, config: DbConfig, on: bool) -> Result<bool, GkSqliteError>;
+    fn set_db_config(&self, config: DbConfig, on: bool) -> io::Result<bool>;
 }

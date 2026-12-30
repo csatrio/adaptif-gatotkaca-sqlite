@@ -6,8 +6,8 @@ use crate::fixtures::ints;
 use crate::fixtures::open_in;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkCallerId, GkReplySender, GkSqlText, GkSqliteConfig, GkSqliteDb, GkSqliteError,
-    GkSqliteMsg, GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome, rusqlite,
+    GkArc, GkCallerId, GkReplySender, GkSqlText, GkSqliteConfig, GkSqliteDb, GkSqliteMsg,
+    GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome, rusqlite,
 };
 use std::{
     cell::RefCell,
@@ -21,7 +21,7 @@ const FK_SCHEMA: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY);
     CREATE TABLE c(p REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED);
     CREATE TABLE i(p REFERENCES p(id));";
 
-fn kind<T>(r: &Result<T, GkSqliteError>) -> String {
+fn kind<T>(r: &std::io::Result<T>) -> String {
     match r {
         Ok(_) => "Ok".into(),
         Err(e) => format!("Err({e})"),
@@ -33,7 +33,7 @@ fn kind<T>(r: &Result<T, GkSqliteError>) -> String {
 fn batches_in_one_commit(
     db: &GkSqliteDb,
     batches: &[&str],
-) -> Vec<Result<GkSqliteWriteOutcome, GkSqliteError>> {
+) -> Vec<std::io::Result<GkSqliteWriteOutcome>> {
     static STARTED: AtomicBool = AtomicBool::new(false);
     STARTED.store(false, Ordering::SeqCst);
     thread::scope(|scope| {
@@ -64,7 +64,7 @@ fn batches_in_one_commit(
             .collect();
         replies
             .into_iter()
-            .map(|answer| answer.wait().expect("the writer answers"))
+            .map(|answer| Ok(answer.wait().expect("the writer answers")?))
             .collect()
     })
 }
@@ -254,7 +254,7 @@ fn a_transaction_sent_by_hand_from_a_thread_without_a_slot_is_refused_not_half_k
                 let answer = answer.wait().expect("the writer answers");
                 // The writer finds its queue empty, as between any two statements that are waited for.
                 thread::sleep(Duration::from_millis(20));
-                kind(&answer)
+                kind(&answer.map_err(Into::into))
             })
         })
         .join()

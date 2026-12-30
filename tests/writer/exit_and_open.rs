@@ -8,15 +8,8 @@ use std::{
     cell::RefCell,
     sync::atomic::{AtomicI64, AtomicU32, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
-
-fn impatient() -> GkSqliteConfig {
-    GkSqliteConfig::builder()
-        .busy_timeout(Duration::from_millis(300))
-        .build()
-        .unwrap()
-}
 
 mod late_write {
     use super::*;
@@ -72,18 +65,24 @@ mod late_begin {
     use super::*;
 
     pub static DONE: AtomicU32 = AtomicU32::new(0);
+    pub static BEGUN: AtomicU32 = AtomicU32::new(0);
+    pub static REFUSED: AtomicU32 = AtomicU32::new(0);
 
-    /// Begins a transaction when its thread exits, and never ends it (a destructor that returned early, or panicked).
+    pub const TIMES: u32 = 50;
+
+    /// Begins transactions when its thread exits, never ends one, and writes after each. It only counts: a panic in a
+    /// thread-local's destructor ends the process.
     pub struct Late(pub RefCell<Option<GkArc<GkSqliteDb>>>);
 
     impl Drop for Late {
         fn drop(&mut self) {
             if let Some(db) = self.0.borrow_mut().take() {
-                let begun = db.execute_batch("BEGIN").map(|o| o.rows);
-                let wrote = db.execute("INSERT INTO t VALUES (2)", ()).map(|o| o.rows);
-                // The transaction cannot be followed once its thread is gone: refused, so that the write is known to be
-                // on its own.
-                assert!(begun.is_err() && wrote.is_ok(), "{begun:?} {wrote:?}");
+                for _ in 0..TIMES {
+                    let begun = db.execute_batch("BEGIN").is_ok();
+                    BEGUN.fetch_add(u32::from(begun), Ordering::SeqCst);
+                    let refused = db.execute("INSERT INTO t VALUES (2)", ()).is_err();
+                    REFUSED.fetch_add(u32::from(refused), Ordering::SeqCst);
+                }
             }
             DONE.store(1, Ordering::SeqCst);
         }
@@ -94,36 +93,40 @@ mod late_begin {
     }
 }
 
-/// A thread that sends `BEGIN` from a thread-local destructor and exits without ending it does not hold the writer:
-/// the transaction is rolled back at once and the `BEGIN` answered with an error, since nothing could tell later that
-/// its thread has gone.
+/// A `BEGIN` from a thread-local destructor is rolled back at once and answered with an error, since nothing could tell
+/// later that its thread has gone. Told so, the thread's next write is on its own, and runs: also while others keep the
+/// writer's queue from running empty, when it was refused as if it had been queued behind the `BEGIN`.
 #[test]
-fn a_begin_from_a_thread_local_destructor_does_not_outlive_its_thread() {
+fn a_begin_from_a_thread_local_destructor_is_refused_and_the_write_after_it_runs() {
     let dir = crate::fixtures::tempdir();
-    let db = open_in(&dir, "begun.db", impatient());
-    db.execute("CREATE TABLE t(a)", ()).unwrap();
+    let db = open_in(&dir, "begun.db", GkSqliteConfig::default());
+    db.execute_batch("CREATE TABLE t(a); CREATE TABLE busy(a)")
+        .unwrap();
     thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                while late_begin::DONE.load(Ordering::SeqCst) == 0 {
+                    let burst: Vec<_> = (0..64)
+                        .map(|_| db.execute_async("INSERT INTO busy VALUES (1)", ()))
+                        .collect();
+                    for write in burst {
+                        crate::fixtures::block_on(write).unwrap();
+                    }
+                }
+            });
+        }
         s.spawn(|| {
             late_begin::LATE.with(|late| *late.0.borrow_mut() = Some(db.clone()));
             db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
         });
     });
-    while late_begin::DONE.load(Ordering::SeqCst) == 0 {
-        thread::sleep(Duration::from_millis(1));
-    }
-    // The thread is gone; twenty times the 10 ms the writer needs to notice.
-    thread::sleep(Duration::from_millis(200));
-    let started = Instant::now();
-    let mut refused = 0;
-    while db.execute("INSERT INTO t VALUES (3)", ()).is_err() {
-        refused += 1;
-        assert!(started.elapsed() < Duration::from_secs(30), "never freed");
-    }
+    assert_eq!(late_begin::BEGUN.load(Ordering::SeqCst), 0, "begun");
+    assert_eq!(late_begin::REFUSED.load(Ordering::SeqCst), 0, "refused");
+    // Nothing of the thread's holds the writer.
+    db.execute("INSERT INTO t VALUES (3)", ()).unwrap();
     assert_eq!(
-        refused,
-        0,
-        "{refused} writes timed out, for {:?}, behind the transaction of a thread that had exited",
-        started.elapsed()
+        int(&db, "SELECT count(*) FROM t"),
+        i64::from(late_begin::TIMES) + 2
     );
 }
 

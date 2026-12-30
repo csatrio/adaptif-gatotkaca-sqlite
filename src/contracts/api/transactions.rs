@@ -9,6 +9,7 @@ use crate::contracts::{
     GkSqliteWriteOutcome, GkStatements,
 };
 use rusqlite::{DropBehavior, Row, TransactionBehavior};
+use std::io;
 use std::marker::PhantomData;
 
 // ============================================================================
@@ -73,28 +74,28 @@ pub trait GkTransactions {
     /// whose error is this call's. A closure that ended the transaction itself, or ignored that SQLite rolled it back,
     /// gets `cannot commit - no transaction is active`, and what it committed, or ran afterwards, stays. So leave
     /// `COMMIT` and `ROLLBACK` to the crate: then an error means nothing was kept.
-    fn transaction<F, R>(&self, f: F) -> Result<R, GkSqliteError>
+    fn transaction<F, R>(&self, f: F) -> io::Result<R>
     where
         F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteError> + Send + 'static,
         R: Send + 'static;
 
     /// A transaction guard, as rusqlite's `unchecked_transaction`, which asks for `BEGIN DEFERRED`. The write lock is
     /// taken at once all the same (`BEGIN IMMEDIATE`), so that no caller is handed `SQLITE_BUSY` later.
-    fn unchecked_transaction(&self) -> Result<Self::Transaction<'_>, GkSqliteError>;
+    fn unchecked_transaction(&self) -> io::Result<Self::Transaction<'_>>;
 
     /// A transaction guard that starts with the `BEGIN` of `behavior`, as rusqlite's `transaction_with_behavior`. It
     /// fails, as there, when the calling thread is in a transaction already.
     fn transaction_with_behavior(
         &self,
         behavior: TransactionBehavior,
-    ) -> Result<Self::Transaction<'_>, GkSqliteError>;
+    ) -> io::Result<Self::Transaction<'_>>;
 
     /// A savepoint of its own, as rusqlite's `Connection::savepoint`: a transaction that ends with it, or a savepoint
     /// in the transaction the calling thread holds.
-    fn savepoint(&self) -> Result<Self::Savepoint<'_>, GkSqliteError>;
+    fn savepoint(&self) -> io::Result<Self::Savepoint<'_>>;
 
     /// [`savepoint`](Self::savepoint) with a name, as rusqlite's `savepoint_with_name`.
-    fn savepoint_with_name(&self, name: &str) -> Result<Self::Savepoint<'_>, GkSqliteError>;
+    fn savepoint_with_name(&self, name: &str) -> io::Result<Self::Savepoint<'_>>;
 }
 
 /// What the guard of a transaction and that of a savepoint share.
@@ -114,22 +115,22 @@ pub trait GkGuard: GkStatements + Sized {
     fn set_drop_behavior(&mut self, drop_behavior: DropBehavior);
 
     /// A savepoint inside this, as rusqlite's `savepoint`.
-    fn savepoint(&mut self) -> Result<Self::Savepoint<'_>, GkSqliteError>;
+    fn savepoint(&mut self) -> io::Result<Self::Savepoint<'_>>;
 
     /// A savepoint of the given name inside this, as rusqlite's `savepoint_with_name`.
-    fn savepoint_with_name(&mut self, name: &str) -> Result<Self::Savepoint<'_>, GkSqliteError>;
+    fn savepoint_with_name(&mut self, name: &str) -> io::Result<Self::Savepoint<'_>>;
 
     /// Ends the guard by its drop behavior, and reports how that went, as rusqlite's `finish`.
-    fn finish(self) -> Result<(), GkSqliteError>;
+    fn finish(self) -> io::Result<()>;
 }
 
 /// Ending a transaction by hand.
 pub trait GkTransactionGuard: GkGuard {
     /// Commits the transaction, as rusqlite's `commit`.
-    fn commit(self) -> Result<GkSqliteWriteOutcome, GkSqliteError>;
+    fn commit(self) -> io::Result<GkSqliteWriteOutcome>;
 
     /// Rolls the transaction back, as rusqlite's `rollback`.
-    fn rollback(self) -> Result<(), GkSqliteError>;
+    fn rollback(self) -> io::Result<()>;
 }
 
 /// Ending a savepoint by hand.
@@ -138,17 +139,17 @@ pub trait GkSavepointGuard: GkGuard {
     fn name(&self) -> &str;
 
     /// Keeps what was done since the savepoint and releases it, as rusqlite's `commit`. On its own, that commits.
-    fn commit(self) -> Result<(), GkSqliteError>;
+    fn commit(self) -> io::Result<()>;
 
     /// Undoes what was done since the savepoint, which stays open, as rusqlite's `rollback`.
-    fn rollback(&mut self) -> Result<(), GkSqliteError>;
+    fn rollback(&mut self) -> io::Result<()>;
 }
 
 /// Transactions held by an id and not by a thread.
 pub trait GkSessions {
     /// Begins a session and returns its id. It holds the writer until [`end_session`](Self::end_session): writes of
     /// others wait.
-    fn begin_session(&self) -> Result<u64, GkSqliteError>;
+    fn begin_session(&self) -> io::Result<u64>;
 
     /// [`begin_session`](Self::begin_session) with the `BEGIN` of `behavior`. The write lock is taken at once for
     /// `Deferred` too (`BEGIN IMMEDIATE`), so that no caller is handed `SQLITE_BUSY` later; `Exclusive` sends
@@ -156,7 +157,7 @@ pub trait GkSessions {
     fn begin_session_with_behavior(
         &self,
         behavior: rusqlite::TransactionBehavior,
-    ) -> Result<u64, GkSqliteError>;
+    ) -> io::Result<u64>;
 
     /// Runs a statement in the session.
     fn session_execute(
@@ -164,7 +165,7 @@ pub trait GkSessions {
         session_id: u64,
         sql: &str,
         params: impl GkParams,
-    ) -> Result<GkSqliteWriteOutcome, GkSqliteError>;
+    ) -> io::Result<GkSqliteWriteOutcome>;
 
     /// Runs an `INSERT` of one row in the session and returns its rowid.
     fn session_execute_insert(
@@ -172,14 +173,11 @@ pub trait GkSessions {
         session_id: u64,
         sql: &str,
         params: impl GkParams,
-    ) -> Result<i64, GkSqliteError>;
+    ) -> io::Result<i64>;
 
     /// Runs a batch of statements in the session.
-    fn session_execute_batch(
-        &self,
-        session_id: u64,
-        sql: &str,
-    ) -> Result<GkSqliteWriteOutcome, GkSqliteError>;
+    fn session_execute_batch(&self, session_id: u64, sql: &str)
+    -> io::Result<GkSqliteWriteOutcome>;
 
     /// Every row of a query, inside the session: it sees the session's uncommitted writes.
     fn session_query_map<T, P, F>(
@@ -188,7 +186,7 @@ pub trait GkSessions {
         sql: &str,
         params: P,
         f: F,
-    ) -> Result<Vec<T>, GkSqliteError>
+    ) -> io::Result<Vec<T>>
     where
         P: GkParams,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>;
@@ -199,7 +197,7 @@ pub trait GkSessions {
         session_id: u64,
         sql: &str,
         params: impl GkParams,
-    ) -> Result<Vec<GkSqliteRowRecord>, GkSqliteError>;
+    ) -> io::Result<Vec<GkSqliteRowRecord>>;
 
     /// The first row of a query, inside the session.
     fn session_query_row<T, P, F>(
@@ -208,22 +206,14 @@ pub trait GkSessions {
         sql: &str,
         params: P,
         f: F,
-    ) -> Result<T, GkSqliteError>
+    ) -> io::Result<T>
     where
         P: GkParams,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>;
 
     /// Opens, rolls back to or releases a savepoint of the session.
-    fn session_savepoint(
-        &self,
-        session_id: u64,
-        action: GkSavepointAction,
-    ) -> Result<(), GkSqliteError>;
+    fn session_savepoint(&self, session_id: u64, action: GkSavepointAction) -> io::Result<()>;
 
     /// Ends the session: commits it when `commit` is true, rolls it back otherwise.
-    fn end_session(
-        &self,
-        session_id: u64,
-        commit: bool,
-    ) -> Result<GkSqliteWriteOutcome, GkSqliteError>;
+    fn end_session(&self, session_id: u64, commit: bool) -> io::Result<GkSqliteWriteOutcome>;
 }

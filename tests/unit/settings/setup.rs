@@ -264,7 +264,7 @@ fn a_replaced_registration_that_panics_when_dropped_is_reported() {
         );
     }
     assert_eq!(
-        errors.take().map(|error| error.code),
+        errors.take().map(|error| error.error_code()),
         Some(GkSqliteErrorCode::REGISTRATION_DROP_PANICKED)
     );
 }

@@ -5,7 +5,7 @@
 
 use crate::fixtures::block_on;
 use adaptif_gatotkaca_sqlite::contracts::*;
-use adaptif_gatotkaca_sqlite::{GkArc, GkSqliteConfig, GkSqliteDb, GkSqliteError, rusqlite};
+use adaptif_gatotkaca_sqlite::{GkArc, GkSqliteConfig, GkSqliteDb, rusqlite};
 use rusqlite::Connection;
 use std::{
     sync::mpsc,
@@ -118,13 +118,10 @@ const SCENARIOS: [(&str, GkBody); 18] = [
 /// name, which SQLite's words may hold, is the one thing that differs.
 type GkSeen = (Result<(), String>, Vec<i64>);
 
-fn words(error: GkSqliteError) -> String {
-    match error {
-        GkSqliteError {
-            cause: GkErrorCause::Sqlite(error),
-            ..
-        } => error.to_string(),
-        other => format!("crate: {other:?}"),
+fn words(error: std::io::Error) -> String {
+    match error.sqlite_error() {
+        Some(error) => error.to_string(),
+        None => format!("crate: {error:?}"),
     }
 }
 
@@ -416,10 +413,7 @@ fn pragma_busy_timeout_governs_the_wait_behind_a_transaction() {
         assert!(
             matches!(
                 waited,
-                Err(GkSqliteError {
-                    code: GkSqliteErrorCode::TIMEOUT,
-                    ..
-                })
+                Err(ref e) if e.error_code() == GkSqliteErrorCode::TIMEOUT
             ),
             "{waited:?}"
         );
@@ -450,10 +444,7 @@ fn a_guard_set_to_panic_leaves_the_transaction_as_rusqlite_does() {
 /// commit. The handle gives the closure's result.
 fn hold_writer(
     db: &GkArc<GkSqliteDb>,
-) -> (
-    mpsc::Sender<()>,
-    thread::JoinHandle<Result<(), GkSqliteError>>,
-) {
+) -> (mpsc::Sender<()>, thread::JoinHandle<std::io::Result<()>>) {
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let holder = db.clone();
@@ -570,7 +561,7 @@ fn a_write_committed_before_a_hooks_error_is_not_run_again() {
 /// `execute` of a query, and a blob read after the schema changed.
 mod guards_and_parity {
     use adaptif_gatotkaca_sqlite::contracts::*;
-    use adaptif_gatotkaca_sqlite::{GkArc, GkSqliteConfig, GkSqliteDb, GkSqliteError, rusqlite};
+    use adaptif_gatotkaca_sqlite::{GkArc, GkSqliteConfig, GkSqliteDb, rusqlite};
     use std::{thread, time::Duration};
 
     const TABLE: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY)";
@@ -618,10 +609,7 @@ mod guards_and_parity {
         assert!(
             matches!(
                 later,
-                Err(GkSqliteError {
-                    code: GkSqliteErrorCode::TRANSACTION_ABORTED,
-                    ..
-                })
+                Err(ref e) if e.error_code() == GkSqliteErrorCode::TRANSACTION_ABORTED
             ),
             "the write after the loss ran on its own: {later:?}; commit said {committed:?}; the table holds {:?}",
             ids(&db)
@@ -677,10 +665,7 @@ mod guards_and_parity {
         assert!(
             matches!(
                 told,
-                Err(GkSqliteError {
-                    code: GkSqliteErrorCode::TRANSACTION_ABORTED,
-                    ..
-                })
+                Err(ref e) if e.error_code() == GkSqliteErrorCode::TRANSACTION_ABORTED
             ),
             "{told:?}"
         );
@@ -709,10 +694,7 @@ mod guards_and_parity {
         assert!(
             matches!(
                 outside,
-                Err(GkSqliteError {
-                    cause: GkErrorCause::Sqlite(rusqlite::Error::ExecuteReturnedResults),
-                    ..
-                })
+                Err(ref e) if matches!(e.sqlite_error(), Some(rusqlite::Error::ExecuteReturnedResults))
             ),
             "outside: {outside:?}"
         );
@@ -721,10 +703,7 @@ mod guards_and_parity {
         assert!(
             matches!(
                 inside,
-                Err(GkSqliteError {
-                    cause: GkErrorCause::Sqlite(rusqlite::Error::ExecuteReturnedResults),
-                    ..
-                })
+                Err(ref e) if matches!(e.sqlite_error(), Some(rusqlite::Error::ExecuteReturnedResults))
             ),
             "inside: {inside:?}"
         );
@@ -739,10 +718,7 @@ mod guards_and_parity {
         assert!(
             matches!(
                 inside,
-                Err(GkSqliteError {
-                    cause: GkErrorCause::Sqlite(rusqlite::Error::ExecuteReturnedResults),
-                    ..
-                })
+                Err(ref e) if matches!(e.sqlite_error(), Some(rusqlite::Error::ExecuteReturnedResults))
             ),
             "inside: {inside:?}"
         );
@@ -765,10 +741,8 @@ mod guards_and_parity {
         let read = |column: &str| {
             db.blob_read("main", "b", column, 1, |blob| {
                 let mut bytes = Vec::new();
-                blob.read_to_end(&mut bytes).map_err(|_| GkSqliteError {
-                    code: GkSqliteErrorCode::INVALID_INPUT,
-                    cause: GkErrorCause::Text("read"),
-                })?;
+                blob.read_to_end(&mut bytes)
+                    .map_err(|_| GkSqliteError::from(std::io::Error::other("read")))?;
                 Ok(bytes)
             })
         };

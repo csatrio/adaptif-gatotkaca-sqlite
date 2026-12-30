@@ -25,6 +25,7 @@ use crate::sync_api::inserted_rowid;
 use adaptif_gatotkaca_arc::GkArc;
 use adaptif_gatotkaca_utils::gk_allow_blocking;
 use rusqlite::{Row, TransactionBehavior};
+use std::io;
 use std::{
     future::Future,
     marker::PhantomData,
@@ -234,7 +235,7 @@ macro_rules! async_guard {
 
         fn savepoint(
             &mut self,
-        ) -> impl Future<Output = Result<GkAsyncSavepoint<'_>, GkSqliteError>> + Send + '_ {
+        ) -> impl Future<Output = io::Result<GkAsyncSavepoint<'_>>> + Send + '_ {
             let depth = self.depth + 1;
             let name = [
                 constants::SAVEPOINT_NAME_PREFIX,
@@ -247,7 +248,7 @@ macro_rules! async_guard {
         fn savepoint_with_name(
             &mut self,
             name: &str,
-        ) -> impl Future<Output = Result<GkAsyncSavepoint<'_>, GkSqliteError>> + Send + '_ {
+        ) -> impl Future<Output = io::Result<GkAsyncSavepoint<'_>>> + Send + '_ {
             let depth = self.depth + 1;
             GkAsyncSavepoint::open(self.session(), name.into(), depth)
         }
@@ -319,7 +320,7 @@ impl<'a> GkAsyncSavepoint<'a> {
         session: &'a mut GkAsyncSession,
         name: GkCompactStr,
         depth: u32,
-    ) -> impl Future<Output = Result<Self, GkSqliteError>> + Send + 'a {
+    ) -> impl Future<Output = io::Result<Self>> + Send + 'a {
         let opened = session.savepoint(GkSavepointAction::Savepoint(name.clone()));
         let mut guard = Self {
             name,
@@ -412,14 +413,14 @@ where
     T: Send,
     F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
 {
-    type Output = Result<T, GkSqliteError>;
+    type Output = io::Result<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let records = std::task::ready!(Pin::new(&mut this.records).poll(cx));
         Poll::Ready(match this.f.take() {
-            Some(f) => records.and_then(|records| GkSqliteDb::map_first_record(records, f)),
-            None => Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.error()),
+            Some(f) => records.and_then(|records| Ok(GkSqliteDb::map_first_record(records, f)?)),
+            None => Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.into()),
         })
     }
 }
@@ -429,14 +430,14 @@ where
     T: Send,
     F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
 {
-    type Output = Result<Vec<T>, GkSqliteError>;
+    type Output = io::Result<Vec<T>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let records = std::task::ready!(Pin::new(&mut this.records).poll(cx));
         Poll::Ready(match this.f.take() {
-            Some(f) => records.and_then(|records| GkSqliteDb::map_records(records, f)),
-            None => Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.error()),
+            Some(f) => records.and_then(|records| Ok(GkSqliteDb::map_records(records, f)?)),
+            None => Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.into()),
         })
     }
 }
@@ -492,7 +493,7 @@ impl std::fmt::Debug for GkBeginFuture {
 }
 
 impl Future for GkBeginFuture {
-    type Output = Result<GkAsyncTransaction, GkSqliteError>;
+    type Output = io::Result<GkAsyncTransaction>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -500,7 +501,7 @@ impl Future for GkBeginFuture {
         if let GkBeginState::Unsent(behavior) = this.state {
             this.state = match &this.db {
                 Some(db) => db.send_begin(behavior),
-                None => GkBeginState::Failed(Some(NOT_IN_A_GKARC)),
+                None => GkBeginState::Failed(Some(not_in_a_gkarc())),
             };
         }
         let reply = match &mut this.state {
@@ -508,13 +509,15 @@ impl Future for GkBeginFuture {
             GkBeginState::Failed(error) => {
                 let error = error
                     .take()
-                    .unwrap_or(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.error());
+                    .unwrap_or_else(|| GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.error());
                 this.state = GkBeginState::Done;
-                return Poll::Ready(Err(error));
+                return Poll::Ready(Err(error.into()));
             }
             // `Unsent` was replaced above.
             GkBeginState::Done | GkBeginState::Unsent(_) => {
-                return Poll::Ready(Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.error()));
+                return Poll::Ready(Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN
+                    .error()
+                    .into()));
             }
         };
         // Answered: from here the transaction, if any, is the guard's to end, not this future's.
@@ -530,8 +533,8 @@ impl Future for GkBeginFuture {
                 done: false,
             }),
             // Only a future with a database is sent, so this has no reply.
-            (Ok(Ok(_)), None) => Err(NOT_IN_A_GKARC),
-            (Ok(Err(e)), _) => Err(e),
+            (Ok(Ok(_)), None) => Err(not_in_a_gkarc().into()),
+            (Ok(Err(e)), _) => Err(e.into()),
             (Err(lost), _) => Err(lost.into()),
         })
     }
@@ -562,7 +565,9 @@ impl Drop for GkBeginFuture {
 // ============================================================================
 
 /// The error of an async transaction begun on a database taken out of its `GkArc`.
-const NOT_IN_A_GKARC: GkSqliteError = GkSqliteError::invalid(error::TRANSACTION_NOT_IN_A_GKARC);
+fn not_in_a_gkarc() -> GkSqliteError {
+    GkSqliteError::invalid(error::TRANSACTION_NOT_IN_A_GKARC)
+}
 
 impl GkSqliteDb {
     /// Sends the `BEGIN` of an async transaction, with the ticket that settles it if its future is dropped first.
@@ -598,7 +603,7 @@ impl GkAsyncTransactions for GkSqliteDb {
             state: match (&db, self.tell_owed()) {
                 (_, Err(e)) => GkBeginState::Failed(Some(e)),
                 (Some(_), Ok(())) => GkBeginState::Unsent(behavior),
-                (None, Ok(())) => GkBeginState::Failed(Some(NOT_IN_A_GKARC)),
+                (None, Ok(())) => GkBeginState::Failed(Some(not_in_a_gkarc())),
             },
             db,
         }

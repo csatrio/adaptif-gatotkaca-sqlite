@@ -16,6 +16,6 @@ pub struct GkCallerId(pub(crate) u64);
 
 /// Who a message to the writer comes from.
 pub trait GkCaller {
-    /// The calling thread's id: never 0, and never given to another thread.
+    /// The calling thread's id: never 0, and never given to another thread. It stays the same until the thread exits.
     fn current() -> Self;
 }

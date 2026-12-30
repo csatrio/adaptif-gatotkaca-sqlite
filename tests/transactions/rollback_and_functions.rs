@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-fn kind<T>(r: &Result<T, GkSqliteError>) -> String {
+fn kind<T>(r: &std::io::Result<T>) -> String {
     match r {
         Ok(_) => "Ok".into(),
         Err(e) => format!("Err({e})"),
@@ -63,10 +63,9 @@ fn a_rollback_the_authorizer_denies_leaves_no_transaction_behind() {
     let failed: Result<(), _> = db.transaction(|conn| {
         conn.execute("INSERT INTO t VALUES (1)", ())?;
         DENY.store(true, Ordering::SeqCst);
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            cause: GkErrorCause::Text("the closure gives up"),
-        })
+        Err(GkSqliteError::from(std::io::Error::other(
+            "the closure gives up",
+        )))
     });
     assert!(failed.is_err());
     DENY.store(false, Ordering::SeqCst);
@@ -143,10 +142,9 @@ fn an_interrupt_that_lands_on_the_writers_rollback_leaves_no_transaction_behind(
             // A closure that fails: the writer rolls its transaction back.
             let failed: Result<(), _> = db.transaction(|conn| {
                 conn.execute("INSERT INTO t VALUES (0)", ())?;
-                Err(GkSqliteError {
-                    code: GkSqliteErrorCode::INVALID_INPUT,
-                    cause: GkErrorCause::Text("the closure gives up"),
-                })
+                Err(GkSqliteError::from(std::io::Error::other(
+                    "the closure gives up",
+                )))
             });
             if kind(&failed).contains("within a transaction") {
                 strays += 1;

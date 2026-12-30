@@ -5,7 +5,7 @@ use crate::fixtures::int;
 use crate::fixtures::shared;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkJournalMode, GkSqliteConfig, GkSqliteDb, GkSqliteError, GkSqliteParams, GkSqliteValue,
+    GkArc, GkJournalMode, GkSqliteConfig, GkSqliteDb, GkSqliteParams, GkSqliteValue,
     gk_named_params, gk_params, rusqlite,
 };
 use std::{
@@ -39,13 +39,10 @@ impl GkScratch {
 }
 
 /// Whether it is what a caller is told that waited too long behind a transaction.
-fn timed_out<T>(result: &Result<T, GkSqliteError>) -> bool {
+fn timed_out<T>(result: &std::io::Result<T>) -> bool {
     matches!(
         result,
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::TIMEOUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::TIMEOUT
     )
 }
 
@@ -77,7 +74,7 @@ fn on_reader(db: &GkSqliteDb, pragma: &'static str) -> i64 {
     value.unwrap()
 }
 
-fn orphan(db: &GkSqliteDb) -> Result<usize, GkSqliteError> {
+fn orphan(db: &GkSqliteDb) -> std::io::Result<usize> {
     db.execute("INSERT INTO child VALUES (99)", ())
         .map(|o| o.rows)
 }
@@ -399,10 +396,7 @@ fn a_path_that_gives_every_connection_its_own_database_is_refused() {
             assert!(
                 matches!(
                     opened,
-                    Err(GkSqliteError {
-                        code: GkSqliteErrorCode::INVALID_INPUT,
-                        ..
-                    })
+                    Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
                 ),
                 "{path:?}"
             );
@@ -417,7 +411,7 @@ fn a_path_that_gives_every_connection_its_own_database_is_refused() {
     let Err(error) = refused else {
         panic!("WAL on an in-memory database was not refused");
     };
-    assert_eq!(error.code, GkSqliteErrorCode::JOURNAL_MODE_REFUSED);
+    assert_eq!(error.error_code(), GkSqliteErrorCode::JOURNAL_MODE_REFUSED);
     assert!(error.to_string().contains("SQLite kept `memory`"));
     let message = error.to_string();
     assert!(
@@ -444,10 +438,7 @@ fn a_memdb_name_without_a_slash_is_refused() {
     // Private to each connection: the readers would see a database of their own.
     assert!(matches!(
         GkSqliteDb::open("file:gk_private?vfs=memdb", config.clone()),
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
     ));
     let shared = GkSqliteDb::open("file:/gk_parity_shared?vfs=memdb", config).unwrap();
     run(&shared, "CREATE TABLE t(a)");
@@ -653,13 +644,10 @@ fn an_insert_that_inserts_nothing_has_no_rowid() {
     for _ in 0..5 {
         run(db, "INSERT INTO other VALUES (0)");
     }
-    let nothing = |inserted: Result<i64, GkSqliteError>| {
+    let nothing = |inserted: std::io::Result<i64>| {
         matches!(
             inserted,
-            Err(GkSqliteError {
-                cause: GkErrorCause::Sqlite(rusqlite::Error::StatementChangedRows(0)),
-                ..
-            })
+            Err(e) if matches!(e.sqlite_error(), Some(rusqlite::Error::StatementChangedRows(0)))
         )
     };
     assert!(nothing(db.execute_insert(ignored, (1,))));
@@ -669,10 +657,7 @@ fn an_insert_that_inserts_nothing_has_no_rowid() {
     // Nor does one of several rows: the rowid would name only the last.
     assert!(matches!(
         db.execute_insert("INSERT INTO other VALUES (1), (2)", ()),
-        Err(GkSqliteError {
-            cause: GkErrorCause::Sqlite(rusqlite::Error::StatementChangedRows(2)),
-            ..
-        })
+        Err(e) if matches!(e.sqlite_error(), Some(rusqlite::Error::StatementChangedRows(2)))
     ));
 }
 
@@ -725,10 +710,7 @@ fn a_write_on_the_read_path_that_returns_no_row_is_counted_as_committed() {
     });
     assert!(matches!(
         none,
-        Err(GkSqliteError {
-            cause: GkErrorCause::Sqlite(rusqlite::Error::QueryReturnedNoRows),
-            ..
-        })
+        Err(e) if matches!(e.sqlite_error(), Some(rusqlite::Error::QueryReturnedNoRows))
     ));
     assert_eq!(int(db, "SELECT count(*) FROM t"), 1);
     assert!(db.last_committed() > before);
@@ -774,10 +756,7 @@ fn a_checkpoint_waits_for_another_transaction_to_end() {
     run(db, "BEGIN");
     assert!(matches!(
         db.checkpoint(),
-        Err(GkSqliteError {
-            code: GkSqliteErrorCode::INVALID_INPUT,
-            ..
-        })
+        Err(e) if e.error_code() == GkSqliteErrorCode::INVALID_INPUT
     ));
     run(db, "COMMIT");
     db.checkpoint().unwrap();
@@ -973,10 +952,7 @@ fn a_begin_is_not_run_with_what_follows_it_dropped() {
         assert!(
             matches!(
                 db.execute(sql, ()),
-                Err(GkSqliteError {
-                    cause: GkErrorCause::Sqlite(rusqlite::Error::MultipleStatement),
-                    ..
-                })
+                Err(e) if matches!(e.sqlite_error(), Some(rusqlite::Error::MultipleStatement))
             ),
             "{sql}"
         );
@@ -984,10 +960,7 @@ fn a_begin_is_not_run_with_what_follows_it_dropped() {
     }
     assert!(matches!(
         db.execute("BEGIN WORK", ()),
-        Err(GkSqliteError {
-            cause: GkErrorCause::Sqlite(rusqlite::Error::SqlInputError { .. }),
-            ..
-        })
+        Err(e) if matches!(e.sqlite_error(), Some(rusqlite::Error::SqlInputError { .. }))
     ));
     assert!(db.is_autocommit());
     // A `BEGIN` alone, with blanks after it, still begins.
@@ -1005,10 +978,7 @@ fn execute_refuses_the_rows_of_an_explained_write() {
     run(db, "CREATE TABLE explained_write(id INTEGER PRIMARY KEY)");
     assert!(matches!(
         db.execute("EXPLAIN INSERT INTO explained_write VALUES (1)", ()),
-        Err(GkSqliteError {
-            cause: GkErrorCause::Sqlite(rusqlite::Error::ExecuteReturnedResults),
-            ..
-        })
+        Err(e) if matches!(e.sqlite_error(), Some(rusqlite::Error::ExecuteReturnedResults))
     ));
     let plan = db
         .query_records("EXPLAIN INSERT INTO explained_write VALUES (1)", ())
