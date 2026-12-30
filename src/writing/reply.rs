@@ -211,7 +211,7 @@ impl GkNoUnwind {
 
 impl Drop for GkNoUnwind {
     fn drop(&mut self) {
-        log::error!("{}", error::WAIT_LEFT_BY_PANIC);
+        // The panic that leaves the wait has been printed by the panic hook; nobody is left to answer.
         std::process::abort();
     }
 }

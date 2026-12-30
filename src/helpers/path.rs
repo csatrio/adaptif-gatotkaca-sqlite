@@ -12,10 +12,25 @@ use std::borrow::Cow;
 // ============================================================================
 
 /// The size of the database file `path` names, 0 if it does not exist yet, or `None` for a database with no file (in
-/// memory). A `file:` URI is read as SQLite reads it: the path before `?`, with `//` after the scheme taken as an empty
-/// authority.
-pub(crate) fn database_file_len(path: &str) -> Option<u64> {
-    let file = match path.strip_prefix(constants::URI_FILE_PREFIX) {
+/// memory). `Err`: the file system would not say.
+pub(crate) fn database_file_len(path: &str) -> std::io::Result<Option<u64>> {
+    let Some(file) = database_file(path) else {
+        return Ok(None);
+    };
+    // The WAL holds pages not yet checkpointed into the file: a database is as large as both.
+    let len_of = |file: &str| match std::fs::metadata(file) {
+        Ok(meta) => Ok(meta.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    };
+    let wal = [file.as_str(), constants::WAL_FILE_SUFFIX].concat();
+    Ok(Some(len_of(&file)?.saturating_add(len_of(&wal)?)))
+}
+
+/// The file `path` names, or `None` for a database with no file. A `file:` URI is read as SQLite reads it: the path before
+/// `?`, with `//` after the scheme taken as an empty authority.
+fn database_file(path: &str) -> Option<String> {
+    match path.strip_prefix(constants::URI_FILE_PREFIX) {
         Some(uri) => {
             let (name, query) = split_uri(uri);
             if is_memory_name(name)
@@ -24,24 +39,11 @@ pub(crate) fn database_file_len(path: &str) -> Option<u64> {
             {
                 return None;
             }
-            percent_decode(uri_file(name)?)?
+            percent_decode(uri_file(name)?)
         }
-        None if path == constants::MEMORY_PATH || path.is_empty() => return None,
-        None => path.to_owned(),
-    };
-    // The WAL holds pages not yet checkpointed into the file: a database is as large as both.
-    let len_of = |file: &str| match std::fs::metadata(file) {
-        Ok(meta) => Some(meta.len()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(0),
-        Err(e) => {
-            log::warn!(
-                "cannot read the size of {file} ({e}): its memory is sized as for a database with no file"
-            );
-            None
-        }
-    };
-    let wal = [file.as_str(), constants::WAL_FILE_SUFFIX].concat();
-    Some(len_of(&file)?.saturating_add(len_of(&wal)?))
+        None if path == constants::MEMORY_PATH || path.is_empty() => None,
+        None => Some(path.to_owned()),
+    }
 }
 
 /// The file a URI's name stands for, without its authority: `file://localhost/x` and `file:///x` name `/x`. `None` for

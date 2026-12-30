@@ -122,6 +122,7 @@ fn add_user(to: &impl GkStatements, name: &str) -> Result<i64, GkSqliteErrorEnum
 |---|---|
 | `GkDatabase`, `GkStatements`, `GkDatabaseStatements`, `GkTransactions`, `GkSessions`, `GkWriterControl` | the database: opening, statements, transactions, sessions, the writer's modes |
 | `GkAsyncDatabase`, `GkAsyncTransactions`, `GkPooledReads` | its async API, and reads through a pool |
+| `GkErrorCode`, `GkErrorInbox`, `GkOptionalExtension` | errors: their codes, those no call returned, `optional()` |
 | `GkConnectionAccess`, `GkConnectionState`, `GkConnectionSettings`, `GkPragmaStatements` | rusqlite's `Connection`, as the database mirrors it |
 | `GkSqlFunctions`, `GkWindowFunctions`, `GkCollations`, `GkLimits`, `GkExtensions`, `GkTracing`, `GkHooks`, `GkBackups`, `GkBlobs`, `GkSerialization` | the same, behind their cargo features |
 | `GkGuard`, `GkTransactionGuard`, `GkSavepointGuard`, and `GkAsync...` of each | the guards |
@@ -377,7 +378,7 @@ let config = GkSqliteConfig::builder()
 **The default, `GkMemorySizing::Auto`, sizes them from the database when it opens**, so that a small database does not reserve memory it cannot use:
 
 - A database with a file: the memory map is the file's size rounded up to a power of two of whole MB (at least 1 MB), and the page cache a quarter of that, at most 64 MB (the cap is `max_auto_cache_kib` in the builder: lower it for a small system with a large database, or set `i32::MAX` to take it away). A 4 MB database gets 4 MB of mmap and 1 MB of cache; a 5 MB one, 8 MB and 2 MB. The size counts the `-wal` file, and is read once, at open: a database that grows a lot keeps its budget until it is opened again or `set_memory` changes it.
-- A database with no file (`:memory:`, an in-memory URI), a new or empty one, or one whose size cannot be read (a warning is logged): 8 MB of mmap and 2 MB of cache. (An in-memory database has nothing to map, so in effect only the cache applies.)
+- A database with no file (`:memory:`, an in-memory URI), a new or empty one, or one whose size cannot be read (a [background error](#background-errors)): 8 MB of mmap and 2 MB of cache. (An in-memory database has nothing to map, so in effect only the cache applies.)
 - An `mmap_size` or `cache_size_kib` set in `reader_pragmas` or `writer_pragmas` stays; `Auto` sizes only what is left unset. A fixed budget goes over the pragmas.
 
 `GkMemoryBudget::sized_for(file_len, max_cache_kib)` gives the rule's result for a size, to check it. Presets: `GkMemoryBudget::SMALL` (no mmap, 2 MB of cache: SQLite's own defaults, which plain rusqlite has), `IN_MEMORY` (8 MB, 2 MB), `LARGE` (256 MB, 64 MB: for a server with a large database). `GkSqliteConfig::low_memory()` gives every connection `SMALL`.
@@ -427,7 +428,7 @@ adaptif-gatotkaca-sqlite = { version = "0.8", features = ["hooks"] }
 `modern-full` turns it on too. `db.commit_hook`, `db.rollback_hook`, `db.update_hook` and `db.wal_hook` register on the writer connection, and `db.authorizer` on every connection; `None` removes a hook. They are rusqlite's hooks, with what follows from one writer serving every caller:
 
 - A commit may carry the writes of many callers: your `commit_hook` is asked once for it. Returning `true` rolls that commit back; each of its writes then runs again in a commit of its own, and the hook is asked about each (see [Batching](#batching-autobatch)).
-- An error your `wal_hook` returns is logged and not given to the writers: SQLite runs the hook after the commit.
+- An error your `wal_hook` returns is a [background error](#background-errors), not given to the writers: SQLite runs the hook after the commit.
 - The writer commits, rolls back and sets savepoints of its own, which your hooks and authorizer see.
 
 ## Async API
@@ -539,6 +540,21 @@ txn.commit().await?;
 | `JournalModeRefused { kept, requested }` | SQLite would not set the asked journal mode at open and kept `kept`: WAL on an in-memory database or a filesystem without shared memory. The message says why and what to set; see [In-memory databases cannot use WAL](#in-memory-databases-cannot-use-wal) |
 
 A write error is final for that statement: the crate does not retry it, and neither should your code. The one re-run is of writes that did nothing wrong: when another write of the same batch loses the shared commit, they run again, each alone, and only when they are certainly not committed (see [Batching](#batching-autobatch)). The reader path never retries on its own. Reads have no side effects, so you can retry them yourself if you want.
+
+### Background errors
+
+The crate writes no log. Some failures have no call to answer: a guard that is dropped, a transaction rolled back for being idle, a panic the writer caught. Each is kept in the database until you take it:
+
+```rust
+while let Some(error) = db.background_errors().take() {
+    eprintln!("{error}"); // or your own logger
+}
+```
+
+- An error is a `GkBackgroundError`: a constant with a fixed message, to compare with (`GkBackgroundError::TRANSACTION_IDLE`). It carries no text of SQLite's.
+- Each kind is kept once until it is taken, however often it happened. The gravest comes first.
+- Taking one never waits, so do it on a timer or after your own work.
+- `db.background_errors().clone()` outlives the database: ask it after the last handle is dropped, to learn whether the writer had panicked (`WRITER_DIED`).
 
 ---
 
@@ -826,6 +842,7 @@ All tests of the public API but two are one binary, `sqlite_suite` (`tests/suite
 | | `pragma.rs` | the pragma module |
 | | `edges.rs` | a cancelling progress handler loses no acknowledged write; function encodings; attached databases; a backup onto the database itself; the writer stack floor |
 | | `settled.rs` | a read in a transaction lost for being idle; sequence tokens; readers tried at `open`; reader memory across `close`; row callbacks without WAL; a `RELEASE` with nothing open; functions for two encodings |
+| | `background_errors.rs` | failures that no call can return are kept, once each, until taken |
 | | `surface.rs` | compile test: every public path of this crate (including `FastU64Map`, and `GkArc` from `adaptif-gatotkaca-arc`) still resolves |
 | `pool/` | `pooled_reads.rs` | reads through a `GkReadPool` over a `GkThreadPool` |
 | `unit/` | a file for each file of `src/` | target `sqlite_unit`: what is private, such as the queue's senders, the registrations and the slots of threads. It is the library compiled from its sources with these tests in it (`tests/unit_suite.rs`) |

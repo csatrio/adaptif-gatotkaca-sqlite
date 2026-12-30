@@ -6,12 +6,10 @@
 use crate::fixtures::block_on;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkJournalMode, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqlitePragmas,
-    GkThreadOptions, rusqlite,
+    GkArc, GkJournalMode, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqlitePragmas, rusqlite,
 };
 use rusqlite::Connection;
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -362,48 +360,8 @@ fn a_waker_that_panics_leaves_the_writer_running() {
     assert_eq!(count(&db), 2);
 }
 
-/// The net under everything else: the writer's own code, here made to panic by the application's logger.
-#[test]
-fn a_panic_anywhere_on_the_writer_thread_is_survived() {
-    static ARMED: AtomicBool = AtomicBool::new(false);
-    struct GkLogger;
-    impl log::Log for GkLogger {
-        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-            true
-        }
-        fn log(&self, record: &log::Record<'_>) {
-            // This test's writer only: the logger is the process's, and other tests have idle transactions too.
-            if thread::current().name() == Some("panicking-logger-0")
-                && record.args().to_string().contains("was idle")
-                && ARMED.swap(false, Ordering::SeqCst)
-            {
-                panic!("expected by the test: the logger");
-            }
-        }
-        fn flush(&self) {}
-    }
-    log::set_logger(&GkLogger).unwrap();
-    log::set_max_level(log::LevelFilter::Warn);
-    let config = GkSqliteConfig::builder()
-        .idle_transaction_timeout(Duration::from_millis(100))
-        .writer_thread(GkThreadOptions::default().named("panicking-logger"))
-        .build()
-        .unwrap();
-    let (_dir, db) = open_with(config);
-    ARMED.store(true, Ordering::SeqCst);
-    db.execute("BEGIN", ()).unwrap();
-    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
-    thread::sleep(Duration::from_millis(500));
-    assert!(!ARMED.load(Ordering::SeqCst), "it panicked");
-    // The transaction is gone, its thread is told, and the writer goes on.
-    assert!(matches!(
-        db.execute("INSERT INTO t VALUES (2)", ()),
-        Err(GkSqliteErrorEnum::TransactionAborted)
-    ));
-    db.execute("ROLLBACK", ()).unwrap();
-    writer_lives(&db, 3);
-    assert_eq!(count(&db), 1);
-}
+// The net under everything else, for a panic of the writer's own code, is tested in `unit/writing/writer.rs`: nothing the
+// application can reach runs outside `contain`.
 
 // ============================================================================
 // Reports as rusqlite does, where neither goal is at stake

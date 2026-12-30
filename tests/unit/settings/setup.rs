@@ -71,7 +71,7 @@ fn log_table() -> Connection {
 
 #[test]
 fn a_reader_catches_up_in_order_and_only_once() {
-    let list = GkSetupList::new();
+    let list = GkSetupList::new(GkBackgroundErrors::new());
     let mut conn = log_table();
     let mut applied = 0;
     list.catch_up(&mut conn, &mut applied, &mut Vec::new())
@@ -96,7 +96,7 @@ fn a_reader_catches_up_in_order_and_only_once() {
 
 #[test]
 fn a_failing_registration_does_not_grow_what_a_reader_remembers() {
-    let list = GkSetupList::new();
+    let list = GkSetupList::new(GkBackgroundErrors::new());
     let key = || Some("busy".to_owned());
     let failing =
         GkConnectionSetup::new(|_: &mut Connection, _| Err(rusqlite::Error::QueryReturnedNoRows));
@@ -117,7 +117,7 @@ fn a_failing_registration_does_not_grow_what_a_reader_remembers() {
 
 #[test]
 fn a_keyed_registration_replaces_the_one_before_it_and_frees_it() {
-    let list = GkSetupList::new();
+    let list = GkSetupList::new(GkBackgroundErrors::new());
     let key = || Some("busy".to_owned());
     let mut early = log_table();
     let mut early_applied = 0;
@@ -147,7 +147,7 @@ fn a_keyed_registration_replaces_the_one_before_it_and_frees_it() {
 
 #[test]
 fn a_replacement_keeps_the_place_of_the_one_it_replaces() {
-    let list = GkSetupList::new();
+    let list = GkSetupList::new(GkBackgroundErrors::new());
     let key = || Some("f".to_owned());
     let mut early = log_table();
     let mut early_applied = 0;
@@ -175,7 +175,7 @@ fn a_replacement_keeps_the_place_of_the_one_it_replaces() {
 #[test]
 fn a_reader_that_failed_resumes_without_applying_twice() {
     static FAIL: AtomicU32 = AtomicU32::new(1);
-    let list = GkSetupList::new();
+    let list = GkSetupList::new(GkBackgroundErrors::new());
     let failing = GkConnectionSetup::new(|conn: &mut Connection, _| {
         if FAIL.load(Ordering::SeqCst) == 1 {
             return Err(rusqlite::Error::InvalidQuery);
@@ -200,7 +200,7 @@ fn a_reader_that_failed_resumes_without_applying_twice() {
 
 #[test]
 fn a_node_retired_while_a_reader_walks_waits_for_it() {
-    let list = GkSetupList::new();
+    let list = GkSetupList::new(GkBackgroundErrors::new());
     let key = || Some("k".to_owned());
     // SAFETY: this test is the one thread that pushes.
     unsafe { push(&list, key(), logging(1)) };
@@ -216,7 +216,7 @@ fn a_node_retired_while_a_reader_walks_waits_for_it() {
 
 #[test]
 fn readers_that_overlap_without_end_hold_back_two_epochs_at_most() {
-    let list = GkSetupList::new();
+    let list = GkSetupList::new(GkBackgroundErrors::new());
     let key = || Some("k".to_owned());
     // SAFETY: this test is the one thread that pushes.
     unsafe { push(&list, key(), logging(0)) };
@@ -234,4 +234,37 @@ fn readers_that_overlap_without_end_hold_back_two_epochs_at_most() {
     // SAFETY: as above.
     unsafe { list.reclaim() };
     assert_eq!(ALIVE.get(), 1);
+}
+
+/// The writer thread frees them, and what the application captured may panic there.
+#[test]
+fn a_replaced_registration_that_panics_when_dropped_is_reported() {
+    struct GkPanicsOnDrop;
+    impl Drop for GkPanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("expected by the test: a destructor");
+        }
+    }
+    let errors = GkBackgroundErrors::new();
+    let list = GkSetupList::new(errors.clone());
+    let held = GkPanicsOnDrop;
+    let setup = GkConnectionSetup::new(move |_, _| {
+        let _held = &held;
+        Ok(())
+    });
+    // SAFETY: this thread is the only one with the list.
+    unsafe { push(&list, Some("k".to_owned()), setup) };
+    assert_eq!(errors.take(), None);
+    // SAFETY: as above.
+    unsafe {
+        push(
+            &list,
+            Some("k".to_owned()),
+            GkConnectionSetup::new(|_, _| Ok(())),
+        );
+    }
+    assert_eq!(
+        errors.take(),
+        Some(GkBackgroundError::REGISTRATION_DROP_PANICKED)
+    );
 }

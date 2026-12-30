@@ -17,7 +17,6 @@
 // ============================================================================
 
 use crate::contracts::*;
-use crate::error;
 use crate::helpers::contain::contain;
 use crate::helpers::refcount::intrusive_refcount;
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
@@ -83,6 +82,8 @@ pub(crate) struct GkSetupList {
     /// Touched by the writer thread alone.
     retired: UnsafeCell<GkRetired>,
     newest: AtomicPtr<GkSetupNode>,
+    /// Where a registration that panics while it is dropped is reported.
+    errors: GkArc<GkBackgroundErrors>,
     /// Registrations made so far: the count a reader has applied once it is up to date.
     count: AtomicU64,
     /// Readers walking the list now, on the counter of the epoch they began in.
@@ -112,8 +113,9 @@ impl Drop for GkWalking<'_> {
 }
 
 impl GkSetupList {
-    pub(crate) fn new() -> GkArc<Self> {
+    pub(crate) fn new(errors: GkArc<GkBackgroundErrors>) -> GkArc<Self> {
         Self {
+            errors,
             retired: UnsafeCell::new(GkRetired {
                 current: Vec::new(),
                 previous: Vec::new(),
@@ -266,7 +268,8 @@ impl GkSetupList {
                 let node = unsafe { Box::from_raw(node) };
                 // What a registration captured may panic when dropped, and this is the writer thread.
                 if contain(|| drop(node)).is_none() {
-                    log::error!("{}", error::REGISTRATION_DROP_PANICKED);
+                    self.errors
+                        .report(GkBackgroundError::REGISTRATION_DROP_PANICKED);
                 }
             }
             // BRANCH: nothing retired in this epoch: no need to move on

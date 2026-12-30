@@ -4,21 +4,23 @@
 
 use crate::contracts::constants;
 use crate::contracts::*;
-use crate::helpers::text::write_all;
-use std::fmt;
+use crate::helpers::{refcount::intrusive_refcount, text::write_all};
+use crate::{GkArc, GkCount};
+use std::{
+    fmt,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 // ============================================================================
 // Messages Definition
 // ============================================================================
 
-// Every fixed message of the crate, for a caller or for the log: constant text, never built. A message with a value in
+// Every fixed message of the crate, constant text, never built. A message with a value in
 // it is written where it is shown, from a prefix kept here where there is one.
 pub(crate) const POOLED_READ_IN_TRANSACTION: &str = "this thread holds a transaction, which a pooled read cannot see; use query_records_async, \
      which reads inside it";
 pub(crate) const POOLED_READ_NOT_IN_A_GKARC: &str =
     "this database was taken out of its GkArc; a pooled read needs it in one";
-pub(crate) const PANIC_NOT_A_STRING: &str = "(not a string)";
-pub(crate) const POOL_THREAD_PANICKED: &str = "a read pool thread caught a panic after a read";
 pub(crate) const ASYNC_READ_IN_TRANSACTION: &str =
     "this thread holds a transaction; use query_records_async, which reads inside it";
 pub(crate) const ASYNC_QUERY_NOT_READ_ONLY: &str =
@@ -63,7 +65,7 @@ pub(crate) const PRAGMA_HAS_A_FIELD: &str =
     "pragma is configured through a typed field and cannot be an extra";
 pub(crate) const PRAGMA_ERROR_UNKNOWN: &str = "unknown pragma error";
 pub(crate) const PRAGMA_NOT_KNOWN: &str =
-    "an extra pragma is not one SQLite knows (see the log for its name); check its spelling";
+    "an extra pragma is not one SQLite knows; check the spelling of each `with_extra`";
 pub(crate) const QUEUE_CLOSED: &str = "the receiver is gone";
 pub(crate) const QUEUE_DISCONNECTED: &str = "every sender is gone and the queue is empty";
 pub(crate) const QUEUE_TIMEOUT: &str = "the receive timed out";
@@ -77,22 +79,13 @@ pub(crate) const MEMORY_CHANGE_IN_CALLBACK: &str =
 pub(crate) const REPLY_DISCONNECTED: &str = "reply sender disconnected without sending a value";
 pub(crate) const REPLY_TIMEOUT: &str = "timed out waiting for the reply";
 pub(crate) const REPLY_ERROR_UNKNOWN: &str = "unknown reply error";
-pub(crate) const WAIT_LEFT_BY_PANIC: &str =
-    "a wait that another thread writes into was left by a panic; aborting";
-pub(crate) const REGISTRATION_DROP_PANICKED: &str =
-    "a replaced SQLite registration panicked while it was dropped";
 pub(crate) const REAL_NOT_FINITE: &str = "a real that is not finite has no SQL literal";
 pub(crate) const THREAD_NAME_HAS_NUL: &str = "a thread name cannot contain a NUL byte";
 pub(crate) const TRANSACTION_DROPPED: &str = "a transaction was dropped unexpectedly";
 pub(crate) const SAVEPOINT_DROPPED: &str = "a savepoint was dropped unexpectedly";
 pub(crate) const NO_SUCH_SAVEPOINT_PREFIX: &str = "no such savepoint: ";
-pub(crate) const TRANSACTION_BODY_DROP_PANICKED: &str =
-    "SQLite transaction body panicked while it was dropped";
-pub(crate) const WRITER_OPEN_PANICKED: &str =
-    "SQLite writer thread panicked while opening the database";
 pub(crate) const CHECKPOINT_IN_TRANSACTION: &str =
     "this thread holds a transaction; end it before a checkpoint";
-pub(crate) const WRITER_PANICKED: &str = "SQLite writer thread panicked";
 pub(crate) const HOOK_LEFT_TRANSACTION_OPEN: &str =
     "the on_connection_open hook must not leave a transaction open";
 pub(crate) const WRITER_ROLLBACK_REFUSED: &str = "the writer could not roll back a failed transaction (an authorizer or a progress handler \
@@ -104,14 +97,8 @@ pub(crate) const SETTING_ENDED_TRANSACTION: &str =
 pub(crate) const CLOSURE_LEFT_TRANSACTION_OPEN: &str =
     "the closure left a transaction open; it was rolled back";
 pub(crate) const FOREIGN_KEY_FAILED: &str = "FOREIGN KEY constraint failed";
-pub(crate) const SLOTLESS_TRANSACTION_ROLLED_BACK: &str =
-    "SQLite transaction of a thread with no slot (it exited); rolling back";
 pub(crate) const SLOTLESS_TRANSACTION: &str = "the transaction this left open was rolled back: its thread is exiting, or has never used \
      this database, and could not be followed";
-pub(crate) const SLOTLESS_TRANSACTION_LOST: &str =
-    "SQLite transaction of a thread with no slot was lost; its next writes are not refused";
-pub(crate) const DEPARTED_TRANSACTION_ROLLED_BACK: &str =
-    "SQLite transaction of a thread that exited; rolling back";
 pub(crate) const SESSION_IN_TRANSACTION: &str =
     "this thread holds a transaction; end it before beginning a session";
 pub(crate) const CONTROL_UNKNOWN: &str = "Unknown control command";
@@ -119,9 +106,6 @@ pub(crate) const SESSION_INVALID: &str = "Invalid or expired session ID";
 pub(crate) const SESSION_ABANDONED: &str = "the session was abandoned before it started";
 pub(crate) const COMMIT_WITHOUT_TRANSACTION: &str = "cannot commit - no transaction is active";
 pub(crate) const ROLLBACK_WITHOUT_TRANSACTION: &str = "cannot rollback - no transaction is active";
-pub(crate) const WRITER_STATE_GONE: &str =
-    "the writer's state is gone from its seat; the writer stops";
-pub(crate) const WRITER_CAUGHT_PANIC: &str = "SQLite writer caught a panic, and goes on";
 pub(crate) const COLUMN_NAME_NOT_UTF8: &str = "a column name is not UTF-8";
 
 impl fmt::Display for GkPointerParameter {
@@ -198,6 +182,138 @@ impl GkErrorCode for GkPanicError {
             9 => "the writer thread caught a panic and goes on",
             _ => "unknown panic",
         }
+    }
+}
+
+/// In the order they are taken: the gravest has the lowest code. A code is a bit of `GkBackgroundErrors::waiting`, so it is
+/// at most 31.
+impl GkBackgroundError {
+    /// The writer thread ended in a panic: every later call answers `WriterDead`.
+    pub const WRITER_DIED: Self = Self(1);
+
+    /// The writer found its connection gone and stopped: every later call answers `WriterDead`.
+    pub const WRITER_STATE_GONE: Self = Self(2);
+
+    /// The writer could not roll a transaction back, tried twice (an authorizer refused it). It runs nothing until it can.
+    pub const ROLLBACK_FAILED: Self = Self(3);
+
+    /// A transaction guard that was dropped could not end its transaction as asked: with `DropBehavior::Commit`, its writes are
+    /// lost.
+    pub const TRANSACTION_NOT_ENDED: Self = Self(4);
+
+    /// A savepoint guard that was dropped could not end its savepoint as asked: with `DropBehavior::Commit`, its writes are lost.
+    pub const SAVEPOINT_NOT_ENDED: Self = Self(5);
+
+    /// A write failed part of the way and could not be undone on its own, so the whole transaction was rolled back.
+    pub const WRITE_NOT_UNDONE_ALONE: Self = Self(6);
+
+    /// A transaction was rolled back whose thread cannot be told: it has never used this database through `GkSqliteDb`.
+    pub const TRANSACTION_LOST_UNTOLD: Self = Self(7);
+
+    /// A transaction or session was rolled back for being idle longer than `idle_transaction_timeout`. Its holder is told too, if it comes back.
+    pub const TRANSACTION_IDLE: Self = Self(8);
+
+    /// A transaction was rolled back because the thread that held it has exited.
+    pub const TRANSACTION_ABANDONED: Self = Self(9);
+
+    /// The writer caught a panic outside any closure and went on; an open transaction was rolled back.
+    pub const WRITER_PANICKED: Self = Self(10);
+
+    /// A `wal_hook` returned an error. The commit it ran after stands.
+    pub const WAL_HOOK_FAILED: Self = Self(11);
+
+    /// The database closed on a pool's thread, after a read there, and something in it panicked. The read was answered.
+    pub const CLOSE_PANICKED: Self = Self(12);
+
+    /// A closure that was not run panicked while it was dropped.
+    pub const CLOSURE_DROP_PANICKED: Self = Self(13);
+
+    /// A registration that another replaced panicked while it was dropped.
+    pub const REGISTRATION_DROP_PANICKED: Self = Self(14);
+
+    /// A statement may have set `PRAGMA busy_timeout`, and what it set could not be read: waits for a transaction keep the time they had.
+    pub const BUSY_TIMEOUT_NOT_READ: Self = Self(15);
+
+    /// The size of the database file could not be read at `open`: its memory is sized as for a database with no file.
+    pub const SIZE_UNKNOWN: Self = Self(16);
+}
+
+impl GkErrorCode for GkBackgroundError {
+    #[inline(always)]
+    fn code(self) -> u8 {
+        self.0
+    }
+
+    fn message(self) -> &'static str {
+        // BRANCH: one arm per named constant
+        match self.0 {
+            1 => "the writer thread ended in a panic",
+            2 => "the writer's state was gone from its seat, and the writer stopped",
+            3 => "the writer could not roll a transaction back",
+            4 => "a dropped transaction guard could not end its transaction as asked",
+            5 => "a dropped savepoint guard could not end its savepoint as asked",
+            6 => {
+                "a failed write could not be undone on its own; its whole transaction was rolled back"
+            }
+            7 => "a transaction was rolled back, and its thread cannot be told",
+            8 => {
+                "a transaction was idle for longer than idle_transaction_timeout, and was rolled back"
+            }
+            9 => "a transaction was rolled back: the thread that held it has exited",
+            10 => "the writer thread caught a panic and went on",
+            11 => "the wal_hook returned an error; the commit stands",
+            12 => "closing the database after a pooled read panicked",
+            13 => "a closure that was not run panicked while it was dropped",
+            14 => "a replaced registration panicked while it was dropped",
+            15 => "the busy_timeout a statement set could not be read back",
+            16 => {
+                "the size of the database file could not be read; its memory is sized as for one with no file"
+            }
+            _ => "unknown background error",
+        }
+    }
+}
+
+impl fmt::Display for GkBackgroundError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for GkBackgroundError {}
+
+intrusive_refcount!(GkBackgroundErrors);
+
+impl GkBackgroundErrors {
+    pub(crate) fn new() -> GkArc<Self> {
+        Self {
+            refs: GkCount::new(),
+            waiting: AtomicU32::new(0),
+        }
+        .into_counted()
+    }
+
+    /// Keeps `error` until someone takes it. It cannot fail, wait, allocate or panic: destructors and the writer thread
+    /// call it.
+    pub(crate) fn report(&self, error: GkBackgroundError) {
+        self.waiting
+            .fetch_or(1u32.wrapping_shl(u32::from(error.0)), Ordering::Release);
+    }
+}
+
+impl GkErrorInbox for GkBackgroundErrors {
+    fn take(&self) -> Option<GkBackgroundError> {
+        let mut waiting = self.waiting.load(Ordering::Acquire);
+        while waiting != 0 {
+            let lowest = waiting & waiting.wrapping_neg();
+            // BRANCH: another thread may have taken it meanwhile: then the next
+            if self.waiting.fetch_and(!lowest, Ordering::AcqRel) & lowest != 0 {
+                // At most 31: it fits.
+                return Some(GkBackgroundError(lowest.trailing_zeros() as u8));
+            }
+            waiting = self.waiting.load(Ordering::Acquire);
+        }
+        None
     }
 }
 

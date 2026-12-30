@@ -5,7 +5,9 @@
 // ============================================================================
 
 use crate::GkArc;
-use crate::contracts::{GkSqliteCommitCounter, GkSqliteErrorEnum, GkSqliteMsg, GkWriterTx};
+use crate::contracts::{
+    GkBackgroundErrors, GkSqliteCommitCounter, GkSqliteErrorEnum, GkSqliteMsg, GkWriterTx,
+};
 use crate::reader::GkSlotRegistry;
 use crate::setup::GkSetupList;
 use crate::writer::{GkWriterFlags, GkWriterSeat};
@@ -25,6 +27,8 @@ pub struct GkSqliteWriterHandle {
     pub(crate) committed: GkArc<GkSqliteCommitCounter>,
     pub(crate) flags: GkArc<GkWriterFlags>,
     pub(crate) seat: GkArc<GkWriterSeat>,
+    /// What failed with no call to answer.
+    pub(crate) errors: GkArc<GkBackgroundErrors>,
     /// Whether a blocked caller waits awake for its reply before it sleeps.
     pub(crate) caller_spin: bool,
 }
@@ -36,6 +40,8 @@ pub(crate) struct GkWriterShared {
     pub(crate) slots: GkArc<GkSlotRegistry>,
     /// The run-time registrations: the writer frees the ones replaced.
     pub(crate) setup: GkArc<GkSetupList>,
+    /// Where the writer leaves what it has no call to answer with.
+    pub(crate) errors: GkArc<GkBackgroundErrors>,
 }
 
 // ============================================================================

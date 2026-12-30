@@ -151,8 +151,8 @@ pub trait GkHooks {
 
     /// Called after each commit of the writer writes to the WAL, as rusqlite's `wal_hook`. `None` removes it.
     ///
-    /// The commit has been made when it runs, and it may carry many callers' writes: an error it returns is logged, not
-    /// given to them.
+    /// The commit has been made when it runs, and it may carry many callers' writes: an error it returns is not given
+    /// to them, but is a [background error](crate::GkDatabase::background_errors).
     fn wal_hook<F>(&self, hook: Option<F>) -> Result<(), crate::GkSqliteErrorEnum>
     where
         F: FnMut(&mut rusqlite::hooks::Wal, std::ffi::c_int) -> rusqlite::Result<()>

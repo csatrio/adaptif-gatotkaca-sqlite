@@ -291,7 +291,6 @@ impl GkPragmaSet for GkSqlitePragmas {
         // SQLite ignores a pragma it does not know, with no error: a misspelt extra would do nothing, unnoticed.
         for (name, _) in &self.extra {
             if !is_known_pragma(conn, name) {
-                log::error!("PRAGMA {name}: SQLite does not know it");
                 return Err(GkSqliteErrorEnum::InvalidInput(error::PRAGMA_NOT_KNOWN));
             }
         }

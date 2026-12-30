@@ -86,7 +86,7 @@ Inside your own `BEGIN` the closure is rusqlite's `savepoint()`, and ends and fa
 | `execute_batch` without `BEGIN` commits statement by statement | The batch is one transaction, kept whole or not at all | 2 |
 | A commit hook is asked once for each write | Once for each commit, which may carry many writes. `true` rolls that commit back, and then each of its writes runs again in a commit of its own, about which the hook is asked again. `autobatch(false)` gives one per write from the start | 2 |
 | Each `execute` without `BEGIN` commits on its own | Writes queued together share one commit | 2 |
-| A `wal_hook`'s error is the `COMMIT`'s | It is logged: many callers would be told that committed writes failed. A hook set on the `Connection` itself keeps rusqlite's behaviour | 2 |
+| A `wal_hook`'s error is the `COMMIT`'s | It is a background error (`WAL_HOOK_FAILED`): many callers would be told that committed writes failed. A hook set on the `Connection` itself keeps rusqlite's behaviour | 2 |
 
 ## Where the code misses the goals today
 

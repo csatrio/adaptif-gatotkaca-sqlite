@@ -25,7 +25,7 @@ impl Drop for GkSqliteDb {
     fn drop(&mut self) {
         // Every thread's reader closes now (one in use closes when its thread is done with it). Then the writer stops,
         // its connection normally the last, which removes the WAL.
-        // A panic of the writer is in the log: `Drop` has nobody to tell.
+        // A panic of the writer is in the background errors: `Drop` has nobody to tell.
         let _ = self.writer.close_slots(&self.slots);
     }
 }
@@ -67,7 +67,11 @@ impl GkDatabase for GkSqliteDb {
         // Memory map and page cache, from the database's size unless set: before any connection opens, so that a new
         // file counts as empty. Resolved on the connections' options, not on the config kept: `config()` hands back
         // what the caller asked for, and a database opened with it again is sized for its own file.
-        let file_len = database_file_len(path);
+        let errors = GkBackgroundErrors::new();
+        let file_len = database_file_len(path).unwrap_or_else(|_| {
+            errors.report(GkBackgroundError::SIZE_UNKNOWN);
+            None
+        });
         let mut reader_options = config.reader_options();
         let mut writer_options = config.writer_options();
         // BRANCH: an in-memory database cannot have WAL: it keeps its journal in memory, which is asked for instead
@@ -97,7 +101,7 @@ impl GkDatabase for GkSqliteDb {
             resolved_once(path)
         };
         let committed = GkSqliteCommitCounter::new(0);
-        let setup = setup::GkSetupList::new();
+        let setup = setup::GkSetupList::new(errors.clone());
         let slots = reader::GkSlotRegistry::new();
         let writer = GkSqliteWriterHandle::new(
             &normalized_path,
@@ -114,6 +118,7 @@ impl GkDatabase for GkSqliteDb {
                 committed: committed.clone(),
                 slots: slots.clone(),
                 setup: setup.clone(),
+                errors,
             },
         )?;
 
@@ -173,6 +178,11 @@ impl GkDatabase for GkSqliteDb {
     #[inline]
     fn in_transaction(&self) -> bool {
         self.writer.holds_transaction()
+    }
+
+    #[inline(always)]
+    fn background_errors(&self) -> &GkArc<GkBackgroundErrors> {
+        &self.writer.errors
     }
 
     #[inline(always)]

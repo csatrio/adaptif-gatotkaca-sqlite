@@ -31,7 +31,7 @@ each file covers: `README.md`, "Tests and benchmarks".
 
 ## Rules
 
-- Tests run beside each other: none counts on being alone. One that sets something of the process (a logger, a panic hook) acts
+- Tests run beside each other: none counts on being alone. One that sets something of the process (a panic hook) acts
   only on its own threads.
 - No `Mutex`: give each thread its own state.
 - A test that guards against a bug has failed on the code with the bug. Rewritten, it still does: run it against the commit its

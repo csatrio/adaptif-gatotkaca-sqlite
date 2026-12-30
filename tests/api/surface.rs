@@ -189,12 +189,13 @@ fn async_guards_and_pooled_reads_resolve_and_are_send() {
 #[test]
 fn every_type_keeps_its_contracts() {
     use adaptif_gatotkaca_sqlite::{
-        GkAsyncSavepoint, GkAsyncTransaction, GkCallerId, GkColumnNames, GkConnectionHook,
-        GkConnectionOptions, GkJournalMode, GkLockingMode, GkMemoryBudget, GkPanicError,
-        GkPragmaError, GkQueueError, GkReadPool, GkReplyError, GkReplyReceiver, GkReplySender,
-        GkSavepoint, GkSqlString, GkSqlText, GkSqliteCommitCounter, GkSqliteConfigBuilder,
-        GkSqlitePragmas, GkSqliteWriterHandle, GkSynchronous, GkTempStore, GkThreadOptions,
-        GkTransaction, GkTransactionBody, GkWriterQueueConfig, GkWriterRx, GkWriterTx, contracts,
+        GkAsyncSavepoint, GkAsyncTransaction, GkBackgroundError, GkBackgroundErrors, GkCallerId,
+        GkColumnNames, GkConnectionHook, GkConnectionOptions, GkJournalMode, GkLockingMode,
+        GkMemoryBudget, GkPanicError, GkPragmaError, GkQueueError, GkReadPool, GkReplyError,
+        GkReplyReceiver, GkReplySender, GkSavepoint, GkSqlString, GkSqlText, GkSqliteCommitCounter,
+        GkSqliteConfigBuilder, GkSqlitePragmas, GkSqliteWriterHandle, GkSynchronous, GkTempStore,
+        GkThreadOptions, GkTransaction, GkTransactionBody, GkWriterQueueConfig, GkWriterRx,
+        GkWriterTx, contracts,
     };
 
     fn database<T>()
@@ -216,6 +217,9 @@ fn every_type_keeps_its_contracts() {
     }
     fn keyword<T: contracts::GkPragmaKeyword>() {}
     fn code<T: contracts::GkErrorCode>() {}
+    code::<GkBackgroundError>();
+    fn inbox<T: contracts::GkErrorInbox>() {}
+    inbox::<GkBackgroundErrors>();
     fn params<T: contracts::GkParams>() {}
     fn iterator<T: contracts::GkIntoParams>()
     where

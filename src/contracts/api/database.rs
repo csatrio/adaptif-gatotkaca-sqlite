@@ -5,8 +5,8 @@
 // ============================================================================
 
 use crate::contracts::{
-    GkConnectionOptions, GkSqliteCommitCounter, GkSqliteConfig, GkSqliteErrorEnum, GkSqliteMsg,
-    GkSqliteWriterHandle, GkWriterTx,
+    GkBackgroundErrors, GkConnectionOptions, GkSqliteCommitCounter, GkSqliteConfig,
+    GkSqliteErrorEnum, GkSqliteMsg, GkSqliteWriterHandle, GkWriterTx,
 };
 use crate::reader::GkSlotRegistry;
 use crate::setup::GkSetupList;
@@ -68,6 +68,21 @@ pub trait GkDatabase: Intrusive + Sized {
     /// Whether the calling thread holds a transaction it opened with `BEGIN` or `SAVEPOINT`. While it does, its
     /// statements and `query_*` calls run in that transaction, on the writer.
     fn in_transaction(&self) -> bool;
+
+    /// What went wrong with no call to answer: a guard that could not end when it dropped, a transaction rolled back for
+    /// being idle, a panic the writer caught. Look into it from time to time, and after closing the database, through a
+    /// clone kept from before:
+    ///
+    /// ```
+    /// use adaptif_gatotkaca_sqlite::{GkSqliteDb, contracts::*};
+    ///
+    /// let db = GkSqliteDb::open_in_memory()?;
+    /// while let Some(error) = db.background_errors().take() {
+    ///     eprintln!("{error}");
+    /// }
+    /// # Ok::<(), adaptif_gatotkaca_sqlite::GkSqliteErrorEnum>(())
+    /// ```
+    fn background_errors(&self) -> &GkArc<GkBackgroundErrors>;
 
     /// The producing end of the writer's queue, for messages built by hand.
     fn writer_sender(&self) -> GkArc<GkWriterTx<GkSqliteMsg>>;

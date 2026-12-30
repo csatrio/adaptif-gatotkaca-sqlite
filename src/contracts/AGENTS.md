@@ -12,6 +12,7 @@ Scope: `src/contracts/`, the crate's public API and what its parts share. Above 
 | | `asynchronous.rs` | the async API, its guards and futures |
 | | `features.rs` | a trait for each cargo feature |
 | `errors/` | `error.rs`, `codes.rs` | `GkSqliteErrorEnum`; errors that are a number |
+| | `background.rs` | errors no call returned |
 | `settings/` | `config.rs`, `memory.rs`, `thread.rs` | configuration and builder, memory budget, writer thread |
 | | `connection.rs`, `pragma.rs` | what a connection is opened with; pragmas and their values |
 | `reading/` | `readers.rs`, `pool.rs` | the thread's own readers; reads on a pool |

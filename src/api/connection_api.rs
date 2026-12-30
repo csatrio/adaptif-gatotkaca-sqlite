@@ -829,9 +829,10 @@ impl GkHooks for GkSqliteDb {
         // SQLite runs it after the commit, yet gives its error as the `COMMIT`'s: callers would be told that writes which
         // are there had failed, and send them again.
         let hook = hook.map(|mut hook| {
+            let errors = self.background_errors().clone();
             move |wal: &mut rusqlite::hooks::Wal, pages: std::ffi::c_int| {
-                if let Err(e) = hook(wal, pages) {
-                    log::error!("the SQLite wal_hook failed, after the commit: {e}");
+                if hook(wal, pages).is_err() {
+                    errors.report(GkBackgroundError::WAL_HOOK_FAILED);
                 }
                 Ok(())
             }

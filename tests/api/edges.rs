@@ -43,7 +43,7 @@ fn count(conn: &rusqlite::Connection, filter: &str) -> i64 {
 //   -  (`join_batch`): `exec_cached(BEGIN IMMEDIATE)?` returns the error, `batch_len` stays 0, the
 //     connection is in a transaction.
 //   -  (`transaction`): the same for a closure's BEGIN.
-//   -  (`rollback`) and  (`sp_rollback`): a failed ROLLBACK is logged and forgotten.
+//   -  (`rollback`) and  (`sp_rollback`): a failed ROLLBACK is reported and forgotten.
 // From then on the connection is not in autocommit, `batch_len == 0` and there is no lease. A plain `execute` then
 // runs through `run_alone` , the seat) or `script` : `execute_one` runs the INSERT
 // inside the orphan transaction, `publish`  sees `!committed && !is_autocommit()` and answers `Ok`.
@@ -274,7 +274,7 @@ fn plain_writes_from_several_threads_are_not_lost_under_a_cancelling_progress_ha
 // Measured: the call is answered `Err`, and one of its two rows is in the file afterwards. Read from the code (not
 // traced step by step): the write's own statement is interrupted; `sp_rollback`  runs
 // `ROLLBACK TO`, which the handler fails too, then `ROLLBACK`, which it fails as well ("SQLite ROLLBACK failed" is
-// logged, , and returns `false`; `execute_write_isolated` drops that answer
+// reported, , and returns `false`; `execute_write_isolated` drops that answer
 // (`let _ = sp_rollback(conn)`, . `settle`  finds the connection still in the
 // transaction, answers the error, and the batch, with the first row in it, is committed by the next `flush`. Plain
 // rusqlite, measured: with the handler saying "stop", `ROLLBACK TO` and `ROLLBACK` come back `interrupted` with the

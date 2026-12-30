@@ -108,7 +108,8 @@ pub trait GkGuard: GkStatements + Sized {
     fn drop_behavior(&self) -> DropBehavior;
 
     /// Sets what happens when the guard is dropped without being ended. A drop cannot return an error: with
-    /// `DropBehavior::Commit`, a commit that fails is only logged. Call `commit` (or `finish`) to learn whether
+    /// `DropBehavior::Commit`, a commit that fails is only a
+    /// [background error](crate::GkDatabase::background_errors). Call `commit` (or `finish`) to learn whether
     /// the writes were kept.
     fn set_drop_behavior(&mut self, drop_behavior: DropBehavior);
 

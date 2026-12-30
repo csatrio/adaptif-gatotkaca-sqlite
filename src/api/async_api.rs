@@ -189,15 +189,9 @@ impl GkSqliteDb {
                 error::POOLED_READ_NOT_IN_A_GKARC,
             )),
             (Ok(input), Some(db)) => Ok(pool.spawn_read(move || {
+                let errors = db.background_errors().clone();
                 let result =
                     catch_unwind(AssertUnwindSafe(|| read(&db, input))).unwrap_or_else(|panic| {
-                        // The panic hook printed it already; the log keeps it beside the crate's own reports.
-                        let message = panic
-                            .downcast_ref::<&str>()
-                            .copied()
-                            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                            .unwrap_or(error::PANIC_NOT_A_STRING);
-                        log::error!("a pooled read panicked: {message}");
                         // The payload is the application's: its drop may panic too, and must not cost the answer.
                         contain(move || drop(panic));
                         Err(GkSqliteErrorEnum::Panic(GkPanicError::POOLED_READ))
@@ -205,7 +199,7 @@ impl GkSqliteDb {
                 // If it is the database's last handle, the database closes here. A panic in that (a hook's) does not
                 // cost the read its answer.
                 if contain(move || drop(db)).is_none() {
-                    log::error!("{}", error::POOL_THREAD_PANICKED);
+                    errors.report(GkBackgroundError::CLOSE_PANICKED);
                 }
                 result
             })),

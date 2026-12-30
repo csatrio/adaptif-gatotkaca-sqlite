@@ -107,7 +107,7 @@ fn a_connection_hook_that_leaves_the_writer_in_a_transaction_fails_the_open() {
 // ============================================================================
 
 /// What happens: an authorizer denies `ROLLBACK` (and nothing else). A `transaction` closure writes row 1 and returns
-/// `Err`. The writer's own `ROLLBACK` is refused (`not authorized`), which `GkWriter::rollback` only logs: the
+/// `Err`. The writer's own `ROLLBACK` is refused (`not authorized`), which `GkWriter::rollback` only reports: the
 /// connection stays inside the closure's transaction, with row 1 in it, while the writer believes it is free
 /// (`lease: None`, `batch_len: 0`). The next plain write (row 2) runs inside that leftover transaction and is answered
 /// `Ok`; nothing commits it. `writer_connection(|c| c.is_autocommit())` says `false` although no thread, session or
@@ -116,7 +116,7 @@ fn a_connection_hook_that_leaves_the_writer_in_a_transaction_fails_the_open() {
 /// Expected: row 2, answered `Ok`, is in the file; row 1, answered `Err`, is not; the writer connection is in
 /// autocommit mode whenever nobody holds a transaction.
 ///
-/// Cause: `GkWriter::rollback` logs a failed `ROLLBACK` and carries on, and every caller of it
+/// Cause: `GkWriter::rollback` reports a failed `ROLLBACK` and carries on, and every caller of it
 /// assumes the connection is back in autocommit: `transaction`, `release` (1884), `flush` (1759),
 /// `join_batch` (1204), `recover` (1870), `settle` (1708). Nothing checks `conn.is_autocommit()` before a write is run
 /// for a caller that holds nothing: `run_alone` runs it in the leftover transaction and answers

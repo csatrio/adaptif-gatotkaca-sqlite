@@ -41,8 +41,10 @@ Failure:
   exception: ask first. Return the error, `match`, `let .. else` or `unwrap_or`; if it "cannot happen", handle it and comment
   why.
 - **Error messages are constants in `error.rs` and do not allocate.** One with a value in it is built only on failure:
-  `[error::PREFIX, name].concat()`, or the format of a `log` or `panic!` line. Where an owned message is demanded
+  `[error::PREFIX, name].concat()`, or the format of a `panic!`. Where an owned message is demanded
   (`SqliteFailure`, `io::Error::new`), its text is still a constant there.
+- **No logging, and no `log` crate** (owner). An error is returned to the call that waits. Where none does (`Drop`, the writer
+  after its answer), it is a constant of `GkBackgroundError`, left with `GkBackgroundErrors::report`.
 - **Every other string is in `contracts/constants.rs`, once**, used as `constants::NAME`. Exceptions: attributes, `cfg!`,
   format strings, the empty string. One used only behind a feature has its `#[cfg]`.
 

@@ -40,7 +40,6 @@ test = false
 adaptif-gatotkaca-arc = "0.1.0"
 adaptif-gatotkaca-threadpool-interface = "0.1.0"
 adaptif-gatotkaca-utils = "0.20.0"
-log = "0.4.35"
 # Not pinned on purpose: always the latest rusqlite. (crates.io refuses "*", so this is a floor with no ceiling.)
 rusqlite = { version = ">=0.44", features = ["bundled", "fallible_uint"] }
 simdutf8 = "0.1.5"

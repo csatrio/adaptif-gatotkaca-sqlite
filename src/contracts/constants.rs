@@ -1,5 +1,5 @@
 //! Every constant string of the crate, once. A string literal anywhere else is one of: an error message (`error.rs`), the
-//! format of a log line or a panic (a macro takes only a literal), an attribute, the empty string, or a test's.
+//! format of a panic (a macro takes only a literal), an attribute, the empty string, or a test's.
 
 // ============================================================================
 // Statements Definition
@@ -285,11 +285,8 @@ pub(crate) const INSTEAD_AWAIT: &str = ".await on the receiver";
 pub(crate) const CALL_TRANSACTION: &str = "GkSqliteDb::transaction";
 pub(crate) const INSTEAD_TRANSACTION_ASYNC: &str = "transaction_async";
 pub(crate) const CALL_BEGIN_SESSION: &str = "GkSqliteDb::begin_session";
-pub(crate) const GUARD_TRANSACTION: &str = "a transaction";
-pub(crate) const GUARD_SAVEPOINT: &str = "a savepoint";
 pub(crate) const CALL_SAVEPOINT: &str = "GkSqliteDb::savepoint";
 pub(crate) const SESSION: &str = "session";
-pub(crate) const TRANSACTION_LOWER: &str = "transaction";
 
 // ============================================================================
 // Threads Definition

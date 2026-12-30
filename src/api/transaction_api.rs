@@ -131,12 +131,17 @@ macro_rules! guard_ends {
     };
 }
 
-/// Ends a guard that is dropped without being ended. Errors go to the log: `Drop` cannot return them.
-fn on_drop(what: &str, end: impl FnOnce() -> Result<(), GkSqliteErrorEnum>) {
+/// Ends a guard that is dropped without being ended. A failure is left in the database's background errors, as `failed`:
+/// `Drop` cannot return it.
+fn on_drop(
+    db: &GkSqliteDb,
+    failed: GkBackgroundError,
+    end: impl FnOnce() -> Result<(), GkSqliteErrorEnum>,
+) {
     // The end is waited for, also in a task that forbids blocking: a destructor that panicked there, during the unwind
     // of another panic, would abort the process.
-    if let Err(e) = gk_allow_blocking(end) {
-        log::error!("{what} could not be ended when dropped: {e}");
+    if gk_allow_blocking(end).is_err() {
+        db.background_errors().report(failed);
     }
 }
 
@@ -163,8 +168,9 @@ impl GkSqliteDb {
 // ============================================================================
 
 impl GkTransaction<'_> {
-    /// Ends the transaction by the guard's drop behavior; `finish` and a drop do the same.
-    fn end(&mut self, _finishing: bool) -> Result<(), GkSqliteErrorEnum> {
+    /// Ends the transaction by the guard's drop behavior. A commit that is refused is rolled back: `finishing`, that is
+    /// `Ok`, as rusqlite's `finish` has it; a drop hears of it, to report the writes lost.
+    fn end(&mut self, finishing: bool) -> Result<(), GkSqliteErrorEnum> {
         // BRANCH: ended already: by SQL, by SQLite, or for being idle
         if !self.db.in_transaction() {
             // BRANCH: rolled back for being idle, and it was to be committed: nothing of it was kept
@@ -174,10 +180,10 @@ impl GkTransaction<'_> {
             return Ok(());
         }
         match self.drop_behavior {
-            DropBehavior::Commit => self
-                .db
-                .control(constants::COMMIT)
-                .or_else(|_| self.db.control(constants::ROLLBACK)),
+            DropBehavior::Commit => self.db.control(constants::COMMIT).or_else(|e| {
+                self.db.control(constants::ROLLBACK)?;
+                if finishing { Ok(()) } else { Err(e) }
+            }),
             DropBehavior::Ignore => Ok(()),
             // A second panic while unwinding would abort the process.
             DropBehavior::Panic if !std::thread::panicking() => {
@@ -214,7 +220,9 @@ impl GkTransactionGuard for GkTransaction<'_> {
 impl Drop for GkTransaction<'_> {
     fn drop(&mut self) {
         if !self.done {
-            on_drop(constants::GUARD_TRANSACTION, || self.end(false));
+            on_drop(self.db, GkBackgroundError::TRANSACTION_NOT_ENDED, || {
+                self.end(false)
+            });
         }
     }
 }
@@ -308,7 +316,7 @@ impl<'a> GkSavepoint<'a> {
     }
 
     /// Ends the savepoint by the guard's drop behavior. `finishing`: `finish` asked, and hears of a savepoint that is
-    /// gone with its transaction, as rusqlite's does; a drop only of writes that were to be kept and are lost.
+    /// gone with its transaction, as rusqlite's does; a drop only of writes that were to be kept and are lost, a refused commit's included.
     fn end(&mut self, finishing: bool) -> Result<(), GkSqliteErrorEnum> {
         // BRANCH: its transaction is gone, and it with it. (A statement about a savepoint would wait behind whatever
         // another caller holds by now, to be told there is none.)
@@ -324,13 +332,13 @@ impl<'a> GkSavepoint<'a> {
         match self.drop_behavior {
             // A release that failed and took the transaction with it (above) has undone it already.
             DropBehavior::Commit => self.release().or_else(|e| {
-                if self.db.in_transaction() {
-                    self.undo()
-                } else if self.outer {
-                    Ok(())
+                let undone = if self.db.in_transaction() {
+                    self.undo()?;
+                    true
                 } else {
-                    Err(e)
-                }
+                    self.outer
+                };
+                if undone && finishing { Ok(()) } else { Err(e) }
             }),
             DropBehavior::Ignore => Ok(()),
             DropBehavior::Panic if !std::thread::panicking() => {
@@ -370,7 +378,9 @@ impl<'a> GkSavepointGuard for GkSavepoint<'a> {
 impl Drop for GkSavepoint<'_> {
     fn drop(&mut self) {
         if !self.done {
-            on_drop(constants::GUARD_SAVEPOINT, || self.end(false));
+            on_drop(self.db, GkBackgroundError::SAVEPOINT_NOT_ENDED, || {
+                self.end(false)
+            });
         }
     }
 }

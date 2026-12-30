@@ -5,6 +5,10 @@ What the test crate changed, newest first; and the decisions it retired. Release
 ## Changes
 
 ### 2026-12-31
+- Changed: the test of the net under the writer's loop is `unit/writing/writer.rs`, no longer in `goals/design_goals.rs`. It used a
+  logger that panicked, and the library logs no more: no code of the application's is left there to panic. The new one makes the
+  writer's own counter overflow, again and again.
+- Added: `api/background_errors.rs`.
 - Changed: `adaptif-gatotkaca-threadpool` is 0.5.1 at least: 0.5.0 depends on `crossbeam-utils`.
 - Changed: the dependencies have their versions in this crate's manifest, no longer in the workspace's.
 - Changed: the code of `fixtures/mod.rs` is in `folder.rs`, `databases.rs`, `engine.rs` and `waits.rs`; the names tests use

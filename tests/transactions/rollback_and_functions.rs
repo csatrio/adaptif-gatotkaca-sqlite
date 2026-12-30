@@ -107,9 +107,9 @@ fn a_rollback_the_authorizer_denies_leaves_no_transaction_behind() {
 
 /// BUG (data correctness; the same root as above, by a race: on 3fd3fbf this test failed in 20 runs of 20, each
 /// losing between 3 and 150 acknowledged writes of about 4000). What happens: `get_interrupt_handle().interrupt()` from another thread lands on the writer's own
-/// `ROLLBACK` (seen in the log as "SQLite ROLLBACK failed: ... interrupted"; an interrupted `ROLLBACK` rolls
+/// `ROLLBACK` (then seen in the log as "SQLite ROLLBACK failed: ... interrupted"; an interrupted `ROLLBACK` rolls
 /// nothing back). The `ROLLBACK`
-/// fails with `interrupted`, `GkWriter::rollback` logs it ("SQLite ROLLBACK failed") and the
+/// fails with `interrupted`, `GkWriter::rollback` only reported it and the
 /// writer goes on with its connection inside the failed closure's transaction: the next plain write is answered
 /// `Ok` without being committed, as in the test above.
 /// The 3fd3fbf fix exempts the writer's own statements from a `progress_handler` (`runs_own_statement`), but not

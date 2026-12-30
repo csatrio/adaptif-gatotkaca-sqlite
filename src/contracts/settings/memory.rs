@@ -49,7 +49,7 @@ pub trait GkBudget: Sized {
 
     /// The budget [`GkMemorySizing::Auto`] gives a database whose file is `file_len` bytes long, or that has no file
     /// (`None`): [`IN_MEMORY`](crate::GkMemoryBudget::IN_MEMORY). So does an empty file (`Some(0)`), which a new
-    /// database is, and a file whose size cannot be read (a warning is logged). `open` counts the `-wal` file in the
+    /// database is, and a file whose size cannot be read (a [background error](crate::GkBackgroundError::SIZE_UNKNOWN)). `open` counts the `-wal` file in the
     /// size.
     ///
     /// For a file, the memory map is the file's size rounded up to a power of two of whole MB (at least 1 MB): a 4 MB
