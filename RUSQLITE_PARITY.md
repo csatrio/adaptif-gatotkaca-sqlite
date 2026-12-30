@@ -16,8 +16,8 @@ The owner has also decided: a wait that has to end, ends in `Timeout`; an idle t
 Within the goals, the crate does what `rusqlite` does, as a program with one connection per caller would see it: what a
 call returns and what ends up in the table. Every difference is listed here, with its reason.
 
-[`tests/test_transaction_parity.rs`](tests/test_transaction_parity.rs) runs the same code through plain `rusqlite` and
-through this crate and compares the two. [`tests/test_design_goals.rs`](tests/test_design_goals.rs) holds the goals,
+[`tests/parity/transactions.rs`](tests/parity/transactions.rs) runs the same code through plain `rusqlite` and
+through this crate and compares the two. [`tests/goals/design_goals.rs`](tests/goals/design_goals.rs) holds the goals,
 and the differences they need.
 
 ## What plays which part

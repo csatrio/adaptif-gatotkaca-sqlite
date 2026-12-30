@@ -558,7 +558,7 @@ Testing rig:
 
 #### This crate vs plain `rusqlite`
 
-`cargo test --release --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`. The rusqlite baseline is the usual lock-free pattern, one connection per thread; neither side takes a lock. Ratio is this crate divided by rusqlite (above 1.0 means this crate is faster).
+`cargo test --release -p adaptif-gatotkaca-sqlite-tests --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`. The rusqlite baseline is the usual lock-free pattern, one connection per thread; neither side takes a lock. Ratio is this crate divided by rusqlite (above 1.0 means this crate is faster).
 
 | Scenario | This crate | rusqlite | Ratio |
 |---|---:|---:|---:|
@@ -596,7 +596,7 @@ Spinning off costs concurrent writers here (8 clients: 74.9k against 77.1k txn/s
 
 #### Reads through a pool
 
-`cargo test --release --manifest-path pool-tests/Cargo.toml --test sqlite_bench_read_pool -- --ignored --nocapture`: point reads through a `GkReadPool` of 4 threads (`query_row_on`), beside reads on the calling thread and plain rusqlite. "Pipelined" clients keep 32 reads in flight.
+`cargo test --release -p adaptif-gatotkaca-sqlite-tests --test sqlite_bench_read_pool -- --ignored --nocapture`: point reads through a `GkReadPool` of 4 threads (`query_row_on`), beside reads on the calling thread and plain rusqlite. "Pipelined" clients keep 32 reads in flight.
 
 | Clients | Pooled, one at a time | This thread | rusqlite | Pooled, pipelined |
 |---|---:|---:|---:|---:|
@@ -617,7 +617,7 @@ Testing rig:
 
 #### This crate vs plain `rusqlite`
 
-`cargo test --release --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`. The rusqlite baseline is the usual lock-free pattern, one connection per thread; neither side takes a lock. Ratio is this crate divided by rusqlite (above 1.0 means this crate is faster).
+`cargo test --release -p adaptif-gatotkaca-sqlite-tests --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`. The rusqlite baseline is the usual lock-free pattern, one connection per thread; neither side takes a lock. Ratio is this crate divided by rusqlite (above 1.0 means this crate is faster).
 
 | Scenario | This crate | rusqlite | Ratio |
 |---|---:|---:|---:|
@@ -655,7 +655,7 @@ Spinning off costs concurrent writers here (8 clients: 47.9k against 62.1k txn/s
 
 #### Reads through a pool
 
-`cargo test --release --manifest-path pool-tests/Cargo.toml --test sqlite_bench_read_pool -- --ignored --nocapture`: point reads through a `GkReadPool` of 4 threads (`query_row_on`), beside reads on the calling thread and plain rusqlite. "Pipelined" clients keep 32 reads in flight.
+`cargo test --release -p adaptif-gatotkaca-sqlite-tests --test sqlite_bench_read_pool -- --ignored --nocapture`: point reads through a `GkReadPool` of 4 threads (`query_row_on`), beside reads on the calling thread and plain rusqlite. "Pipelined" clients keep 32 reads in flight.
 
 | Clients | Pooled, one at a time | This thread | rusqlite | Pooled, pipelined |
 |---|---:|---:|---:|---:|
@@ -667,7 +667,7 @@ A read handed to a pool pays two thread hand-offs: it is for keeping a thread fr
 
 #### Write path
 
-`cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` (best of its runs, 1 client then 4 clients): 69.0k and 66.7k txn/s.
+`cargo test --release -p adaptif-gatotkaca-sqlite-tests --test sqlite_bench_write_path -- --ignored --nocapture` (best of its runs, 1 client then 4 clients): 69.0k and 66.7k txn/s.
 
 ### Older measurements (before 2026-12-11)
 
@@ -677,7 +677,7 @@ Measured with `--release` on one laptop (Apple M3, 8 logical CPUs, macOS) with o
 
 #### Apple M3 laptop: this crate vs plain `rusqlite`
 
-`cargo test --release --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`. The rusqlite baseline is the usual lock-free pattern, one connection per thread; neither side of the comparison takes a lock. Ratio is this crate divided by rusqlite (above 1.0 means this crate is faster).
+`cargo test --release -p adaptif-gatotkaca-sqlite-tests --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`. The rusqlite baseline is the usual lock-free pattern, one connection per thread; neither side of the comparison takes a lock. Ratio is this crate divided by rusqlite (above 1.0 means this crate is faster).
 
 | Scenario | This crate | rusqlite | Ratio |
 |---|---:|---:|---:|
@@ -721,7 +721,7 @@ What this says, on this Mac:
 
 #### Apple M3 laptop: write path
 
-`cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` (1 client, then 4 clients): about 163k and 159k txn/s.
+`cargo test --release -p adaptif-gatotkaca-sqlite-tests --test sqlite_bench_write_path -- --ignored --nocapture` (1 client, then 4 clients): about 163k and 159k txn/s.
 
 #### Linux VM
 
@@ -729,7 +729,7 @@ On Linux a sleeping thread takes longer to wake, so waiting awake matters more. 
 
 #### Linux desktop, Ryzen 5 4600G: this crate vs plain `rusqlite`
 
-The same benchmark, `cargo test --release --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`, on a second machine. The figures above are from the Mac and do not compare with these.
+The same benchmark, `cargo test --release -p adaptif-gatotkaca-sqlite-tests --test sqlite_bench_vs_rusqlite -- --ignored --nocapture`, on a second machine. The figures above are from the Mac and do not compare with these.
 
 Testing rig:
 - **CPU:** AMD Ryzen 5 4600G, 6 cores / 12 threads (boost up to about 4.3 GHz), 8 MiB L3.
@@ -774,42 +774,51 @@ What this says, on this machine:
 
 ## Tests and benchmarks
 
-All tests live in `tests/`; every Rust file is an explicit `[[test]]` target (`autotests = false`).
+The integration tests and the benchmarks are in `tests/`, a crate of the workspace that is never published: what they need (a real thread pool) is no dependency of the library. The unit tests of what is private are in the library's own files.
+
+All integration tests but two are one binary, `sqlite_suite` (`tests/suite.rs`), so that they run beside each other and share one engine. A folder is a category, and a filter takes a folder or a file: `cargo test -p adaptif-gatotkaca-sqlite-tests --all-features parity::`.
+
+| Folder | File | What |
+|---|---|---|
+| `fixtures/` | `mod.rs` | what the tests share: folders in memory, a database of a test's own, the engine loaded once for the whole run (`shared`), waits with a deadline |
+| `goals/` | `design_goals.rs` | the design goals: no `SQLITE_BUSY`, shared commits, no panic kills the writer |
+| `parity/` | `connection.rs` | what a `rusqlite` program expects: connection statements, attached and temporary tables, parameters, rows |
+| | `rusqlite_api.rs` | the mirrored `Connection` API: parameters, query and pragma helpers, state, settings on every connection, hooks, backup, blobs, serialization, guards |
+| | `transactions.rs` | the same transaction code through plain `rusqlite` and through this crate, compared |
+| `transactions/` | `shared_commit.rs` | a write that shares a commit is answered as on a connection of its own (a deferred foreign key); no transaction is held for a thread that has exited |
+| | `guard_edges.rs` | guards in a thread-local destructor, a savepoint guard whose commit fails, a transaction sent by hand, `mode=rwc` URIs, `defer_foreign_keys` in a shared commit |
+| | `failed_statements.rs` | a failed statement whose kept rows break a deferred key is not committed, nor blamed on another caller; a removed function beside a variadic one; a read-only `execute` from a row callback |
+| | `rollback_and_functions.rs` | a `ROLLBACK` of the writer's own that is refused or interrupted leaves no transaction behind; functions registered again or removed answer alike on every connection |
+| | `release_and_journal.rs` | reads beside rolled-back transactions on a rollback journal; a closure or async savepoint whose `RELEASE` fails keeps nothing; pragma helpers refuse what is no name |
+| | `reader_and_release.rs` | a rollback-journal reader never writes and opens within `busy_timeout`; a `RELEASE` sent by hand in a session undoes nothing; removing a function that never was |
+| `writer/` | `queue.rs`, `reply.rs` | the writer-queue and reply-oneshot modules |
+| | `faults.rs` | a connection hook that leaves a transaction open; a `ROLLBACK` of the writer's own refused or cancelled; `execute` on a thread whose reader cannot open |
+| | `callbacks_and_shutdown.rs` | writes and `last_insert_rowid` from a row callback; a caller waiting when the writer is shut down is told `WriterDead` |
+| | `exit_and_open.rs` | writes and `BEGIN` from a thread-local destructor, URIs spelt with escapes, functions registered for two encodings |
+| `api/` | `features.rs` | writer channel, pragmas, connection hook, writer thread options, async API, session and batch regressions |
+| | `routing.rs` | the routing/consistency invariants |
+| | `pragma.rs` | the pragma module |
+| | `edges.rs` | a cancelling progress handler loses no acknowledged write; function encodings; attached databases; a backup onto the database itself; the writer stack floor |
+| | `settled.rs` | a read in a transaction lost for being idle; sequence tokens; readers tried at `open`; reader memory across `close`; row callbacks without WAL; a `RELEASE` with nothing open; functions for two encodings |
+| | `surface.rs` | compile test: every public path of this crate (including `FastU64Map`, and `GkArc` from `adaptif-gatotkaca-arc`) still resolves |
+| `pool/` | `pooled_reads.rs` | reads through a `GkReadPool` over a `GkThreadPool` |
+| `process/` | `relative_path.rs` | target `sqlite_relative_path`: a relative path names one file wherever the process goes (alone in its binary: it changes the process's directory) |
+| | `param_scratch.rs` | target `sqlite_param_scratch`: the per-thread connection of `GkToSql` / `from_to_sql` goes away with its thread (alone: it measures the memory of the process) |
+
+The benchmarks are ignored tests, each a target of its own: `cargo test --release -p adaptif-gatotkaca-sqlite-tests --test <target> -- --ignored --nocapture`.
 
 | Target | File | What |
 |---|---|---|
-| `sqlite_routing` | `tests/test_sqlite_routing.rs` | the routing/consistency invariants (12 tests) |
-| `sqlite_bench_write_path` | `tests/bench_write_path.rs` | write-path measurement; an in-tests bench, `#[ignore]`d: `cargo test --release --test sqlite_bench_write_path -- --ignored --nocapture` |
-| `sqlite_api_surface` | `tests/api_surface.rs` | compile test: every public path of this crate (including `FastU64Map`, and `GkArc` from `adaptif-gatotkaca-arc`) still resolves |
-| `sqlite_features` | `tests/test_sqlite_features.rs` | writer channel, pragmas, connection hook, writer thread options, async API, session and batch regressions |
-| `sqlite_shared_commit` | `tests/test_shared_commit.rs` | a write that shares a commit is answered as on a connection of its own (a deferred foreign key); no transaction is held for a thread that has exited |
-| `sqlite_relative_path` | `tests/test_relative_path.rs` | a relative path names one file wherever the process goes (alone in its binary: it changes the process's directory) |
-| `sqlite_exit_and_open` | `tests/test_exit_and_open.rs` | writes and `BEGIN` from a thread-local destructor, URIs spelt with escapes, functions registered for two encodings |
-| `sqlite_callbacks_and_shutdown` | `tests/test_callbacks_and_shutdown.rs` | writes and `last_insert_rowid` from a row callback; a caller waiting when the writer is shut down is told `WriterDead` |
-| `sqlite_guard_edges` | `tests/test_guard_edges.rs` | guards in a thread-local destructor, a savepoint guard whose commit fails, a transaction sent by hand, `mode=rwc` URIs, `defer_foreign_keys` in a shared commit |
-| `sqlite_api_edges` | `tests/test_api_edges.rs` | a cancelling progress handler loses no acknowledged write; function encodings; attached databases; a backup onto the database itself; the writer stack floor |
-| `sqlite_writer_faults` | `tests/test_writer_faults.rs` | a connection hook that leaves a transaction open; a `ROLLBACK` of the writer's own refused or cancelled; `execute` on a thread whose reader cannot open |
-| `sqlite_rollback_and_functions` | `tests/test_rollback_and_functions.rs` | a `ROLLBACK` of the writer's own that is refused or interrupted leaves no transaction behind; functions registered again or removed answer alike on every connection |
-| `sqlite_failed_statements` | `tests/test_failed_statements.rs` | a failed statement whose kept rows break a deferred key is not committed, nor blamed on another caller; a removed function beside a variadic one; a read-only `execute` from a row callback |
-| `sqlite_release_and_journal` | `tests/test_release_and_journal.rs` | reads beside rolled-back transactions on a rollback journal; a closure or async savepoint whose `RELEASE` fails keeps nothing; pragma helpers refuse what is no name |
-| `sqlite_reader_and_release` | `tests/test_reader_and_release.rs` | a rollback-journal reader never writes and opens within `busy_timeout`; a `RELEASE` sent by hand in a session undoes nothing; removing a function that never was |
-| `sqlite_settled` | `tests/test_settled.rs` | a read in a transaction lost for being idle; sequence tokens; readers tried at `open`; reader memory across `close`; row callbacks without WAL; a `RELEASE` with nothing open; functions for two encodings |
-| `sqlite_parity` | `tests/test_parity.rs` | what a `rusqlite` program expects: connection statements, attached and temporary tables, parameters, rows |
-| `sqlite_rusqlite_api` | `tests/test_rusqlite_api.rs` | the mirrored `Connection` API: parameters, query and pragma helpers, state, settings on every connection, hooks, backup, blobs, serialization, guards |
-| `sqlite_transaction_parity` | `tests/test_transaction_parity.rs` | the same transaction code through plain `rusqlite` and through this crate, compared |
-| `sqlite_design_goals` | `tests/test_design_goals.rs` | the design goals: no `SQLITE_BUSY`, shared commits, no panic kills the writer |
-| `sqlite_param_scratch` | `tests/test_param_scratch.rs` | the per-thread connection of `GkToSql` / `from_to_sql` goes away with its thread |
-| `sqlite_pragma` / `sqlite_reply` / `sqlite_queue` | `tests/test_{pragma,reply,queue}.rs` | the pragma, reply-oneshot and writer-queue modules |
-| `sqlite_bench_vs_rusqlite` | `tests/bench_vs_rusqlite.rs` | this crate vs plain rusqlite: reads, writes from 1, 4 and 8 clients, mixed load with one or three writers (`--ignored --nocapture`) |
-| `sqlite_pooled_reads` | `pool-tests/tests/pooled_reads.rs` | reads through a `GkReadPool` over a `GkThreadPool` |
-| `sqlite_bench_read_pool` | `pool-tests/tests/bench_read_pool.rs` | reads through a `GkReadPool` (`query_row_on`), one at a time and pipelined, beside reads on the calling thread and plain rusqlite (`--ignored --nocapture`) |
+| `sqlite_bench_vs_rusqlite` | `tests/bench/vs_rusqlite.rs` | this crate vs plain rusqlite: reads, writes from 1, 4 and 8 clients, mixed load with one or three writers |
+| `sqlite_bench_write_path` | `tests/bench/write_path.rs` | write-path measurement |
+| `sqlite_bench_read_pool` | `tests/bench/read_pool.rs` | reads through a `GkReadPool` (`query_row_on`), one at a time and pipelined, beside reads on the calling thread and plain rusqlite |
 
-Run them with `cargo test` from this directory, or with `just verify`: the gate that also runs the format check, clippy and the shell lint (see the `Justfile`).
+Run all of it with `just verify`: the gate that also runs the format check, clippy and the shell lint (see the `Justfile`). `just test` runs the tests alone, `just test-quick` all but the two that take 10 s each (all features only), and `just test-watch <filter>` those a filter selects. A bare `cargo test` runs only the unit and documentation tests; `cargo test --workspace` runs all. On Linux the tests' databases are in memory (`/dev/shm`); `TMPDIR=/tmp just test` runs them on the disk.
 
 `scripts/standalone-check.sh` copies this repo alone to a scratch directory (no sibling, no `../adaptif-gatotkaca`) and checks it there:
 
 - It scans the copy for stray references to the main repo (an allow-list is in the script), and asserts through `cargo metadata` (read with `jq`) that no `adaptif-gatotkaca-*` package comes from outside the closure.
-- It then runs `cargo fmt --check`, `cargo build --all-targets`, `cargo clippy --all-targets -- -D warnings` and `cargo test`; with `STANDALONE_CHECK_ONLY=1`, `cargo check --all-targets` instead.
+- It then runs `cargo fmt --check`, `cargo build --all-targets`, `cargo clippy --all-targets -- -D warnings` and `cargo test`, for the whole workspace; with `STANDALONE_CHECK_ONLY=1`, `cargo check --workspace --all-targets` instead.
 - The copy is made under `STANDALONE_TMP` (default `$HOME/standalone-check-scratch`; not below a directory that holds the main repo). Its path is printed; it is removed on success and kept on failure or with `--keep`.
 - `Cargo.lock` is git-ignored, so the standalone build resolves fresh dependency versions from crates.io.
 
