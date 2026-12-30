@@ -5,6 +5,7 @@ What the test crate changed, newest first; and the decisions it retired. Release
 ## Changes
 
 ### 2026-12-31
+- Changed: `adaptif-gatotkaca-threadpool` is 0.5.1 at least: 0.5.0 depends on `crossbeam-utils`.
 - Changed: the dependencies have their versions in this crate's manifest, no longer in the workspace's.
 - Changed: the code of `fixtures/mod.rs` is in `folder.rs`, `databases.rs`, `engine.rs` and `waits.rs`; the names tests use
   are the same. `just check-modules` refuses code in a `mod.rs`.

@@ -465,7 +465,7 @@ A pool is anything that implements `GkDbAsyncRead`: one method, `spawn_read(&sel
 
 ```toml
 [dependencies]
-adaptif-gatotkaca-threadpool = "0.5"
+adaptif-gatotkaca-threadpool = "0.5.1"
 ```
 
 ```rust
