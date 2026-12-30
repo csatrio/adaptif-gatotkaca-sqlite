@@ -56,7 +56,7 @@ Add `adaptif-gatotkaca-sqlite` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-adaptif-gatotkaca-sqlite = "0.8"
+adaptif-gatotkaca-sqlite = "0.9"
 ```
 
 SQLite is compiled in (the feature `bundled`, on by default), so no system library is needed. To link the system's SQLite instead, which builds much faster, see [Linking the system's SQLite](#linking-the-systems-sqlite). The minimum Rust version is 1.93.
@@ -77,7 +77,7 @@ Compiling SQLite is most of a clean build. Without the feature `bundled` the cra
 
    ```toml
    [dependencies]
-   adaptif-gatotkaca-sqlite = { version = "0.8", default-features = false }
+   adaptif-gatotkaca-sqlite = { version = "0.9", default-features = false }
    ```
 
 3. Use the crate as always. This `src/main.rs` prints the version it is linked to:
@@ -338,7 +338,7 @@ A `rusqlite` program has one connection. Here there is a writer connection and a
 `GkSqliteDb` mirrors the methods of rusqlite's `Connection`, with the same names and arguments where the design allows. The ones behind a rusqlite feature are behind the same feature of this crate, which turns rusqlite's on:
 
 ```toml
-adaptif-gatotkaca-sqlite = { version = "0.8", features = ["functions", "hooks", "backup"] } # or "modern-full" for all
+adaptif-gatotkaca-sqlite = { version = "0.9", features = ["functions", "hooks", "backup"] } # or "modern-full" for all
 ```
 
 Every one is off until you turn it on, and none brings another package in:
@@ -518,7 +518,7 @@ pragmas.validate().expect("valid pragmas");
 The cargo feature `hooks` (off by default) adds the methods that register hooks, as rusqlite's feature of the same name does. It changes nothing about transactions.
 
 ```toml
-adaptif-gatotkaca-sqlite = { version = "0.8", features = ["hooks"] }
+adaptif-gatotkaca-sqlite = { version = "0.9", features = ["hooks"] }
 ```
 
 `modern-full` turns it on too. `db.commit_hook`, `db.rollback_hook`, `db.update_hook` and `db.wal_hook` register on the writer connection, and `db.authorizer` on every connection; `None` removes a hook. They are rusqlite's hooks, with what follows from one writer serving every caller:
