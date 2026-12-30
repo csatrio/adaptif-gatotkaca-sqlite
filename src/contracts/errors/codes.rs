@@ -8,6 +8,10 @@
 #[derive(Debug)]
 pub(crate) struct GkPointerParameter;
 
+/// The refusal of a thread name, for `std::io::Error`: with no size, as above.
+#[derive(Debug)]
+pub(crate) struct GkThreadNameHasNul;
+
 // ============================================================================
 // Contract Definition
 // ============================================================================

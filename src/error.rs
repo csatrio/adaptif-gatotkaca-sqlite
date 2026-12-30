@@ -7,6 +7,7 @@ use crate::contracts::*;
 use crate::helpers::{connection::sqlite_kind, contain::contain, refcount::intrusive_refcount};
 use crate::{GkArc, GkCount};
 use std::{
+    borrow::Cow,
     cell::UnsafeCell,
     error::Error,
     fmt,
@@ -28,8 +29,6 @@ pub(crate) const ASYNC_READ_IN_TRANSACTION: &str =
     "this thread holds a transaction; use query_records_async, which reads inside it";
 pub(crate) const ASYNC_QUERY_NOT_READ_ONLY: &str =
     "async query needs a read-only statement; use execute_async or query_records_async";
-pub(crate) const BEGIN_NOT_SENT: &str = "sent above";
-pub(crate) const BEGIN_WITHOUT_DATABASE: &str = "a BEGIN was sent without a database";
 pub(crate) const TRANSACTION_NOT_IN_A_GKARC: &str =
     "this database was taken out of its GkArc; an async transaction needs it in one";
 pub(crate) const BUSY_TIMEOUT_TOO_LONG: &str = "busy_timeout must be at most i32::MAX milliseconds";
@@ -79,6 +78,7 @@ pub(crate) const MEMORY_CHANGE_IN_CALLBACK: &str =
     "a read callback must not change its own reader's memory";
 pub(crate) const REPLY_DISCONNECTED: &str = "reply sender disconnected without sending a value";
 pub(crate) const REPLY_TIMEOUT: &str = "timed out waiting for the reply";
+pub(crate) const REPLY_PANICKED: &str = "the reply was lost to a panic, which was caught";
 pub(crate) const REPLY_ERROR_UNKNOWN: &str = "unknown reply error";
 pub(crate) const REAL_NOT_FINITE: &str = "a real that is not finite has no SQL literal";
 pub(crate) const THREAD_NAME_HAS_NUL: &str = "a thread name cannot contain a NUL byte";
@@ -115,7 +115,15 @@ impl fmt::Display for GkPointerParameter {
     }
 }
 
-impl std::error::Error for GkPointerParameter {}
+impl Error for GkPointerParameter {}
+
+impl fmt::Display for GkThreadNameHasNul {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(THREAD_NAME_HAS_NUL)
+    }
+}
+
+impl Error for GkThreadNameHasNul {}
 
 // ============================================================================
 // Error Definition
@@ -138,7 +146,7 @@ impl GkSqliteErrorCode {
     /// An error of SQLite or of rusqlite: the cause, as it came.
     pub const SQLITE: Self = Self(1);
 
-    /// The writer has stopped. From a future, also: the call was lost to a panic the writer caught and survived.
+    /// The writer has stopped.
     pub const WRITER_DEAD: Self = Self(2);
 
     /// `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` or `RELEASE` was given to a method that cannot run it: use
@@ -407,6 +415,8 @@ impl fmt::Display for GkSqliteErrorCode {
     }
 }
 
+impl Error for GkSqliteErrorCode {}
+
 impl From<GkSqliteErrorCode> for GkSqliteError {
     fn from(code: GkSqliteErrorCode) -> Self {
         code.error()
@@ -615,7 +625,7 @@ pub(crate) fn journal_mode_refused(kept: &str, requested: GkJournalMode) -> GkSq
         why,
     ]
     .concat();
-    GkSqliteErrorCode::JOURNAL_MODE_REFUSED.because(GkErrorCause::Io(io::Error::other(text)))
+    GkSqliteErrorCode::JOURNAL_MODE_REFUSED.because(text.into())
 }
 
 impl GkSqliteError {
@@ -646,6 +656,8 @@ impl fmt::Display for GkSqliteError {
         let cause: &dyn fmt::Display = match &self.cause {
             GkErrorCause::None => return Ok(()),
             GkErrorCause::Text(text) => text,
+            GkErrorCause::Message(text) => text,
+            GkErrorCause::Code(code) => code,
             GkErrorCause::Sqlite(e) => e,
             GkErrorCause::Io(e) => e,
         };
@@ -657,7 +669,8 @@ impl fmt::Display for GkSqliteError {
 impl Error for GkSqliteError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match &self.cause {
-            GkErrorCause::None | GkErrorCause::Text(_) => None,
+            GkErrorCause::None | GkErrorCause::Text(_) | GkErrorCause::Message(_) => None,
+            GkErrorCause::Code(code) => Some(code),
             GkErrorCause::Sqlite(e) => Some(e),
             GkErrorCause::Io(e) => Some(e),
         }
@@ -680,22 +693,47 @@ impl From<rusqlite::Error> for GkSqliteError {
 }
 
 impl From<GkSqliteError> for GkErrorCause {
-    /// SQLite's own error where there is one, else the whole error.
+    /// SQLite's own error where there is one, the code where that is all there is, else the whole error (only this last
+    /// allocates).
     fn from(error: GkSqliteError) -> Self {
         match error {
             GkSqliteError {
                 code: GkSqliteErrorCode::SQLITE,
                 cause,
             } => cause,
+            GkSqliteError {
+                code,
+                cause: GkErrorCause::None,
+            } => Self::Code(code),
             error => Self::Io(error.into()),
         }
     }
 }
 
 impl From<String> for GkErrorCause {
-    /// The message of a panic.
     fn from(message: String) -> Self {
-        Self::Io(io::Error::other(message))
+        Self::Message(message)
+    }
+}
+
+impl From<Cow<'static, str>> for GkErrorCause {
+    /// The message of a panic.
+    fn from(message: Cow<'static, str>) -> Self {
+        match message {
+            Cow::Borrowed(text) => Self::Text(text),
+            Cow::Owned(text) => Self::Message(text),
+        }
+    }
+}
+
+impl From<GkReplyError> for GkSqliteError {
+    /// Why the writer's answer never came.
+    fn from(error: GkReplyError) -> Self {
+        match error {
+            GkReplyError::PANICKED => GkSqliteErrorCode::PANIC_WRITER.error(),
+            GkReplyError::TIMEOUT => GkSqliteErrorCode::TIMEOUT.error(),
+            _ => GkSqliteErrorCode::WRITER_DEAD.error(),
+        }
     }
 }
 
@@ -718,12 +756,12 @@ impl From<GkSqliteError> for io::Error {
     /// message and its cause (`get_ref`, `downcast`).
     #[cold]
     fn from(error: GkSqliteError) -> Self {
-        io::Error::new(kind_of(&error), error)
+        io::Error::new(kind_of(error.code, &error.cause), error)
     }
 }
 
-fn kind_of(error: &GkSqliteError) -> ErrorKind {
-    match error.code {
+fn kind_of(code: GkSqliteErrorCode, cause: &GkErrorCause) -> ErrorKind {
+    match code {
         GkSqliteErrorCode::WRITER_DEAD | GkSqliteErrorCode::READ_NOT_RUN => ErrorKind::NotConnected,
         GkSqliteErrorCode::TIMEOUT => ErrorKind::TimedOut,
         GkSqliteErrorCode::USE_TRANSACTION_API
@@ -733,10 +771,13 @@ fn kind_of(error: &GkSqliteError) -> ErrorKind {
         GkSqliteErrorCode::TRANSACTION_ABORTED => ErrorKind::ConnectionAborted,
         GkSqliteErrorCode::JOURNAL_MODE_REFUSED => ErrorKind::Unsupported,
         // BRANCH: SQLite's, the system's or a background error: as the cause
-        _ => match &error.cause {
+        _ => match cause {
             GkErrorCause::Sqlite(e) => sqlite_kind(e),
             GkErrorCause::Io(e) => e.kind(),
-            GkErrorCause::None | GkErrorCause::Text(_) => ErrorKind::Other,
+            GkErrorCause::Code(code) => kind_of(*code, &GkErrorCause::None),
+            GkErrorCause::None | GkErrorCause::Text(_) | GkErrorCause::Message(_) => {
+                ErrorKind::Other
+            }
         },
     }
 }
@@ -751,9 +792,10 @@ impl From<GkPragmaError> for io::Error {
 
 impl From<GkReplyError> for io::Error {
     fn from(error: GkReplyError) -> Self {
-        // BRANCH: the deadline, or a sender that is gone
+        // BRANCH: the deadline, a panic, or a sender that is gone
         match error {
             GkReplyError::TIMEOUT => ErrorKind::TimedOut.into(),
+            GkReplyError::PANICKED => ErrorKind::Other.into(),
             _ => ErrorKind::NotConnected.into(),
         }
     }

@@ -4,7 +4,6 @@
 
 use crate::contracts::constants;
 use crate::contracts::*;
-use crate::error;
 use std::io;
 use std::thread;
 
@@ -50,7 +49,7 @@ impl GkThreadSettings for GkThreadOptions {
         if self.prefix.contains('\0') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                error::THREAD_NAME_HAS_NUL,
+                GkThreadNameHasNul,
             ));
         }
         let mut builder = thread::Builder::new().name(

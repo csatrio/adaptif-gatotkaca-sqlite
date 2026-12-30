@@ -11,7 +11,7 @@ use crate::helpers::{
     text::{push_hex, push_int, push_real, utf8},
 };
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
-use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, Null, ToSql, Value, ValueRef};
+use rusqlite::types::{Assign, FromSql, FromSqlResult, Null, ToSql, Value, ValueRef};
 use rusqlite::{Connection, ParamsFromIter, Statement, params_from_iter};
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -42,7 +42,7 @@ impl FromSql for GkSqliteValue {
             ValueRef::Integer(i) => Ok(Self::Integer(i)),
             ValueRef::Real(f) => Ok(Self::Real(f)),
             ValueRef::Text(s) => {
-                let s_str = utf8(s).map_err(|e| FromSqlError::Other(Box::new(e)))?;
+                let s_str = utf8(s)?;
                 Ok(Self::Text(s_str.to_owned()))
             }
             ValueRef::Blob(b) => Ok(Self::Blob(b.to_vec())),

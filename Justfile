@@ -201,6 +201,11 @@ miri-fast *filter:
     cargo +{{ nightly }} miri test -q --tests --no-run
     watch miri-fast {{ fast_deadline }} 1 cargo +{{ nightly }} miri test -q --tests {{ filter }} -- --skip full:: {{ copied_code }}
 
+# The queue, the replies and the futures over sixteen interleavings, with a stand-in for the writer and no SQLite. The channel
+# keeps tagged integers for pointers, which strict provenance refuses.
+miri-stand-in:
+    env -u RUSTC_WRAPPER MIRIFLAGS="-Zmiri-permissive-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation -Zmiri-many-seeds=0..16" timeout {{ full_deadline }} cargo +{{ nightly }} miri test -q -p adaptif-gatotkaca-sqlite-tests --test sqlite_unit stand_in
+
 # Every miri test over sixteen seeds, after the small ones pass.
 miri-full *filter: (miri-fast filter)
     #!/usr/bin/env bash

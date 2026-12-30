@@ -6,7 +6,8 @@ use crate::fixtures::block_on;
 use crate::fixtures::open_with;
 use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkDbAsyncRead, GkReadPool, GkSqliteConfig, GkSqliteDb, GkSqliteError, GkSqliteErrorCode,
+    GkArc, GkDbAsyncRead, GkErrorCause, GkReadPool, GkSqliteConfig, GkSqliteDb, GkSqliteError,
+    GkSqliteErrorCode,
 };
 use adaptif_gatotkaca_threadpool::GkThreadPool;
 use std::{
@@ -32,10 +33,6 @@ fn open_seeded() -> (tempfile::TempDir, GkArc<GkSqliteDb>) {
     let (dir, db) = open_table(GkSqliteConfig::default());
     db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
     (dir, db)
-}
-
-fn panicked(result: Result<(), GkSqliteError>, expected: GkSqliteErrorCode) -> bool {
-    matches!(result, Err(GkSqliteError { code, .. }) if code == expected)
 }
 
 fn pool(threads: usize, queue: usize) -> GkReadPool<GkThreadPool> {
@@ -166,7 +163,29 @@ fn a_panicking_read_is_an_error_and_the_thread_goes_on() {
     let (_dir, db) = open_seeded();
     let pool = pool(1, 4);
     let read: Result<(), _> = block_on(db.read_on(&pool, |_| panic!("expected by the test")));
-    assert!(panicked(read, GkSqliteErrorCode::PANIC_POOLED_READ));
+    // The panic's own text is the cause: a fixed one as it is, without a copy.
+    assert!(
+        matches!(
+            &read,
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::PANIC_POOLED_READ,
+                cause: GkErrorCause::Text("expected by the test"),
+            })
+        ),
+        "{read:?}"
+    );
+    let read: Result<(), _> =
+        block_on(db.read_on(&pool, |_| panic!("expected: {}", std::hint::black_box(7))));
+    assert!(
+        matches!(
+            &read,
+            Err(GkSqliteError {
+                code: GkSqliteErrorCode::PANIC_POOLED_READ,
+                cause: GkErrorCause::Message(text),
+            }) if text == "expected: 7"
+        ),
+        "{read:?}"
+    );
     let id: i64 = block_on(db.query_row_on(&pool, "SELECT id FROM t", (), |r| r.get(0))).unwrap();
     assert_eq!(id, 1);
 }

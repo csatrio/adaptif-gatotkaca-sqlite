@@ -14,11 +14,11 @@ use std::time::Duration;
 // ============================================================================
 
 /// Sending half of a reply channel. Dropping it without calling `send` disconnects the receiver.
-pub struct GkReplySender<T>(pub(crate) Option<GkOneshotSender<T, Waker>>);
+pub struct GkReplySender<T>(pub(crate) Option<GkOneshotSender<Option<T>, Waker>>);
 
 /// Receiving half of a reply channel. Consume it with `wait`/`wait_timeout`, `.await` it, or
 /// poll it with `try_take`.
-pub struct GkReplyReceiver<T>(pub(crate) GkOneshotReceiver<T, Waker>);
+pub struct GkReplyReceiver<T>(pub(crate) GkOneshotReceiver<Option<T>, Waker>);
 
 /// Why a reply could not be obtained. A `#[repr(transparent)]` newtype over `u8`.
 #[repr(transparent)]

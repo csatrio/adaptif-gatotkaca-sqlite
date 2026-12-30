@@ -81,6 +81,10 @@ name = "sqlite_param_scratch"
 path = "process/param_scratch.rs"
 
 [[test]]
+name = "sqlite_error_allocations"
+path = "process/error_allocations.rs"
+
+[[test]]
 name = "sqlite_bench_vs_rusqlite"
 path = "bench/vs_rusqlite.rs"
 

@@ -41,8 +41,9 @@ Failure:
   exception: ask first. Return the error, `match`, `let .. else` or `unwrap_or`; if it "cannot happen", handle it and comment
   why.
 - **Error messages are constants in `error.rs` and do not allocate.** One with a value in it is built only on failure:
-  `[error::PREFIX, name].concat()`, or the format of a `panic!`. Where an owned message is demanded
-  (`SqliteFailure`, `io::Error::new`), its text is still a constant there.
+  `[error::PREFIX, name].concat()` as a `GkErrorCause::Message`, or the format of a `panic!`. Never `io::Error::other(text)`,
+  which allocates twice more. Where an owned message is demanded (`SqliteFailure`), its text is still a constant there.
+- **A caught panic is told with its message** (`contain_message`), as the cause.
 - **No logging, and no `log` crate** (owner). An error is returned to the call that waits. Where none does (`Drop`, the writer
   after its answer), it is left with `GkBackgroundErrors::report`, for whose next call returns it.
 - **An error is a constant of `GkSqliteErrorCode` and a cause** (owner; as `SnapError` of `adaptif-gatotkaca-snap`), never an enum

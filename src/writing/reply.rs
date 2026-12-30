@@ -19,7 +19,7 @@ use adaptif_gatotkaca_utils::{
     gk_blocking_forbidden, gk_oneshot,
 };
 use std::{
-    cell::{RefCell, UnsafeCell},
+    cell::{Cell, RefCell, UnsafeCell},
     error::Error,
     fmt,
     future::Future,
@@ -44,6 +44,9 @@ impl GkReplyError {
 
     /// The deadline passed before a value arrived; a value arriving later is dropped.
     pub const TIMEOUT: Self = Self(2);
+
+    /// The writer thread caught a panic in the call this was the answer of, and goes on.
+    pub const PANICKED: Self = Self(3);
 }
 
 impl GkErrorCode for GkReplyError {
@@ -56,6 +59,7 @@ impl GkErrorCode for GkReplyError {
         match self.0 {
             1 => error::REPLY_DISCONNECTED,
             2 => error::REPLY_TIMEOUT,
+            3 => error::REPLY_PANICKED,
             _ => error::REPLY_ERROR_UNKNOWN,
         }
     }
@@ -91,7 +95,25 @@ pub(crate) fn reply_channel<T: Send>() -> GkReplyPair<T> {
     wrap(gk_oneshot())
 }
 
-fn wrap<T>((tx, rx): (GkOneshotSender<T, Waker>, GkOneshotReceiver<T, Waker>)) -> GkReplyPair<T> {
+thread_local! {
+    /// Whether this is the writer thread, in the loop that catches every panic and goes on.
+    static SURVIVES_PANICS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The writer thread says whether it goes on after a panic: a reply that one drops unanswered then says
+/// [`PANICKED`](GkReplyError::PANICKED), and not that the writer is gone.
+pub(crate) fn survive_panics(yes: bool) {
+    // `Err`: the thread is exiting.
+    let _ = SURVIVES_PANICS.try_with(|survives| survives.set(yes));
+}
+
+/// What a oneshot carries: the value, or `None` for one lost to a panic.
+fn wrap<T>(
+    (tx, rx): (
+        GkOneshotSender<Option<T>, Waker>,
+        GkOneshotReceiver<Option<T>, Waker>,
+    ),
+) -> GkReplyPair<T> {
     (GkReplySender(Some(tx)), GkReplyReceiver(rx))
 }
 
@@ -99,7 +121,12 @@ impl<T> Drop for GkReplySender<T> {
     /// An unanswered sender wakes its receiver's task too, to say so.
     fn drop(&mut self) {
         if let Some(sender) = self.0.take() {
-            contain(move || drop(sender));
+            // BRANCH: unwound by a panic the writer survives
+            if std::thread::panicking() && SURVIVES_PANICS.try_with(Cell::get).unwrap_or(false) {
+                contain(move || drop(sender.send(None)));
+            } else {
+                contain(move || drop(sender));
+            }
         }
     }
 }
@@ -122,7 +149,7 @@ impl<T> GkReplySend<T> for GkReplySender<T> {
             // Delivering wakes the receiver's task: the caller's executor, run on this thread, which may be the
             // writer's. The value is delivered before it runs. `Err` hands the value back because the caller gave up:
             // nobody wants it.
-            contain(move || drop(sender.send(value)));
+            contain(move || drop(sender.send(Some(value))));
         }
     }
 }
@@ -130,9 +157,15 @@ impl<T> GkReplySend<T> for GkReplySender<T> {
 // SAFETY: no method takes `&self`, so a shared reference to the receiver gives access to nothing.
 unsafe impl<T: Send> Sync for GkReplyReceiver<T> {}
 
+/// What came through the oneshot: the value, or word of the panic.
+#[inline(always)]
+fn answered<T>(reply: Option<T>) -> Result<T, GkReplyError> {
+    reply.ok_or(GkReplyError::PANICKED)
+}
+
 impl<T> GkReplyReceive<T> for GkReplyReceiver<T> {
     fn try_take(&mut self) -> Result<Option<T>, GkReplyError> {
-        Ok(self.0.try_recv()?)
+        self.0.try_recv()?.map(answered).transpose()
     }
 
     fn wait(mut self) -> Result<T, GkReplyError> {
@@ -140,7 +173,7 @@ impl<T> GkReplyReceive<T> for GkReplyReceiver<T> {
         // wait too)
         if gk_blocking_forbidden() {
             match self.0.try_recv() {
-                Ok(Some(reply)) => return Ok(reply),
+                Ok(Some(reply)) => return answered(reply),
                 Err(e) => return Err(e.into()),
                 Ok(None) => {
                     blocking_forbidden(constants::CALL_REPLY_WAIT, constants::INSTEAD_AWAIT)
@@ -148,17 +181,17 @@ impl<T> GkReplyReceive<T> for GkReplyReceiver<T> {
             }
         }
         if let Some(reply) = wait_for_reply(|| self.0.try_recv().transpose()) {
-            return Ok(reply?);
+            return answered(reply?);
         }
         self.wait_asleep()
     }
 
     fn wait_asleep(self) -> Result<T, GkReplyError> {
-        Ok(with_waiter(|waiter| self.0.recv(waiter))?)
+        answered(with_waiter(|waiter| self.0.recv(waiter))?)
     }
 
     fn wait_timeout(mut self, timeout: Duration) -> Result<T, GkReplyError> {
-        Ok(with_waiter(|waiter| self.0.recv_timeout(waiter, timeout))?)
+        answered(with_waiter(|waiter| self.0.recv_timeout(waiter, timeout))?)
     }
 }
 
@@ -168,7 +201,7 @@ impl<T> Future for GkReplyReceiver<T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         Pin::new(&mut self.get_mut().0)
             .poll(cx)
-            .map_err(GkReplyError::from)
+            .map(|reply| answered(reply?))
     }
 }
 
@@ -273,7 +306,7 @@ macro_rules! pooled_replies {
         impl GkPooledReply for $reply {
             fn channel() -> GkReplyPair<Self> {
                 thread_local! {
-                    static POOL: RefCell<Option<GkOneshotPool<$reply, Waker>>> = RefCell::new(
+                    static POOL: RefCell<Option<GkOneshotPool<Option<$reply>, Waker>>> = RefCell::new(
                         GkOneshotPool::with_config(
                             GkTreiberPoolConfig::DEFAULT
                                 .with_slab_nodes(POOLED_REPLIES)

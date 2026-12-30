@@ -504,7 +504,6 @@ impl Future for GkBeginFuture {
             };
         }
         let reply = match &mut this.state {
-            GkBeginState::Unsent(_) => unreachable!("{}", error::BEGIN_NOT_SENT),
             GkBeginState::Sent(answer, _) => std::task::ready!(Pin::new(answer).poll(cx)),
             GkBeginState::Failed(error) => {
                 let error = error
@@ -513,7 +512,8 @@ impl Future for GkBeginFuture {
                 this.state = GkBeginState::Done;
                 return Poll::Ready(Err(error));
             }
-            GkBeginState::Done => {
+            // `Unsent` was replaced above.
+            GkBeginState::Done | GkBeginState::Unsent(_) => {
                 return Poll::Ready(Err(GkSqliteErrorCode::PANIC_FUTURE_POLLED_AGAIN.error()));
             }
         };
@@ -529,10 +529,10 @@ impl Future for GkBeginFuture {
                 depth: 0,
                 done: false,
             }),
-            // Only `Sent` has a reply, and only a future with a database is sent.
-            (Ok(Ok(_)), None) => unreachable!("{}", error::BEGIN_WITHOUT_DATABASE),
+            // Only a future with a database is sent, so this has no reply.
+            (Ok(Ok(_)), None) => Err(NOT_IN_A_GKARC),
             (Ok(Err(e)), _) => Err(e),
-            (Err(_), _) => Err(GkSqliteErrorCode::WRITER_DEAD.error()),
+            (Err(lost), _) => Err(lost.into()),
         })
     }
 }

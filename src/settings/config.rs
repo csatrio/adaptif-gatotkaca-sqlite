@@ -5,7 +5,7 @@
 use crate::contracts::constants;
 use crate::contracts::*;
 use crate::error;
-use crate::helpers::{contain::contain, refcount::intrusive_refcount};
+use crate::helpers::{contain::contain_message, refcount::intrusive_refcount};
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::Connection;
 use std::{fmt, time::Duration};
@@ -171,8 +171,9 @@ impl GkConnectionInit for GkConnectionOptions {
         // BRANCH: user hook registered. It is the application's code, and runs on the writer thread for the writer:
         // contained, its panic payload included.
         if let Some(hook) = &self.hook {
-            contain(|| hook.call(conn, self.role))
-                .ok_or(GkSqliteErrorCode::PANIC_CONNECTION_HOOK.error())??;
+            contain_message(|| hook.call(conn, self.role)).map_err(|message| {
+                GkSqliteErrorCode::PANIC_CONNECTION_HOOK.because(message.into())
+            })??;
         }
         Ok(())
     }

@@ -215,7 +215,7 @@ fn a_column_name_that_is_not_utf8_costs_only_its_call() {
         matches!(
             in_transaction,
             Err(GkSqliteError {
-                cause: GkErrorCause::Sqlite(rusqlite::Error::InvalidColumnName(_)),
+                cause: GkErrorCause::Text("a column name is not UTF-8"),
                 ..
             })
         ),

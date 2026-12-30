@@ -8,15 +8,10 @@
 use crate::contracts::constants;
 use crate::contracts::*;
 use crate::error;
-use crate::{
-    helpers::contain::{contain, contain_message},
-    reader,
-    writer::records_from_conn,
-};
+use crate::{helpers::contain::contain_message, reader, writer::records_from_conn};
 use rusqlite::{Connection, Row};
 use std::{
     future::Future,
-    panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     task::{Context, Poll},
 };
@@ -136,7 +131,7 @@ impl<T: Send> Future for GkSqliteFuture<T> {
             GkFutureState::Pending(rx) => {
                 let reply = std::task::ready!(Pin::new(rx).poll(cx));
                 *state = GkFutureState::Ready(None);
-                Poll::Ready(reply.unwrap_or(Err(GkSqliteErrorCode::WRITER_DEAD.error())))
+                Poll::Ready(reply.unwrap_or_else(|lost| Err(lost.into())))
             }
             GkFutureState::Outcome(rx, outcome) => {
                 let outcome = *outcome;
@@ -144,7 +139,7 @@ impl<T: Send> Future for GkSqliteFuture<T> {
                 *state = GkFutureState::Ready(None);
                 Poll::Ready(
                     reply
-                        .unwrap_or(Err(GkSqliteErrorCode::WRITER_DEAD.error()))
+                        .unwrap_or_else(|lost| Err(lost.into()))
                         .and_then(outcome),
                 )
             }
@@ -152,11 +147,7 @@ impl<T: Send> Future for GkSqliteFuture<T> {
                 let rows = *rows;
                 let reply = std::task::ready!(Pin::new(rx).poll(cx));
                 *state = GkFutureState::Ready(None);
-                Poll::Ready(
-                    reply
-                        .unwrap_or(Err(GkSqliteErrorCode::WRITER_DEAD.error()))
-                        .map(rows),
-                )
+                Poll::Ready(reply.unwrap_or_else(|lost| Err(lost.into())).map(rows))
             }
         }
     }
@@ -192,12 +183,9 @@ impl GkSqliteDb {
             // BRANCH: taken out of its `GkArc`: a read on another thread cannot hold this database open
             (Ok(_), None) => Err(GkSqliteError::invalid(error::POOLED_READ_NOT_IN_A_GKARC)),
             (Ok(input), Some(db)) => Ok(pool.spawn_read(move || {
-                let result =
-                    catch_unwind(AssertUnwindSafe(|| read(&db, input))).unwrap_or_else(|panic| {
-                        // The payload is the application's: its drop may panic too, and must not cost the answer.
-                        contain(move || drop(panic));
-                        Err(GkSqliteErrorCode::PANIC_POOLED_READ.error())
-                    });
+                let result = contain_message(|| read(&db, input)).unwrap_or_else(|message| {
+                    Err(GkSqliteErrorCode::PANIC_POOLED_READ.because(message.into()))
+                });
                 // If it is the database's last handle, the database closes here. A panic in that (a hook's) is
                 // told as an error.
                 match contain_message(move || drop(db)) {

@@ -6,12 +6,13 @@ use crate::contracts::constants;
 use crate::contracts::*;
 use crate::error;
 use crate::helpers::refcount::intrusive_refcount;
-use crate::helpers::{connection::keep_from_writing, path::read_only_uri};
+use crate::helpers::{
+    connection::keep_from_writing, contain::contain_message, path::read_only_uri,
+};
 use adaptif_gatotkaca_arc::{GkArc, GkCount};
 use rusqlite::{Connection, OpenFlags, Params, Row, Rows};
 use std::{
     cell::{Cell, RefCell, UnsafeCell},
-    panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
@@ -560,10 +561,9 @@ impl GkSqliteReader {
                 done,
                 applied,
             } = reader;
-            catch_unwind(AssertUnwindSafe(|| {
-                target.setup.catch_up(conn, applied, done)
-            }))
-            .map_err(|_| GkSqliteErrorCode::PANIC_REGISTRATION.error())??;
+            contain_message(|| target.setup.catch_up(conn, applied, done)).map_err(
+                |message| GkSqliteErrorCode::PANIC_REGISTRATION.because(message.into()),
+            )??;
         }
         // BRANCH: new, or registrations ran on it: the application's own code may have let it write
         if fresh && let Err(e) = keep_from_writing(&reader.conn) {

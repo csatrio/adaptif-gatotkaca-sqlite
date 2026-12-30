@@ -551,7 +551,7 @@ match db.execute("INSERT INTO users (id) VALUES (1)", ()) {
 }
 ```
 
-It is a `std::error::Error` whose `source()` is the cause: SQLite's own error (`rusqlite::Error`, also as `GkErrorCause::Sqlite`) or the system's. In a function that returns `std::io::Result`, `?` turns it into a `std::io::Error` of a fitting kind (`TimedOut`, `NotFound` for no row, `StorageFull`, ...), with the whole error inside for `downcast`. The other way, a closure given to `transaction` may use `?` on `rusqlite` and on `std::io` calls.
+It is a `std::error::Error` whose `source()` is the cause: SQLite's own error (`rusqlite::Error`, also as `GkErrorCause::Sqlite`) or the system's. A cause that is only a text, such as the message of a panic, has no `source()`: it is `GkErrorCause::Text` or `Message`, and is printed with the error. The crate's own errors allocate nothing, and a text with a value in it once; SQLite's errors come with the message rusqlite copied. In a function that returns `std::io::Result`, `?` turns it into a `std::io::Error` of a fitting kind (`TimedOut`, `NotFound` for no row, `StorageFull`, ...), with the whole error inside for `downcast`. The other way, a closure given to `transaction` may use `?` on `rusqlite` and on `std::io` calls.
 
 | Code | Meaning |
 |---|---|
@@ -567,7 +567,7 @@ It is a `std::error::Error` whose `source()` is the cause: SQLite's own error (`
 | `WRITER_SPAWN`, `FILE_UNREADABLE` | the system would not start the writer thread, or tell the size of the database file, at `open` |
 | `READ_NOT_RUN` | a read handed to a `GkDbAsyncRead` was dropped without being run (the pool was shut down, or refused it) |
 | `IO` | an `std::io::Error` your own closure returned |
-| `PANIC_...` | something panicked or would have: `PANIC_TRANSACTION_BODY`, `PANIC_CONNECTION_HOOK`, `PANIC_FUTURE_POLLED_AGAIN`, `PANIC_THREAD_EXITING`, ... After `PANIC_WRITER` this call is lost, a transaction open on the writer was rolled back, and the writer goes on (a future says `WRITER_DEAD` for it) |
+| `PANIC_...` | something panicked or would have: `PANIC_TRANSACTION_BODY`, `PANIC_CONNECTION_HOOK`, `PANIC_FUTURE_POLLED_AGAIN`, `PANIC_THREAD_EXITING`, ... After `PANIC_WRITER` this call is lost, a transaction open on the writer was rolled back, and the writer goes on. The cause has the message of a panic of your own code |
 | the rest | an earlier failure: see [Background errors](#background-errors) |
 
 A write error is final for that statement: the crate does not retry it, and neither should your code. The one re-run is of writes that did nothing wrong: when another write of the same batch loses the shared commit, they run again, each alone, and only when they are certainly not committed (see [Batching](#batching-autobatch)). The reader path never retries on its own. Reads have no side effects, so you can retry them yourself if you want.
@@ -890,9 +890,10 @@ All tests of the public API but two are one binary, `sqlite_suite` (`tests/suite
 | | `background_errors.rs` | failures no call was waiting for: the next call returns them, before it runs; conversion to and from `std::io::Error` |
 | | `surface.rs` | compile test: every public path of this crate (including `FastU64Map`, and `GkArc` from `adaptif-gatotkaca-arc`) still resolves |
 | `pool/` | `pooled_reads.rs` | reads through a `GkReadPool` over a `GkThreadPool` |
-| `unit/` | a file for each file of `src/` | target `sqlite_unit`: what is private, such as the queue's senders, the registrations and the slots of threads. It is the library compiled from its sources with these tests in it (`tests/unit_suite.rs`) |
+| `unit/` | a file for each file of `src/` | target `sqlite_unit`: what is private, such as the queue's senders, the registrations and the slots of threads. It is the library compiled from its sources with these tests in it (`tests/unit_suite.rs`). `writing/stand_in.rs` puts a stand-in without SQLite behind the queue and the futures, for errors and interleavings (`just miri-stand-in`) |
 | `process/` | `relative_path.rs` | target `sqlite_relative_path`: a relative path names one file wherever the process goes (alone in its binary: it changes the process's directory) |
 | | `param_scratch.rs` | target `sqlite_param_scratch`: the per-thread connection of `GkToSql` / `from_to_sql` goes away with its thread (alone: it measures the memory of the process) |
+| | `error_allocations.rs` | target `sqlite_error_allocations`: what an error allocates, made, converted and returned by a future; a panic's message reaches the caller (alone: it counts in the process's allocator) |
 
 The benchmarks are ignored tests, each a target of its own: `cargo test --release -p adaptif-gatotkaca-sqlite-tests --test <target> -- --ignored --nocapture`.
 

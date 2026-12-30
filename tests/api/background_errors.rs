@@ -61,7 +61,11 @@ fn earlier<T>(result: Result<T, GkSqliteError>) -> (GkSqliteErrorCode, String) {
         .err()
         .expect("the call to return the earlier failure");
     assert!(error.is_background(), "{error}");
-    let cause = std::error::Error::source(&error).map_or(String::new(), ToString::to_string);
+    let cause = match &error.cause {
+        GkErrorCause::Text(text) => (*text).to_owned(),
+        GkErrorCause::Message(text) => text.clone(),
+        _ => std::error::Error::source(&error).map_or(String::new(), ToString::to_string),
+    };
     assert!(error.to_string().ends_with(&cause), "{error}");
     (error.code, cause)
 }

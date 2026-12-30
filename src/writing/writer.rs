@@ -9,7 +9,7 @@ use crate::helpers::connection::{breaks_a_deferred_key, changes_since, rolls_bac
 use crate::helpers::refcount::intrusive_refcount;
 use crate::helpers::sql::{begin_sql, savepoint_sql};
 use crate::reader::{GkSlotRegistry, GkThreadSlot};
-use crate::reply::{GkPooledReply, reply_channel};
+use crate::reply::{GkPooledReply, reply_channel, survive_panics};
 use crate::setup::GkSetupList;
 use crate::{
     helpers::contain::{contain, contain_message, panic_message},
@@ -274,7 +274,8 @@ fn run_body(
     conn: &mut Connection,
     on_panic: GkSqliteErrorCode,
 ) -> Result<(), GkSqliteError> {
-    contain(|| body.call(conn)).unwrap_or(Err(on_panic.error()))
+    contain_message(|| body.call(conn))
+        .unwrap_or_else(|message| Err(on_panic.because(message.into())))
 }
 
 /// Drops a body of `caller`'s that will not run. What it captured may panic when dropped: the caller is told by their next
@@ -439,11 +440,6 @@ impl GkWriterSeat {
             .map(|_| GkSeatGuard { seat: self })
     }
 
-    /// Whether the writer has stopped.
-    fn is_closed(&self) -> bool {
-        self.owner.load(Ordering::Acquire) == SEAT_CLOSED
-    }
-
     /// The writer stops: nobody takes the seat again, and the state (with the connection) is dropped on this thread.
     ///
     /// # Safety
@@ -467,6 +463,8 @@ impl Drop for GkSeatCloser<'_> {
     fn drop(&mut self) {
         // BRANCH: unwinding with the seat held (a normal exit closes it itself)
         if self.held.get() && std::thread::panicking() {
+            // The replies in the state say that the writer is gone, as it is.
+            survive_panics(false);
             // SAFETY: the writer thread holds the seat (`held`), and no reference to the state is used after this:
             // the loop that held one is unwinding.
             unsafe { self.seat.close() };
@@ -549,8 +547,10 @@ impl GkSqliteWriterHandle {
             Ok(opened) => opened?,
             // BRANCH: the writer thread ended without answering, which only a panic does
             Err(_) => {
-                if thread_handle.join().is_err() {
-                    return Err(GkSqliteErrorCode::PANIC_WRITER_START.error());
+                if let Err(panic) = thread_handle.join() {
+                    return Err(
+                        GkSqliteErrorCode::PANIC_WRITER_START.because(panic_message(panic).into())
+                    );
                 }
                 return Err(GkSqliteErrorCode::WRITER_DEAD.error());
             }
@@ -609,17 +609,6 @@ impl GkSqliteWriterHandle {
         Ok(reply_rx)
     }
 
-    /// Why a reply never came: the writer has stopped, or it lost the call to a panic it caught.
-    fn lost_reply(&self) -> GkSqliteError {
-        // The seat closes before the state, with the reply senders still in it, is dropped; the queue closes only
-        // after that, so that a caller woken in between would take a stopped writer for one that goes on.
-        if self.sender.is_closed() || self.seat.is_closed() {
-            GkSqliteErrorCode::WRITER_DEAD.error()
-        } else {
-            GkSqliteErrorCode::PANIC_WRITER.error()
-        }
-    }
-
     /// [`submit`](Self::submit), then blocks for the reply.
     pub(crate) fn call<T>(
         &self,
@@ -635,7 +624,7 @@ impl GkSqliteWriterHandle {
         } else {
             reply.wait_asleep()
         };
-        received.map_err(|_| self.lost_reply())?
+        received?
     }
 
     fn control(&self, cmd: u32, arg: u64) -> Result<(), GkSqliteError> {
@@ -1081,10 +1070,8 @@ impl GkWriter {
         if self.lease.is_none() && self.batch_len == 0 && !self.conn.is_autocommit() {
             self.rollback();
             if !self.conn.is_autocommit() {
-                let refused = GkSqliteError::from(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-                    Some(error::WRITER_ROLLBACK_REFUSED.to_owned()),
-                ));
+                let refused = GkSqliteErrorCode::SQLITE
+                    .because(GkErrorCause::Text(error::WRITER_ROLLBACK_REFUSED));
                 return job.fail(caller, refused, &self.errors);
             }
         }
@@ -1692,18 +1679,26 @@ impl GkWriter {
                 }
                 // One write: the failure is its own. Or it may have come after the commit, from a `wal_hook`: then
                 // running anything again would write it twice, and all are told, as the one writer would be.
-                let (code, message) = match &e {
+                let (code, mut message) = match e {
+                    // A busy database is answered `TIMEOUT`, without the message.
                     rusqlite::Error::SqliteFailure(failure, message) => {
-                        (failure.extended_code.get(), message.clone())
+                        (failure.extended_code.get(), message.filter(|_| !busy))
                     }
                     other => (rusqlite::ffi::SQLITE_ERROR, Some(other.to_string())),
                 };
-                for write in lost {
+                let mut lost = lost.into_iter().peekable();
+                while let Some(write) = lost.next() {
+                    // The last one, which is nearly always the only one, takes the message; the others copy it.
+                    let message = if lost.peek().is_some() {
+                        message.clone()
+                    } else {
+                        message.take()
+                    };
                     write
                         .reply
                         .send(Err(GkSqliteError::from(rusqlite::Error::SqliteFailure(
                             rusqlite::ffi::Error::new(code),
-                            message.clone(),
+                            message,
                         ))));
                 }
             }
@@ -2410,6 +2405,7 @@ fn run_writer_loop(
 
     // NO PANIC SHALL KILL THIS THREAD. What is known to run others' code catches its own; this is the net under the
     // rest: the loop is entered again after one, with what it left undone.
+    survive_panics(true);
     loop {
         let ran = contain_message(|| {
             loop {
@@ -2693,6 +2689,7 @@ fn run_writer_loop(
         contain(|| writer.recover());
     }
 
+    survive_panics(false);
     // BRANCH: an open transaction is rolled back, an open batch committed
     contain(|| {
         if writer.lease.is_some() {
@@ -2984,9 +2981,7 @@ fn column_names_of(stmt: &Statement<'_>) -> Result<GkArc<GkColumnNames>, GkSqlit
     contain(|| stmt.column_names().map(str::to_owned).collect())
         .map(GkColumnNames::new)
         .ok_or_else(|| {
-            GkSqliteError::from(rusqlite::Error::InvalidColumnName(
-                error::COLUMN_NAME_NOT_UTF8.to_owned(),
-            ))
+            GkSqliteErrorCode::SQLITE.because(GkErrorCause::Text(error::COLUMN_NAME_NOT_UTF8))
         })
 }
 

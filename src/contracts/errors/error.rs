@@ -48,11 +48,15 @@ pub struct GkSqliteError {
 pub enum GkErrorCause {
     /// The code says it all.
     None,
-    /// A fixed text.
+    /// A fixed text: it allocated nothing.
     Text(&'static str),
+    /// A text that was put together, or taken over: a name, the message of a panic.
+    Message(String),
+    /// Another error of the crate's, which had no more to say.
+    Code(GkSqliteErrorCode),
     /// An error of SQLite or of rusqlite.
     Sqlite(rusqlite::Error),
-    /// An error of the system, or a text that was put together (the message of a panic, a name).
+    /// An error of the system, or another of the crate's with a cause of its own (`get_ref`, `downcast`).
     Io(io::Error),
 }
 
