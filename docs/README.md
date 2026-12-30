@@ -1,6 +1,7 @@
 # docs/
 
-The index of this repository's documents. How they are kept: `AGENTS.md`, "Documents".
+The index of this repository's documents. How they are kept: `AGENTS.md`, "Documents". The rules for agents are in an
+`AGENTS.md` for each folder that has its own, listed in the root one.
 
 ## The library
 | Document | Holds |

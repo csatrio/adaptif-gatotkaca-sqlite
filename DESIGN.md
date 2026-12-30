@@ -142,7 +142,7 @@ grows with time, with threads that came and went, or with databases opened and d
 ## Constraints that shape the code
 
 No locks on the read or write path, no `std::sync::Arc`, fields ordered from largest to smallest: these are rules, listed in
-[AGENTS.md](AGENTS.md), "Code rules".
+[AGENTS.md](AGENTS.md), "Rules for all Rust code", and [src/AGENTS.md](src/AGENTS.md), "Code rules".
 
 ## Where the design falls short today
 

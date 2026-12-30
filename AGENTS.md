@@ -16,7 +16,7 @@ OR CHANGE ANY CODE. IT IS ABSOLUTE AND NON-NEGOTIABLE.**
 WINS:**
 
 1. **CORRECTNESS OF THE DATA.**
-2. **NO LEAKS** (the rule under "Code rules").
+2. **NO LEAKS** (the rule in `src/AGENTS.md`).
 3. **GOAL 3: NO PANIC KILLS THE WRITER.** A dead writer fails every caller for good.
 4. **GOAL 1: NO `SQLITE_BUSY`.**
 5. **GOAL 2: THROUGHPUT.**
@@ -42,167 +42,138 @@ THAT. A CHANGE THAT BREAKS ANY GOAL IS NOT FINISHED.**
 
 What that asks of a change:
 
-- No way for a caller to be handed `SQLITE_BUSY`. Every SQLite error becomes the crate's through
-  `From<rusqlite::Error>` (`error.rs`), which turns it into `Timeout`: never build `SqliteError(..)` around an error
-  from SQLite by hand. Mapping is the last line, not the fix: first make the busy condition impossible, then wait it out.
-- Whatever may write takes the write lock when its transaction begins (`IMMEDIATE`), so that it waits there and cannot
-  fail to upgrade later.
-- Every write goes through the writer's connection. Don't add a second writing connection. (A write run on the calling
-  thread through the writer's seat uses that same connection: see `src/AGENTS.md`, "Code rules".)
-- Writes share commits. A change that gives writes a commit of their own, or commits the batch early, costs throughput:
-  justify it with a measurement, or don't make it. The one such case today is the writer's seat: a write run on the
-  calling thread commits alone, which is measured to beat two thread hand-offs while the writer has nothing else to
-  do (README, "Benchmarks").
-- Anything that runs on the writer thread and is not the crate's own (a closure, a waker, a reply's wake or drop, a
-  hook's or a captured value's destructor) runs through `contain` (`contain.rs`), which also drops the panic payload
-  safely. The writer loop has a net under that (`recover` in `writer.rs`). Don't rely on the net for code you can
-  name, don't call user code on the writer thread outside one, and don't add a panic (`unwrap`, `expect`, indexing)
-  to the writer's own code.
-- Measure before and after any change to the read or write path (`sqlite_bench_vs_rusqlite`, and `sqlite_bench_read_pool`, in `tests/`),
-  on a quiet machine, and report both. "Should be faster" is not a result.
-- `tests/goals/design_goals.rs` holds the goals' tests. They are never weakened to make a change pass.
-- The code does not meet every goal everywhere today. The gaps are listed in `RUSQLITE_PARITY.md`, "Where the code
-  misses the goals today": don't widen them, and take a gap off the list only with a test that shows it closed.
+- No caller is handed `SQLITE_BUSY`. SQLite errors convert through `From<rusqlite::Error>` (`src/error.rs`), which makes it
+  `Timeout`; never build `SqliteError(..)` from one by hand. First make the busy condition impossible, then wait it out;
+  mapping is the last line.
+- Whatever may write begins `IMMEDIATE`: it waits there and cannot fail to upgrade later.
+- Every write goes through the writer's one connection.
+- Writes share commits. A commit of its own, or an early one, needs a measurement.
+- Code on the writer thread that is not the crate's own runs through `contain`; the crate's own never panics.
+- Measure before and after any change to the read or write path, on a quiet machine, and report both
+  ([tests/bench/AGENTS.md](tests/bench/AGENTS.md)).
+- `tests/goals/design_goals.rs` is never weakened to make a change pass.
+- Known gaps: `RUSQLITE_PARITY.md`, "Where the code misses the goals today". Don't widen one; remove one only with a test that
+  shows it closed.
 
-# Precedence
+## Rule files
 
-A request from the user in the conversation wins over this file. Where it asks for something this file forbids, do what
-was asked and say which rule was set aside. This file wins over any skill. `src/`, `src/contracts/`, `src/helpers/` and `tests/` have an
-`AGENTS.md` of their own, which adds that folder's rules and wins for work inside it; the capital letters above are the exception: no
-nested file and no skill changes them.
+Read this file, then each one on the path to the folder you change. `CLAUDE.md` beside each holds only `@AGENTS.md`.
 
-**Conflicts.** When two rules or documents disagree and that order does not settle it, do not follow the first one read
-and do not pick silently. Prefer the more specific, the newer, the one with a recorded reason (`docs/QA.md`), and say in a
-line which was set aside and why. When the reasons are equal, or the choice would change a decision of the owner's, ask.
-Correct a document that lost because it had gone stale, in the same change.
+| File | Covers |
+|---|---|
+| [src/AGENTS.md](src/AGENTS.md) | the library: rules for all of it |
+| [src/contracts/AGENTS.md](src/contracts/AGENTS.md) | shared traits and types, constant strings, the public API |
+| [src/api/AGENTS.md](src/api/AGENTS.md) | the methods of `GkSqliteDb` |
+| [src/writing/AGENTS.md](src/writing/AGENTS.md) | the writer thread, its queue, replies, the seat |
+| [src/reading/AGENTS.md](src/reading/AGENTS.md) | the threads' readers, reads on a pool |
+| [src/sql/AGENTS.md](src/sql/AGENTS.md) | routing, values, rows |
+| [src/settings/AGENTS.md](src/settings/AGENTS.md) | configuration, pragmas, registrations |
+| [src/helpers/AGENTS.md](src/helpers/AGENTS.md) | helpers |
+| [tests/AGENTS.md](tests/AGENTS.md) | the test crate: rules for all of it |
+| [tests/fixtures/AGENTS.md](tests/fixtures/AGENTS.md) | what tests share |
+| [tests/unit/AGENTS.md](tests/unit/AGENTS.md) | tests of private code |
+| [tests/goals/AGENTS.md](tests/goals/AGENTS.md) | tests of the ultimate goals |
+| [tests/parity/AGENTS.md](tests/parity/AGENTS.md) | comparison with rusqlite |
+| [tests/process/AGENTS.md](tests/process/AGENTS.md) | tests alone in their process |
+| [tests/bench/AGENTS.md](tests/bench/AGENTS.md) | benchmarks |
 
-# Description
+- A rule goes in the nearest file that covers it, once. Other files link to it.
+- A folder gets its own file when it has rules of its own, with a `CLAUDE.md` and a line here and in the file above it.
+- Keep them short: rules and tables, no prose. Reasons go to `docs/QA.md` or `DESIGN.md`.
 
-A Rust library: SQLite with one writer thread and a reader for each thread that reads. One Cargo workspace of two
-members: the root package, `adaptif-gatotkaca-sqlite`, which is the one crate published to crates.io, and `tests/`, which
-is never published.
+## Precedence
 
-These instructions are for changing this repository. Why the crate is built the way it is (one writer, batches,
-routing, the seat, who holds a transaction, the read path, containment, ownership) is in [DESIGN.md](DESIGN.md): read
-it before changing the read or write path. How an application uses the crate (install, API, transactions, sessions,
-async, errors) is in [README.md](README.md). See "Documents" at the end for what goes where.
+1. The user's request in the conversation. If this file forbids it, do it and say which rule was set aside.
+2. The capital letters above: no nested file and no skill changes them.
+3. The nested file, inside its folder.
+4. This file.
+5. Skills.
+
+Rules that still conflict: prefer the more specific, the newer, the one with a reason in `docs/QA.md`, and say which was set
+aside. Ask when they are equal or a decision of the owner's would change. Correct a stale document in the same change.
+
+## Repository
+
+A Rust library: SQLite with one writer thread and a reader for each thread that reads.
+
+| Path | Holds |
+|---|---|
+| `src/` | the library `adaptif-gatotkaca-sqlite`, the one published crate |
+| `tests/` | every test and benchmark, a workspace member that is never published |
+| `Cargo.toml` | the root package; versions, profiles and lints for both members |
+| `scripts/` | `check_modules.py` (`just check-modules`), `format_hook.sh` (`just format-file`), `standalone-check.sh` |
+| `docs/` | see "Documents" |
+| `temporary_planning/` | plans, untracked |
+
+- Members take versions with `{ workspace = true }`. A dev-dependency has a comment saying what std cannot do.
+- Don't change the pin in `rust-toolchain.toml` in an unrelated change.
+- `Cargo.lock` is git-ignored: each fresh checkout resolves again.
 
 ## Taking a request
 
-Identify the context, the goal, the constraints and the acceptance criteria. Do not invent requirements; ask when an
-ambiguity changes the implementation.
+Identify context, goal, constraints and acceptance criteria. Don't invent requirements; ask when an ambiguity changes the
+implementation.
 
-## Layout
+## Commands
 
-- `src/`: the library, a folder for each part. Rules and the list of files: `src/AGENTS.md`. Read it before touching
-  anything there.
-- `tests/`: every test, those of private code included, and every benchmark. Rules: `tests/AGENTS.md`.
-- `Cargo.toml`: the root package and the workspace: versions (`[workspace.dependencies]`), profiles and lint levels, once
-  for both members. A member takes a version with `{ workspace = true }` and never pins one of its own. A
-  dev-dependency carries a comment saying what std cannot do.
-- `docs/`: see "Documents".
-- `scripts/`: `standalone-check.sh` (below), `format_hook.sh`, behind `just format-file`, and `check_modules.py`, which
-  finds import cycles, helpers outside `src/helpers/`, shared types outside `src/contracts/` and code in a `lib.rs` or `mod.rs` (`just check-modules`, part of `just check`; it needs `python3`).
-- `temporary_planning/`: work plans, untracked by git.
+| Task | Command |
+|---|---|
+| **Done gate**: once before reporting or committing; report its output | `just verify-quick` |
+| Full gate: only when the owner asks or before a release; say when it was not run | `just verify` |
+| Lint, format check and structure checks | `just check` |
+| Tests but the two long ones; one test | `just test-quick`; `just test-watch <filter>` |
+| Format one `*.rs` or `*.sh` file; everything | `just format-file <file>`; `just fmt` |
+| Build | `just build` |
+| After changing dependencies or manifests (needs `jq`) | `scripts/standalone-check.sh` |
 
-## Gate and commands
-
-- `just verify-quick` is the done gate: format check, clippy with `-D warnings` (with no features, with all of them, and
-  with each feature that gates code on its own), the module and contract checks, the shell lint, and the tests with all
-  features but the two that take 10 s each. Run it once before you report work as finished, and report what it printed.
-- `just verify` is the full gate: the same with every test, with all features and then with none. Run it only when the owner
-  asks for it, or before preparing a release (owner). Say in the report that the full gate was not run.
-- Code behind a feature is built only with it: gate tests of it with the same `#[cfg(feature = ..)]`. A feature turns on
-  the crate features its rusqlite feature turns on.
-- While editing: `just check`, `just test-quick`, `just test-watch <filter>` for one test, `just fmt` to format,
-  `just build` to build.
-- Benchmarks are ignored tests: `cargo test --release -p adaptif-gatotkaca-sqlite-tests --test <name> --
-  --ignored --nocapture` (names in README.md).
-- `scripts/standalone-check.sh` copies the repo alone to a scratch directory and checks it there (it needs `jq`). Run
-  it after changing dependencies or manifests.
-- The toolchain is pinned in `rust-toolchain.toml`. Don't change the pin in an unrelated change.
-- `Cargo.lock` is git-ignored, so every fresh checkout resolves dependencies again.
+Use the recipes, not bare `cargo`: the flags differ, and changing between them rebuilds everything (`docs/GOTCHAS.md`).
 
 ## Commits
 
-- Commit finished work without waiting to be asked (owner). Work with more than one phase gets a commit for each, made
-  once `just verify-quick` passes on it; work that fails the gate is not committed. Pushing, merging to `main` and publishing
-  still wait for the owner's word.
-- Never commit `skills/`. It is untracked on purpose and must stay that way, whatever `.gitignore` says and whatever
-  `git status` or `git add -A` suggests. Don't stage it, don't force-add it, and don't mention it in a commit. Check
-  `git status` before committing, unstage `skills/` if it ever appears there, and stage explicit paths instead of the
-  whole tree.
+- Commit finished work without being asked, one commit per phase, only when `just verify-quick` passes (owner).
+- Pushing, merging to `main` and publishing wait for the owner.
+- Never commit, stage or mention `skills/`, whatever `git status` shows. Stage explicit paths, never the whole tree.
 
 ## Rules for all Rust code
 
-Those of the library alone are in `src/AGENTS.md`, those of the tests in `tests/AGENTS.md`.
-
-- No `std::sync::Arc`, in the crate or its tests. Shared ownership is intrusive: the shared struct has its own
-  `refs: GkCount` field, implements the count with `intrusive_refcount!` (`refcount.rs`) and is held as
-  `GkArc<ThatStruct>` (`adaptif-gatotkaca-arc`). Don't add a generic counted box, or a handle struct whose
-  only field is the counted pointer. Tests rarely need either: use a `static` or `thread::scope`. The exception is a
-  signature the standard library fixes, such as `Wake`, which takes an `Arc`.
-- Order the fields of every struct from the largest to the smallest, so any padding sits at the end. Judge a field by
-  the size of its own type: `&T`, `Box<T>` and counted pointers are pointer-sized, not the size of `T`. Ties may be in
-  any order; keep related fields next to each other. New structs are written ordered, and a struct you touch is
-  reordered in the same change. This applies to the crate, its tests and its benches. The exceptions: a type whose
-  layout is fixed by attribute, such as a `#[repr(transparent)]` newtype, and `GkScratch` in `tests/parity/connection.rs`,
-  whose fields are in drop order so that the database closes before its directory is removed.
-
-- No code in a `lib.rs`, `main.rs` or `mod.rs`, in the crate or its tests (owner): only `mod name;`, `use`, `pub use`,
-  attributes and comments. Code goes in the file of its subject, and a helper in `src/helpers/` (in `tests/fixtures/` for
-  the tests). `just check-modules` fails on anything else.
-
-## Lint and format
-
-- After an edit, `just format-file <file>` formats that file (`*.rs`, `*.sh`) as the gate wants it; `just fmt` formats
-  everything. Files of any other kind are written by hand.
-- Lint levels live in the `[lints]` tables of `Cargo.toml`, for the workspace and, with the ban of `unwrap` and
-  `expect` that the tests are free of, for the library. Don't silence a lint with `#[allow]` or a flag. Fix the
-  code, or say why it can't be fixed.
-- `missing_docs` is not enabled: about 135 public items have no docs. Enabling it means documenting them first.
-- Formatting is rustfmt at the default width. `rustfmt.toml` sets only the edition. Don't reformat the tree in an
-  unrelated change.
-- Shell scripts use `shfmt -i 4 -ci` and must pass shellcheck.
+- No `std::sync::Arc`, tests included. A shared struct has a `refs: GkCount` field, `intrusive_refcount!` and is held as
+  `GkArc<T>`. No generic counted box, no struct whose only field is the counted pointer. In tests, prefer a `static` or
+  `thread::scope`. Exception: a signature std fixes (`Wake`).
+- Struct fields go from largest to smallest, by the size of the field's own type (`&T`, `Box<T>`, `GkArc<T>`: a pointer).
+  Reorder a struct you touch. Exceptions: a layout fixed by attribute, and `GkScratch` (`tests/parity/connection.rs`).
+- No code in `lib.rs`, `main.rs` or `mod.rs` (owner): only `mod name;`, `use`, `pub use`, attributes, comments. Code goes in
+  the file of its subject, a helper in `src/helpers/` or `tests/fixtures/`. Checked by `just check-modules`.
+- Code behind a feature: its tests have the same `#[cfg(feature = ..)]`. A feature turns on what its rusqlite feature does.
+- Lint levels are in `[lints]` of `Cargo.toml`. No `#[allow]`, no flag: fix the code, or say why it can't be fixed.
+- `missing_docs` is on in `src/contracts/` only.
+- rustfmt at its default width. Don't reformat the tree in an unrelated change.
+- Shell: `shfmt -i 4 -ci`, and shellcheck passes.
 
 ## Documents
 
-Read them before an architectural change, and update them in the change that makes them untrue. The index is
-`docs/README.md`.
+Update them in the change that makes them untrue. Index: `docs/README.md`.
 
-- `DESIGN.md`: the design and its reasons. Update it when a change alters the shape it describes (a new thread, queue,
-  connection, way of committing or of holding the writer); keep the rules here and the usage in the README.
-- `README.md`: the usage recipe, configuration, benchmarks and tests. Update it when the public API or its behaviour
-  changes.
-- `RUSQLITE_PARITY.md`: how transactions and commits compare with rusqlite, and where the code misses the design goals.
-  Update it with any change to either.
-- `CHANGELOG.md`: add user-visible changes to the `Unreleased` section.
-- `docs/QA.md`: the decisions that hold now, each with its reason. `docs/GOTCHAS.md`: crashes, hangs and traps, each with
-  what prevents it; add one for each you fix. `docs/TODO.md`: what is pending, and what it waits on; a line goes when it
-  is done. `docs/NOTES.md`: what fits none of the others.
-- `docs/tests/`: the same for the test crate, with its `ARCHITECTURE.md` and its own `CHANGELOG.md`. The library's are the
-  files above; `DESIGN.md` is its architecture.
-- This file holds rules for agents. Don't put usage recipes here.
+| Document | Holds | Read it when |
+|---|---|---|
+| `DESIGN.md` | the design and its reasons | before changing the read or write path |
+| `README.md` | usage, configuration, benchmarks, tests | the public API or its behaviour changes |
+| `RUSQLITE_PARITY.md` | differences from rusqlite, missed goals | transactions or commits change |
+| `CHANGELOG.md` | user-visible changes, under `Unreleased` | |
+| `docs/QA.md` | decisions and their reasons | a decision is unclear or changes |
+| `docs/GOTCHAS.md` | traps and what prevents them; add each one you fix | a build, a tool or the machine is odd |
+| `docs/TODO.md` | what is pending; delete what is done | |
+| `docs/NOTES.md` | the rest | |
+| `docs/tests/` | the same for the test crate | a test hangs, or fails only beside others |
 
-**Plans.** Work that needs a decision of the owner's, changes a public interface or has more than one phase gets a plan:
-`temporary_planning/<topic>.md`. A decision that outlives the work goes to `docs/QA.md`.
-
-| Problem | Read |
-|---|---|
-| Why the writer, the seat, a batch or a reader works as it does | `DESIGN.md` |
-| A difference from rusqlite | `RUSQLITE_PARITY.md`, then a case in `tests/parity/` |
-| A build, a tool or the machine behaves oddly | `docs/GOTCHAS.md` |
-| A test hangs, or fails only beside others | `docs/tests/GOTCHAS.md` |
-| Why something was decided | `docs/QA.md`, `docs/tests/QA.md` |
+A plan (`temporary_planning/<topic>.md`) is needed for a decision of the owner's, a public interface change, or more than one
+phase.
 
 ## Skills
 
-The gatotkaca skills academy is a separate checkout of guidance pages, read in place: nothing from it is copied here. A
-skill is a page applied in the session by reading it; nothing launches it. Find the academy with
-`git config --get gatotkaca.academy` (or `$GATOTKACA_ACADEMY`), then `<academy>/scripts/guide.sh skills .` prints which
-page fits which kind of change, and `<academy>/scripts/router.sh <words>` finds the page and the sections for a task. Read
-the page when the change matches, before you start, and no more than the task needs. The rule files here outrank every
-page.
+Guidance pages in a separate checkout, applied by reading them. Read the page that matches the change before starting.
+
+- Where: `git config --get gatotkaca.academy`, or `$GATOTKACA_ACADEMY`.
+- Which page: `<academy>/scripts/guide.sh skills .`; for a task, `<academy>/scripts/router.sh <words>`.
 
 ## Tools
 
@@ -211,7 +182,3 @@ page.
 | Search contents, find files | `rg -n 'pattern'`, `fd name` | `grep -r`, `find` |
 | A field of TOML or JSON | `yq '.package.version' Cargo.toml`, `jq` | reading the file |
 | What changed | `git --no-pager diff --stat`, then the one diff needed | the whole diff |
-| Any workflow | `just <recipe>` | retyping its commands |
-
-Prefer the recipes to a bare `cargo`: they set `sccache` and `mold`, and changing between the two rebuilds everything
-(`docs/GOTCHAS.md`).
