@@ -43,6 +43,8 @@ Scope: `src/helpers/`. Above it: [src](../AGENTS.md), [root](../../AGENTS.md).
 
 - **No part of a bug hunt, review or audit** (owner): don't read, fuzz or report on them. Exception: a bug whose call stack
   leads into one. The crate's own code that calls them is not exempt.
+- **No part of a simplification pass** (owner): don't shorten, restyle, merge or refactor them. What is unused is cut once, when
+  the code is taken over.
 - A newly vendored crate gets a row here.
 - Only what the crate uses is kept (owner): no method, trait implementation, derive or platform beyond that. The compiler says
   nothing of an unused trait method or derive: look for them after taking code over.
