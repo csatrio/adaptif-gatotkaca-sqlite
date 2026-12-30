@@ -2,6 +2,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::*;
 use crate::counter::GkCompactStr;
 use crate::helpers::constants;
 use crate::refcount::intrusive_refcount;
@@ -20,8 +21,8 @@ pub struct GkSqlString {
 
 intrusive_refcount!(GkSqlString);
 
-impl GkSqlString {
-    pub fn new(text: impl Into<Box<str>>) -> GkArc<Self> {
+impl GkSharedSql for GkSqlString {
+    fn new(text: impl Into<Box<str>>) -> GkArc<Self> {
         Self {
             refs: GkCount::new(),
             text: text.into(),
@@ -56,21 +57,19 @@ pub enum GkSqlText {
     Shared(GkArc<GkSqlString>),
 }
 
-impl GkSqlText {
-    /// Copies a borrowed `&str`.
+impl GkSqlSource for GkSqlText {
     #[inline]
-    pub fn from_copy(sql: &str) -> Self {
+    fn from_copy(sql: &str) -> Self {
         Self::Owned(sql.to_owned())
     }
 
-    /// Copies a borrowed `&str` into shared storage, for SQL that will be cloned many times.
     #[inline]
-    pub fn shared(sql: &str) -> Self {
+    fn shared(sql: &str) -> Self {
         Self::Shared(GkSqlString::new(sql))
     }
 
     #[inline]
-    pub fn as_str(&self) -> &str {
+    fn as_str(&self) -> &str {
         // BRANCH: static, owned or shared storage
         match self {
             Self::Static(s) => s,

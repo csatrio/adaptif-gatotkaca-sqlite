@@ -1,6 +1,7 @@
 //! The connection `GkSqliteValue::from_to_sql` keeps for each thread goes away with the thread and holds no value.
 //! Its own test program: it measures all the memory SQLite has in use.
 
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{GkSqliteValue, rusqlite};
 use std::thread;
 

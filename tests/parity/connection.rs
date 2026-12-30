@@ -3,9 +3,10 @@
 
 use crate::fixtures::int;
 use crate::fixtures::shared;
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
-    GkArc, GkJournalMode, GkOptionalExtension, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
-    GkSqliteParams, GkSqliteValue, gk_named_params, gk_params, rusqlite,
+    GkArc, GkJournalMode, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqliteParams,
+    GkSqliteValue, gk_named_params, gk_params, rusqlite,
 };
 use std::{
     thread,

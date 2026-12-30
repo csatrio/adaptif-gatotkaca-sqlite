@@ -6,6 +6,7 @@
 use crate::fixtures::block_on;
 use crate::fixtures::open_with;
 use crate::fixtures::shared;
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
     GkArc, GkConnectionRole, GkPanicError, GkSpinOptions, GkSqliteConfig, GkSqliteDb,
     GkSqliteErrorEnum, GkSqliteMsg, GkSqlitePragmas, GkSqliteValue, GkThreadOptions,
@@ -1771,7 +1772,7 @@ fn the_async_api_never_blocks_a_task_that_forbids_it() {
 
 #[test]
 fn a_blocking_reply_wait_refuses_to_block_a_task_that_forbids_it() {
-    let (reply, answer) = adaptif_gatotkaca_sqlite::reply::reply_channel::<u8>();
+    let (reply, answer) = adaptif_gatotkaca_sqlite::reply::GkReplySender::<u8>::channel();
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
             answer.wait()
@@ -1779,7 +1780,7 @@ fn a_blocking_reply_wait_refuses_to_block_a_task_that_forbids_it() {
     }));
     assert!(panicked.is_err(), "the wait would have blocked the task");
     // A value already there is taken without waiting.
-    let (reply_b, answer_b) = adaptif_gatotkaca_sqlite::reply::reply_channel::<u8>();
+    let (reply_b, answer_b) = adaptif_gatotkaca_sqlite::reply::GkReplySender::<u8>::channel();
     reply_b.send(7);
     let got = block_on(adaptif_gatotkaca_utils::gk_forbid_blocking(async {
         answer_b.wait()

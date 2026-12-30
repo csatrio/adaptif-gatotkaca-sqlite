@@ -10,8 +10,8 @@
 /// Defines a struct that holds any closure of one signature, with `new(closure)` and `call(args)`.
 ///
 /// `Fn` gives a `Send + Sync` holder that can be called any number of times, and `new` returns it already shared, as
-/// `GkArc<Self>`; `FnOnce` gives a `Send` holder that `call` consumes. The methods have the visibility of the
-/// struct.
+/// `GkArc<Self>`; `FnOnce` gives a `Send` holder that `call` consumes. The methods are the crate's: a holder that is
+/// public has a contract with the same two.
 macro_rules! erased_closure {
     // The fields and `Drop`: the same for both kinds, apart from the fields in braces.
     (@holder $(#[$meta:meta])* $vis:vis $name:ident ($($arg:ident: $ty:ty),*) -> $ret:ty,
@@ -53,7 +53,7 @@ macro_rules! erased_closure {
         unsafe impl Sync for $name {}
 
         impl $name {
-            $vis fn new<F>(f: F) -> ::adaptif_gatotkaca_arc::GkArc<Self>
+            pub(crate) fn new<F>(f: F) -> ::adaptif_gatotkaca_arc::GkArc<Self>
             where
                 F: Fn($($ty),*) -> $ret + Send + Sync + 'static,
             {
@@ -77,7 +77,7 @@ macro_rules! erased_closure {
                 .into_counted()
             }
 
-            $vis fn call(&self, $($arg: $ty),*) -> $ret {
+            pub(crate) fn call(&self, $($arg: $ty),*) -> $ret {
                 // SAFETY: `data` holds the `F` that `call_fn` was compiled for, and lives as long as `self`.
                 unsafe { (self.call_fn)(self.data, $($arg),*) }
             }
@@ -101,7 +101,7 @@ macro_rules! erased_closure {
         unsafe impl Send for $name {}
 
         impl $name {
-            $vis fn new<F>(f: F) -> Self
+            pub(crate) fn new<F>(f: F) -> Self
             where
                 F: FnOnce($($ty),*) -> $ret + Send + 'static,
             {
@@ -123,7 +123,7 @@ macro_rules! erased_closure {
                 }
             }
 
-            $vis fn call(self, $($arg: $ty),*) -> $ret {
+            pub(crate) fn call(self, $($arg: $ty),*) -> $ret {
                 // `call_fn` takes the box over, so `Drop` must not run.
                 let this = ::std::mem::ManuallyDrop::new(self);
                 // SAFETY: `data` holds the `F` that `call_fn` was compiled for, and this is its last use.

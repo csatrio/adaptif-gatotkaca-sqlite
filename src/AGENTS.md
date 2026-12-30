@@ -10,6 +10,10 @@ module; `lib.rs` re-exports what is in it, so that a module's path is `writer` a
 the crate (`crate::writer::..`). A new file goes in the folder of its subject, with a line in that folder's `mod.rs` and
 one in `lib.rs`: `pub use` only if the module is meant to be public.
 
+`contracts/`: the traits everything that crosses the crate's boundary is a method of, a file for each subject
+(`features.rs`: a trait for each cargo feature). Only declarations and their documentation: the types and the
+implementations are in the folders below. `mod.rs` re-exports every trait, and `lib.rs` again at the root.
+
 `api/`: the methods of `GkSqliteDb`, by kind.
 
 - `sync_api.rs`: the synchronous methods of `GkSqliteDb`.
@@ -88,6 +92,18 @@ At the root:
   - A new map, list, cache, slab or thread-local comes with a test that it shrinks back (see
     `dropping_the_database_closes_every_threads_reader`, `a_keyed_registration_replaces_the_one_before_it_and_frees_it`
     and `a_thread_frees_its_sender_of_a_closed_queue_at_its_next_send`). Report a leak you find; don't leave it.
+- **What crosses the crate's boundary is a method of a contract** (the owner's decision): a trait of `src/contracts/`,
+  for the public API as for anything another crate gives or is given. This is a hard rule, and `just check` fails on a
+  `pub fn` or a `pub trait` anywhere else. How to keep to it:
+  - A new public function or method is declared, with its documentation, in the trait of its subject, and implemented
+    in the file of the type. Nothing is a free function: one with no `self` is an associated function of a type.
+  - A method behind a cargo feature goes in a trait of that feature's own, never behind a `#[cfg]` inside a trait: a
+    feature another crate turns on must not add a method to a trait someone implements.
+  - A type stays public with its data: fields, variants, constants, and what the standard library's traits give it.
+    What a contract returns that has a contract itself is an associated type, where another implementation would have
+    its own (the guards).
+  - An inherent method is `pub(crate)` at most. Inside the crate, `use crate::contracts::*`.
+  - A new contract is added to `every_type_keeps_its_contracts` (`tests/api/surface.rs`) and to the README's table.
 - **No `unwrap()` and no `expect()` outside test code.** This is a hard rule, and `unwrap_err()` and `expect_err()` are
   under it too. Only the owner allows an exception: ask, with the reason, before writing one, and never add an `#[allow]`
   for it. Write the logic instead: return the error, `match` or `let .. else` the missing case, or give a value that is

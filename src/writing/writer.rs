@@ -2,6 +2,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::*;
 use crate::error;
 use crate::helpers::constants;
 use crate::reader::{GkSlotRegistry, GkThreadSlot};
@@ -202,8 +203,8 @@ pub struct GkColumnNames {
 
 intrusive_refcount!(GkColumnNames);
 
-impl GkColumnNames {
-    pub fn new(names: Box<[GkCompactStr]>) -> GkArc<Self> {
+impl GkColumns for GkColumnNames {
+    fn new(names: Box<[GkCompactStr]>) -> GkArc<Self> {
         Self {
             refs: GkCount::new(),
             names,
@@ -254,6 +255,21 @@ erased_closure!(
     /// A write transaction body run on the writer thread.
     pub struct GkTransactionBody: FnOnce(conn: &mut Connection) -> Result<(), GkSqliteErrorEnum>
 );
+
+// The holder's own methods, which are the crate's, under the names of the contract.
+impl GkWriterBody for GkTransactionBody {
+    fn new<F>(f: F) -> Self
+    where
+        F: FnOnce(&mut Connection) -> Result<(), GkSqliteErrorEnum> + Send + 'static,
+    {
+        Self::new(f)
+    }
+
+    fn call(self, conn: &mut Connection) -> Result<(), GkSqliteErrorEnum> {
+        self.call(conn)
+    }
+}
+
 /// Where the writer reports the outcome of one write.
 type GkWriteReply = GkReplySender<Result<GkSqliteWriteOutcome, GkSqliteErrorEnum>>;
 /// Where the writer returns the rows of one statement.
@@ -275,8 +291,17 @@ type GkPendingSession = (
 pub struct GkCallerId(u64);
 
 impl GkCallerId {
-    /// The calling thread's id: never 0, and never given to another thread.
-    pub fn current() -> Self {
+    /// No thread: work that comes from no caller. It never holds a transaction.
+    pub(crate) const NOBODY: Self = Self(0);
+
+    /// The number.
+    pub(crate) const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+impl GkCaller for GkCallerId {
+    fn current() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         thread_local! {
             static ID: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -286,14 +311,6 @@ impl GkCallerId {
             ID.try_with(|id| *id)
                 .unwrap_or_else(|_| NEXT.fetch_add(1, Ordering::Relaxed)),
         )
-    }
-
-    /// No thread: work that comes from no caller. It never holds a transaction.
-    pub(crate) const NOBODY: Self = Self(0);
-
-    /// The number.
-    pub(crate) const fn raw(self) -> u64 {
-        self.0
     }
 }
 
@@ -842,22 +859,6 @@ impl GkSqliteWriterHandle {
         Some(writer.run_alone(caller, sql, params))
     }
 
-    #[inline(always)]
-    pub fn sender(&self) -> &GkArc<GkWriterTx<GkSqliteMsg>> {
-        &self.sender
-    }
-
-    /// Interrupts what the writer connection is running, from any thread.
-    #[inline(always)]
-    pub fn interrupt_handle(&self) -> &InterruptHandle {
-        &self.interrupt
-    }
-
-    #[inline(always)]
-    pub fn committed(&self) -> &GkSqliteCommitCounter {
-        &self.committed
-    }
-
     /// Sends the message `msg` builds around a reply sender, and returns where the reply arrives.
     pub(crate) fn submit<R: GkPooledReply>(
         &self,
@@ -906,25 +907,6 @@ impl GkSqliteWriterHandle {
             reply: Some(reply),
         })
         .map(|_| ())
-    }
-
-    pub fn set_autocommit_mode(&self, enabled: bool) -> Result<(), GkSqliteErrorEnum> {
-        self.control(CTL_SET_AUTOCOMMIT, u64::from(enabled))
-    }
-
-    #[inline(always)]
-    pub fn is_autocommit_mode(&self) -> bool {
-        self.flags.autocommit.load(Ordering::Acquire) == 1
-    }
-
-    /// Turns batching on or off: see `GkSqliteConfig::autobatch`.
-    pub fn set_autobatch(&self, enabled: bool) -> Result<(), GkSqliteErrorEnum> {
-        self.control(CTL_SET_AUTOBATCH, u64::from(enabled))
-    }
-
-    #[inline(always)]
-    pub fn is_autobatch(&self) -> bool {
-        self.flags.autobatch.load(Ordering::Acquire) == 1
     }
 
     /// Closes every thread's slot of the database, and their readers, before the writer stops: the writer's connection
@@ -994,21 +976,25 @@ impl GkSqliteWriterHandle {
         let holder = self.flags.holder.load(Ordering::Acquire);
         holder != 0 && holder == GkCallerId::current().0
     }
+}
 
-    /// A passive WAL checkpoint. It waits, up to `busy_timeout`, for a transaction another thread holds to end.
-    pub fn checkpoint(&self) -> Result<(), GkSqliteErrorEnum> {
-        // BRANCH: it would wait for the end of the caller's own transaction
-        if self.holds_transaction() {
-            return Err(GkSqliteErrorEnum::InvalidInput(
-                error::CHECKPOINT_IN_TRANSACTION,
-            ));
-        }
-        self.control(CTL_CHECKPOINT, 0)
+impl GkWriterHandle for GkSqliteWriterHandle {
+    #[inline(always)]
+    fn sender(&self) -> &GkArc<GkWriterTx<GkSqliteMsg>> {
+        &self.sender
     }
 
-    /// Stops the writer after it has run what is queued (an open session is rolled back instead) and joins it.
-    /// `WriterDead` when the writer had panicked.
-    pub fn shutdown(&mut self) -> Result<(), GkSqliteErrorEnum> {
+    #[inline(always)]
+    fn interrupt_handle(&self) -> &InterruptHandle {
+        &self.interrupt
+    }
+
+    #[inline(always)]
+    fn committed(&self) -> &GkSqliteCommitCounter {
+        &self.committed
+    }
+
+    fn shutdown(&mut self) -> Result<(), GkSqliteErrorEnum> {
         // `Err`: the writer is gone already, which is what was asked for.
         let _ = self.sender.send(GkSqliteMsg::Control {
             cmd: CTL_SHUTDOWN,
@@ -1028,6 +1014,36 @@ impl GkSqliteWriterHandle {
         // The writer is gone; free this thread's now-useless sender slab.
         self.sender.release_thread_sender();
         result
+    }
+}
+
+impl GkWriterControl for GkSqliteWriterHandle {
+    fn set_autocommit_mode(&self, enabled: bool) -> Result<(), GkSqliteErrorEnum> {
+        self.control(CTL_SET_AUTOCOMMIT, u64::from(enabled))
+    }
+
+    #[inline(always)]
+    fn is_autocommit_mode(&self) -> bool {
+        self.flags.autocommit.load(Ordering::Acquire) == 1
+    }
+
+    fn set_autobatch(&self, enabled: bool) -> Result<(), GkSqliteErrorEnum> {
+        self.control(CTL_SET_AUTOBATCH, u64::from(enabled))
+    }
+
+    #[inline(always)]
+    fn is_autobatch(&self) -> bool {
+        self.flags.autobatch.load(Ordering::Acquire) == 1
+    }
+
+    fn checkpoint(&self) -> Result<(), GkSqliteErrorEnum> {
+        // BRANCH: it would wait for the end of the caller's own transaction
+        if self.holds_transaction() {
+            return Err(GkSqliteErrorEnum::InvalidInput(
+                error::CHECKPOINT_IN_TRANSACTION,
+            ));
+        }
+        self.control(CTL_CHECKPOINT, 0)
     }
 }
 

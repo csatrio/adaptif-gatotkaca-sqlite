@@ -2,6 +2,7 @@
 // Import Definition
 // ============================================================================
 
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::counter::GkCompactStr;
 use adaptif_gatotkaca_sqlite::error::GkSqliteErrorEnum;
 use adaptif_gatotkaca_sqlite::pragma::*;

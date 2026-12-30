@@ -2,6 +2,7 @@
 
 use crate::fixtures::int;
 use crate::fixtures::open_in;
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{GkArc, GkJournalMode, GkSqliteConfig, GkSqliteDb};
 use std::{
     cell::RefCell,

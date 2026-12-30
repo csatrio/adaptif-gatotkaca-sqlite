@@ -4,6 +4,7 @@
 use crate::fixtures::block_on;
 use crate::fixtures::ints;
 use crate::fixtures::open_in;
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
     GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqliteFuture, GkSqliteWriteOutcome, rusqlite,
 };
@@ -275,6 +276,7 @@ fn a_valid_write_is_not_failed_for_an_orphan_cancelled_at_the_end_of_its_stateme
 #[cfg(feature = "functions")]
 #[test]
 fn a_removed_function_hides_the_variadic_one_on_the_readers_as_on_the_writer() {
+    use adaptif_gatotkaca_sqlite::contracts::*;
     use adaptif_gatotkaca_sqlite::rusqlite::functions::FunctionFlags;
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     const SQL: &str = "SELECT g()";

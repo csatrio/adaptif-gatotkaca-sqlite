@@ -5,6 +5,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::*;
 use crate::error;
 use crate::helpers::constants;
 use crate::{
@@ -12,7 +13,6 @@ use crate::{
     GkSqliteWriteOutcome,
     contain::contain,
     error::GkSqliteErrorEnum,
-    read_pool::GkDbAsyncRead,
     reader,
     reply::GkReplyReceiver,
     writer::{GkSqliteMsg, GkSqliteReadCommand, GkSqliteWriteCommand, records_from_conn},
@@ -181,203 +181,6 @@ impl<T: Send> Future for GkSqliteFuture<T> {
 // ============================================================================
 
 impl GkSqliteDb {
-    /// Runs `f` now, on the calling thread's own read-only connection, and returns its result as a completed
-    /// future. `f` must not call back into this database.
-    ///
-    /// It does not wait for earlier writes; `await` the write first (its acknowledgement already implies the
-    /// commit). It never sees an open transaction, the caller's own included.
-    pub fn read<T, F>(&self, f: F) -> GkSqliteFuture<T>
-    where
-        T: Send,
-        F: FnOnce(&Connection) -> Result<T, GkSqliteErrorEnum>,
-    {
-        GkSqliteFuture::ready(self.with_reader(f))
-    }
-
-    /// Async `execute`: write statements go to the writer thread, read-only ones run on the calling thread.
-    ///
-    /// A transaction opened with `BEGIN` belongs to the thread that sent it, not to the task: tasks that share a
-    /// thread share the transaction. Use a session where that matters.
-    pub fn execute_async(
-        &self,
-        sql: impl Into<GkSqlText>,
-        params: impl GkParams,
-    ) -> GkSqliteFuture<GkSqliteWriteOutcome> {
-        let sql: GkSqlText = sql.into();
-        let params = statement_args!(params);
-        let readonly = match self.classify_for_execute(&sql) {
-            // Nothing known of it (the reader could not be had): the writer runs it.
-            Ok(r) => r.unwrap_or(false),
-            // BRANCH: classification failed (bad SQL)
-            Err(e) => return GkSqliteFuture::ready(Err(e)),
-        };
-        // BRANCH: read-only statement runs on a reader
-        if readonly {
-            let read = self.execute_on_reader(&sql, &params);
-            // BRANCH: as the sync `execute`: the reader is held by a row callback of this thread
-            if !reader::refused_in_callback(&read) {
-                return GkSqliteFuture::ready(read);
-            }
-        }
-        let cmd = GkSqliteWriteCommand::Execute { sql, params };
-        let caller = self.caller();
-        GkSqliteFuture::from_writer(self.writer.submit(|reply| GkSqliteMsg::Write {
-            caller,
-            cmd,
-            reply,
-        }))
-    }
-
-    /// Async single-row query. The statement must be read-only (use `execute_async` or
-    /// `query_records_async` for `INSERT ... RETURNING`).
-    pub fn query_row_async<T, F>(
-        &self,
-        sql: impl Into<GkSqlText>,
-        params: impl GkParams,
-        f: F,
-    ) -> GkSqliteFuture<T>
-    where
-        T: Send,
-        F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
-    {
-        let sql: GkSqlText = sql.into();
-        let params = statement_args!(params);
-        // BRANCH: only read-only statements run on readers
-        if let Err(e) = self.require_readonly(&sql) {
-            return GkSqliteFuture::ready(Err(e));
-        }
-        self.read(|conn| reader::query_row_bound(conn, &sql, &params, f))
-    }
-
-    /// Async multi-row query. The statement must be read-only.
-    pub fn query_map_async<T, F>(
-        &self,
-        sql: impl Into<GkSqlText>,
-        params: impl GkParams,
-        f: F,
-    ) -> GkSqliteFuture<Vec<T>>
-    where
-        T: Send,
-        F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
-    {
-        let sql: GkSqlText = sql.into();
-        let params = statement_args!(params);
-        // BRANCH: only read-only statements run on readers
-        if let Err(e) = self.require_readonly(&sql) {
-            return GkSqliteFuture::ready(Err(e));
-        }
-        self.read(|conn| reader::query_map_bound(conn, &sql, &params, f))
-    }
-
-    /// Async query returning concrete row records. Read-only statements run on the calling thread; a
-    /// write statement with `RETURNING` goes to the writer thread.
-    pub fn query_records_async(
-        &self,
-        sql: impl Into<GkSqlText>,
-        params: impl GkParams,
-    ) -> GkSqliteFuture<Vec<GkSqliteRowRecord>> {
-        let sql: GkSqlText = sql.into();
-        let params = statement_args!(params);
-        let readonly = match self.classify_statement(&sql) {
-            Ok(r) => r,
-            // BRANCH: classification failed (bad SQL)
-            Err(e) => return GkSqliteFuture::ready(Err(e)),
-        };
-        // BRANCH: read-only statement runs on a reader
-        if readonly {
-            return self.read(|conn| records_from_conn(conn, &sql, &params));
-        }
-        let cmd = GkSqliteReadCommand::QueryAll { sql, params };
-        let caller = self.caller();
-        GkSqliteFuture::from_rows(
-            self.writer
-                .submit(|reply| GkSqliteMsg::ReadFallback { caller, cmd, reply }),
-            |rows| rows.records,
-        )
-    }
-
-    /// Runs `f` on a thread `pool` chooses, with that thread's read-only connection, and returns a future of its
-    /// result. The calling thread opens no connection and waits for nothing (unless `pool` makes it): this is the
-    /// read for an async runtime, whose worker threads should not run SQLite. `f` must not call back into this
-    /// database.
-    ///
-    /// As [`read`](Self::read), it does not wait for earlier writes (`await` them first). While the calling thread
-    /// holds a transaction (`BEGIN`), it is refused, since the pool's thread could not see it. Dropping the future does
-    /// not cancel the read. A write through the `*_on` methods (`INSERT ... RETURNING`) does not change the calling
-    /// thread's `last_insert_rowid` or `changes`.
-    pub fn read_on<P, T, F>(
-        &self,
-        pool: &P,
-        f: F,
-    ) -> impl Future<Output = Result<T, GkSqliteErrorEnum>> + Send + 'static
-    where
-        P: GkDbAsyncRead,
-        T: Send + 'static,
-        F: FnOnce(&Connection) -> Result<T, GkSqliteErrorEnum> + Send + 'static,
-    {
-        self.pooled(pool, Ok::<_, rusqlite::Error>(()), move |db, ()| {
-            db.with_reader(f)
-        })
-    }
-
-    /// [`query_row`](Self::query_row) on a thread `pool` chooses, as [`read_on`](Self::read_on). A statement that
-    /// writes (`INSERT ... RETURNING`) goes to the writer from there, as `query_row` sends it.
-    pub fn query_row_on<P, T, F>(
-        &self,
-        pool: &P,
-        sql: impl Into<GkSqlText>,
-        params: impl GkParams,
-        f: F,
-    ) -> impl Future<Output = Result<T, GkSqliteErrorEnum>> + Send + 'static
-    where
-        P: GkDbAsyncRead,
-        T: Send + 'static,
-        F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
-    {
-        let sql: GkSqlText = sql.into();
-        let params = params.into_params();
-        self.pooled(pool, params, move |db, params| {
-            db.query_row(&sql, params, f)
-        })
-    }
-
-    /// [`query_map`](Self::query_map) on a thread `pool` chooses, as [`query_row_on`](Self::query_row_on).
-    pub fn query_map_on<P, T, F>(
-        &self,
-        pool: &P,
-        sql: impl Into<GkSqlText>,
-        params: impl GkParams,
-        f: F,
-    ) -> impl Future<Output = Result<Vec<T>, GkSqliteErrorEnum>> + Send + 'static
-    where
-        P: GkDbAsyncRead,
-        T: Send + 'static,
-        F: FnMut(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
-    {
-        let sql: GkSqlText = sql.into();
-        let params = params.into_params();
-        self.pooled(pool, params, move |db, params| {
-            db.query_map(&sql, params, f)
-        })
-    }
-
-    /// [`query_records`](Self::query_records) on a thread `pool` chooses, as [`query_row_on`](Self::query_row_on).
-    pub fn query_records_on<P>(
-        &self,
-        pool: &P,
-        sql: impl Into<GkSqlText>,
-        params: impl GkParams,
-    ) -> impl Future<Output = Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum>> + Send + 'static
-    where
-        P: GkDbAsyncRead,
-    {
-        let sql: GkSqlText = sql.into();
-        let params = params.into_params();
-        self.pooled(pool, params, move |db, params| {
-            db.query_records(&sql, params)
-        })
-    }
-
     /// Hands `read` to `pool` at once, and returns the future of its answer. `input` is what the read was given, or
     /// why it could not be converted.
     fn pooled<P, I, T, F>(
@@ -447,6 +250,180 @@ impl GkSqliteDb {
             ));
         }
         Ok(())
+    }
+}
+
+impl GkAsyncDatabase for GkSqliteDb {
+    fn read<T, F>(&self, f: F) -> GkSqliteFuture<T>
+    where
+        T: Send,
+        F: FnOnce(&Connection) -> Result<T, GkSqliteErrorEnum>,
+    {
+        GkSqliteFuture::ready(self.with_reader(f))
+    }
+
+    fn execute_async(
+        &self,
+        sql: impl Into<GkSqlText>,
+        params: impl GkParams,
+    ) -> GkSqliteFuture<GkSqliteWriteOutcome> {
+        let sql: GkSqlText = sql.into();
+        let params = statement_args!(params);
+        let readonly = match self.classify_for_execute(&sql) {
+            // Nothing known of it (the reader could not be had): the writer runs it.
+            Ok(r) => r.unwrap_or(false),
+            // BRANCH: classification failed (bad SQL)
+            Err(e) => return GkSqliteFuture::ready(Err(e)),
+        };
+        // BRANCH: read-only statement runs on a reader
+        if readonly {
+            let read = self.execute_on_reader(&sql, &params);
+            // BRANCH: as the sync `execute`: the reader is held by a row callback of this thread
+            if !reader::refused_in_callback(&read) {
+                return GkSqliteFuture::ready(read);
+            }
+        }
+        let cmd = GkSqliteWriteCommand::Execute { sql, params };
+        let caller = self.caller();
+        GkSqliteFuture::from_writer(self.writer.submit(|reply| GkSqliteMsg::Write {
+            caller,
+            cmd,
+            reply,
+        }))
+    }
+
+    fn query_row_async<T, F>(
+        &self,
+        sql: impl Into<GkSqlText>,
+        params: impl GkParams,
+        f: F,
+    ) -> GkSqliteFuture<T>
+    where
+        T: Send,
+        F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    {
+        let sql: GkSqlText = sql.into();
+        let params = statement_args!(params);
+        // BRANCH: only read-only statements run on readers
+        if let Err(e) = self.require_readonly(&sql) {
+            return GkSqliteFuture::ready(Err(e));
+        }
+        self.read(|conn| reader::query_row_bound(conn, &sql, &params, f))
+    }
+
+    fn query_map_async<T, F>(
+        &self,
+        sql: impl Into<GkSqlText>,
+        params: impl GkParams,
+        f: F,
+    ) -> GkSqliteFuture<Vec<T>>
+    where
+        T: Send,
+        F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    {
+        let sql: GkSqlText = sql.into();
+        let params = statement_args!(params);
+        // BRANCH: only read-only statements run on readers
+        if let Err(e) = self.require_readonly(&sql) {
+            return GkSqliteFuture::ready(Err(e));
+        }
+        self.read(|conn| reader::query_map_bound(conn, &sql, &params, f))
+    }
+
+    fn query_records_async(
+        &self,
+        sql: impl Into<GkSqlText>,
+        params: impl GkParams,
+    ) -> GkSqliteFuture<Vec<GkSqliteRowRecord>> {
+        let sql: GkSqlText = sql.into();
+        let params = statement_args!(params);
+        let readonly = match self.classify_statement(&sql) {
+            Ok(r) => r,
+            // BRANCH: classification failed (bad SQL)
+            Err(e) => return GkSqliteFuture::ready(Err(e)),
+        };
+        // BRANCH: read-only statement runs on a reader
+        if readonly {
+            return self.read(|conn| records_from_conn(conn, &sql, &params));
+        }
+        let cmd = GkSqliteReadCommand::QueryAll { sql, params };
+        let caller = self.caller();
+        GkSqliteFuture::from_rows(
+            self.writer
+                .submit(|reply| GkSqliteMsg::ReadFallback { caller, cmd, reply }),
+            |rows| rows.records,
+        )
+    }
+}
+
+impl GkPooledReads for GkSqliteDb {
+    fn read_on<P, T, F>(
+        &self,
+        pool: &P,
+        f: F,
+    ) -> impl Future<Output = Result<T, GkSqliteErrorEnum>> + Send + 'static
+    where
+        P: GkDbAsyncRead,
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, GkSqliteErrorEnum> + Send + 'static,
+    {
+        self.pooled(pool, Ok::<_, rusqlite::Error>(()), move |db, ()| {
+            db.with_reader(f)
+        })
+    }
+
+    fn query_row_on<P, T, F>(
+        &self,
+        pool: &P,
+        sql: impl Into<GkSqlText>,
+        params: impl GkParams,
+        f: F,
+    ) -> impl Future<Output = Result<T, GkSqliteErrorEnum>> + Send + 'static
+    where
+        P: GkDbAsyncRead,
+        T: Send + 'static,
+        F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let sql: GkSqlText = sql.into();
+        let params = params.into_params();
+        self.pooled(pool, params, move |db, params| {
+            db.query_row(&sql, params, f)
+        })
+    }
+
+    fn query_map_on<P, T, F>(
+        &self,
+        pool: &P,
+        sql: impl Into<GkSqlText>,
+        params: impl GkParams,
+        f: F,
+    ) -> impl Future<Output = Result<Vec<T>, GkSqliteErrorEnum>> + Send + 'static
+    where
+        P: GkDbAsyncRead,
+        T: Send + 'static,
+        F: FnMut(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let sql: GkSqlText = sql.into();
+        let params = params.into_params();
+        self.pooled(pool, params, move |db, params| {
+            db.query_map(&sql, params, f)
+        })
+    }
+
+    fn query_records_on<P>(
+        &self,
+        pool: &P,
+        sql: impl Into<GkSqlText>,
+        params: impl GkParams,
+    ) -> impl Future<Output = Result<Vec<GkSqliteRowRecord>, GkSqliteErrorEnum>> + Send + 'static
+    where
+        P: GkDbAsyncRead,
+    {
+        let sql: GkSqlText = sql.into();
+        let params = params.into_params();
+        self.pooled(pool, params, move |db, params| {
+            db.query_records(&sql, params)
+        })
     }
 }
 

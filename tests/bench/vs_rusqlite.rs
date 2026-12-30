@@ -9,6 +9,7 @@
 
 // ==== Import Definition ====
 
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::rusqlite::{Connection, OpenFlags, params};
 use adaptif_gatotkaca_sqlite::{GkSpinOptions, GkSqliteConfig, GkSqliteDb, GkSqlitePragmas};
 use std::{

@@ -2,6 +2,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::*;
 use crate::helpers::constants;
 use crate::{
     counter::GkCompactStr,
@@ -222,7 +223,7 @@ pub(crate) fn is_deferred_begin(sql: &str) -> bool {
 
 /// Returns true if the statement is transaction control: `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT` or
 /// `RELEASE`. It runs on the writer.
-pub fn is_explicit_transaction_sql(sql: &str) -> bool {
+pub(crate) fn is_explicit_transaction_sql(sql: &str) -> bool {
     transaction_verb(sql).is_some()
 }
 
@@ -364,7 +365,7 @@ pub(crate) fn may_defer_foreign_keys(sql: &str) -> bool {
 
 /// Returns true if the statement is a PRAGMA that belongs to the writer connection: one that sets or does something,
 /// or reads a setting of the writer.
-pub fn is_state_modifying_pragma(sql: &str) -> bool {
+pub(crate) fn is_state_modifying_pragma(sql: &str) -> bool {
     parse_pragma(sql).is_some_and(|p| p.belongs_to_writer())
 }
 
@@ -534,7 +535,7 @@ pub(crate) fn batch_may_create_private_schema(sql: &str) -> bool {
 /// Returns the cached classification for `sql` on this thread, if it was classified before.
 /// Needs no connection, so callers can skip opening or borrowing the reader entirely.
 #[inline]
-pub fn cached_readonly(sql: &str) -> Option<bool> {
+pub(crate) fn cached_readonly(sql: &str) -> Option<bool> {
     // A thread that is exiting has no cache left.
     READONLY_CACHE
         .try_with(|c| c.borrow().get(sql).copied())
@@ -545,7 +546,10 @@ pub fn cached_readonly(sql: &str) -> Option<bool> {
 /// Classifies a statement directly via SQLite's native `sqlite3_stmt_readonly`, remembering the
 /// answer per thread. Parses with `conn.prepare()` (not the statement cache) so write statements
 /// never occupy a slot in the reader's compiled-statement cache.
-pub fn is_readonly_statement(conn: &Connection, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
+pub(crate) fn is_readonly_statement(
+    conn: &Connection,
+    sql: &str,
+) -> Result<bool, GkSqliteErrorEnum> {
     // BRANCH: Transaction control and statements about the connection go to the writer, whatever SQLite calls them
     if belongs_to_writer(sql) {
         return Ok(false);
@@ -587,7 +591,7 @@ fn remember_readonly(sql: &str, readonly: bool) {
 /// does one that calls `last_insert_rowid()`, `changes()` or `total_changes()`, which report on the writer.
 ///
 /// SQLite splits the batch, so semicolons in strings, comments and trigger bodies do not.
-pub fn is_readonly_batch(conn: &Connection, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
+pub(crate) fn is_readonly_batch(conn: &Connection, sql: &str) -> Result<bool, GkSqliteErrorEnum> {
     // BRANCH: Answered by an earlier parse on this thread
     if let Some(readonly) = cached_readonly(sql) {
         return Ok(readonly);
@@ -620,6 +624,32 @@ pub(crate) fn ask_sqlite_about_batch(
         remember_readonly(sql, readonly);
     }
     Ok(readonly)
+}
+
+// ============================================================================
+// Contract Implementation
+// ============================================================================
+
+impl GkSqlClassification for str {
+    fn is_explicit_transaction_sql(&self) -> bool {
+        is_explicit_transaction_sql(self)
+    }
+
+    fn is_state_modifying_pragma(&self) -> bool {
+        is_state_modifying_pragma(self)
+    }
+
+    fn cached_readonly(&self) -> Option<bool> {
+        cached_readonly(self)
+    }
+
+    fn is_readonly_statement(&self, conn: &Connection) -> Result<bool, GkSqliteErrorEnum> {
+        is_readonly_statement(conn, self)
+    }
+
+    fn is_readonly_batch(&self, conn: &Connection) -> Result<bool, GkSqliteErrorEnum> {
+        is_readonly_batch(conn, self)
+    }
 }
 
 // ============================================================================

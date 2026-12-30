@@ -10,6 +10,7 @@
     feature = "serialize"
 ))]
 
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
     GkArc, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkThreadOptions, rusqlite,
 };

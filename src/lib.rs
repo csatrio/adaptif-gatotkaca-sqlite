@@ -6,6 +6,7 @@
 // ============================================================================
 
 mod api;
+pub mod contracts;
 pub mod error;
 mod helpers;
 mod reading;
@@ -33,13 +34,13 @@ pub use async_transaction::{
     GkAsyncSavepoint, GkAsyncTransaction, GkBeginFuture, GkRowFuture, GkRowsFuture,
 };
 pub use config::*;
+pub use contracts::*;
 pub use counter::*;
-pub use error::{GkOptionalExtension, GkPanicError, GkSqliteError, GkSqliteErrorEnum};
+pub use error::{GkPanicError, GkSqliteError, GkSqliteErrorEnum};
 pub use pragma::{GkJournalMode, GkSqlitePragmas};
 pub use queue::GkQueueError;
-pub use read_pool::{GkDbAsyncRead, GkReadPool};
-pub use reader::{GkSqliteReader, query_map, query_row};
-pub use router::{is_explicit_transaction_sql, is_readonly_batch, is_readonly_statement};
+pub use read_pool::GkReadPool;
+pub use reader::GkSqliteReader;
 pub use rusqlite;
 pub use sqltext::{GkSqlString, GkSqlText};
 pub use thread_options::GkThreadOptions;
@@ -363,100 +364,6 @@ impl GkSqliteDb {
         }
     }
 
-    /// Opens or creates a new SQLite database in WAL mode with read/write routing.
-    pub fn open(path: &str, config: GkSqliteConfig) -> Result<GkArc<Self>, GkSqliteErrorEnum> {
-        config.validate()?;
-        // BRANCH: SQLite would give the writer and every reader a database of its own
-        if gives_each_connection_its_own(path) {
-            return Err(GkSqliteErrorEnum::InvalidInput(error::PATH_IS_PRIVATE));
-        }
-        let id = DB_COUNTER.fetch_add(1, Ordering::Relaxed);
-        // Memory map and page cache, from the database's size unless set: before any connection opens, so that a new
-        // file counts as empty. Resolved on the connections' options, not on the config kept: `config()` hands back
-        // what the caller asked for, and a database opened with it again is sized for its own file.
-        let file_len = database_file_len(path);
-        let mut reader_options = config.reader_options();
-        let mut writer_options = config.writer_options();
-        // BRANCH: an in-memory database cannot have WAL: it keeps its journal in memory, which is asked for instead
-        if path == constants::MEMORY_PATH
-            && writer_options.pragmas.journal_mode == Some(GkJournalMode::Wal)
-        {
-            writer_options.pragmas.journal_mode = Some(GkJournalMode::Memory);
-        }
-        let max_cache_kib = config.max_auto_cache_kib;
-        config
-            .reader_memory
-            .resolve_on(&mut reader_options.pragmas, file_len, max_cache_kib);
-        config
-            .writer_memory
-            .resolve_on(&mut writer_options.pragmas, file_len, max_cache_kib);
-        let normalized_path: Box<str> = if path == constants::MEMORY_PATH {
-            // The `memdb` VFS shares one database between connections, with ordinary locks that wait out
-            // `busy_timeout`. A shared cache fails at once while the writer is busy.
-            [
-                constants::MEMORY_URI_PREFIX,
-                GkDecimal::from(id).as_str(),
-                constants::MEMORY_URI_SUFFIX,
-            ]
-            .concat()
-            .into()
-        } else {
-            resolved_once(path)
-        };
-        let committed = GkSqliteCommitCounter::new(0);
-        let setup = setup::GkSetupList::new();
-        let slots = reader::GkSlotRegistry::new();
-        let writer = GkSqliteWriterHandle::new(
-            &normalized_path,
-            &GkWriterQueueConfig {
-                capacity: config.writer_queue_size,
-            },
-            writer_options,
-            &config.writer_thread,
-            config
-                .idle_transaction_timeout
-                .unwrap_or(std::time::Duration::MAX),
-            config.spin,
-            GkWriterShared {
-                committed: committed.clone(),
-                slots: slots.clone(),
-                setup: setup.clone(),
-            },
-        )?;
-
-        if !config.autocommit_mode {
-            writer.set_autocommit_mode(false)?;
-        }
-        if !config.autobatch {
-            writer.set_autobatch(false)?;
-        }
-
-        let db = Self {
-            refs: GkCount::new(),
-            this: AtomicPtr::new(std::ptr::null_mut()),
-            id,
-            path: normalized_path,
-            reader_options,
-            config,
-            writer,
-            committed,
-            setup,
-            slots,
-        }
-        .into_counted();
-        // The share goes out and comes back at once, so that `this` holds a pointer `into_raw` gave, as `from_raw`
-        // in `counted` asks.
-        let raw = GkArc::into_raw(db);
-        // SAFETY: `raw` is from `into_raw` just above, taken back once, here.
-        let db = unsafe { GkArc::from_raw(raw) };
-        // Relaxed: the database is published to other threads only through a handle sent after this.
-        db.this.store(raw.cast_mut(), Ordering::Relaxed);
-        // The calling thread's reader is opened now: readers that cannot open (a reader pragma SQLite refuses, a
-        // connection hook that fails for them) fail the open, not every read after it.
-        db.on_reader(false, |_| Ok(()))?;
-        Ok(db)
-    }
-
     /// A handle of its own to this database, for work that outlives the call: a pooled read, an async transaction.
     ///
     /// `None` when this database no longer lives in the box `open` made for it: an application took it out by value
@@ -473,38 +380,6 @@ impl GkSqliteDb {
         let borrowed = std::mem::ManuallyDrop::new(unsafe { GkArc::from_raw(this) });
         // The clone adds this handle's own share.
         Some(GkArc::clone(&borrowed))
-    }
-
-    #[inline(always)]
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    #[inline(always)]
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    #[inline(always)]
-    pub fn config(&self) -> &GkSqliteConfig {
-        &self.config
-    }
-
-    #[inline(always)]
-    pub fn last_committed(&self) -> u64 {
-        self.committed.load(Ordering::Acquire)
-    }
-
-    #[inline(always)]
-    pub fn is_autocommit_mode(&self) -> bool {
-        self.writer.is_autocommit_mode()
-    }
-
-    /// Whether the calling thread holds a transaction it opened with `BEGIN` or `SAVEPOINT`. While it does, its
-    /// statements and `query_*` calls run in that transaction, on the writer.
-    #[inline]
-    pub fn in_transaction(&self) -> bool {
-        self.writer.holds_transaction()
     }
 
     /// Read-only classification of one statement. A thread-local cache answers repeats without
@@ -659,14 +534,133 @@ impl GkSqliteDb {
             last_insert_rowid: 0,
         }
     }
+}
+
+impl GkDatabase for GkSqliteDb {
+    fn open(path: &str, config: GkSqliteConfig) -> Result<GkArc<Self>, GkSqliteErrorEnum> {
+        config.validate()?;
+        // BRANCH: SQLite would give the writer and every reader a database of its own
+        if gives_each_connection_its_own(path) {
+            return Err(GkSqliteErrorEnum::InvalidInput(error::PATH_IS_PRIVATE));
+        }
+        let id = DB_COUNTER.fetch_add(1, Ordering::Relaxed);
+        // Memory map and page cache, from the database's size unless set: before any connection opens, so that a new
+        // file counts as empty. Resolved on the connections' options, not on the config kept: `config()` hands back
+        // what the caller asked for, and a database opened with it again is sized for its own file.
+        let file_len = database_file_len(path);
+        let mut reader_options = config.reader_options();
+        let mut writer_options = config.writer_options();
+        // BRANCH: an in-memory database cannot have WAL: it keeps its journal in memory, which is asked for instead
+        if path == constants::MEMORY_PATH
+            && writer_options.pragmas.journal_mode == Some(GkJournalMode::Wal)
+        {
+            writer_options.pragmas.journal_mode = Some(GkJournalMode::Memory);
+        }
+        let max_cache_kib = config.max_auto_cache_kib;
+        config
+            .reader_memory
+            .resolve_on(&mut reader_options.pragmas, file_len, max_cache_kib);
+        config
+            .writer_memory
+            .resolve_on(&mut writer_options.pragmas, file_len, max_cache_kib);
+        let normalized_path: Box<str> = if path == constants::MEMORY_PATH {
+            // The `memdb` VFS shares one database between connections, with ordinary locks that wait out
+            // `busy_timeout`. A shared cache fails at once while the writer is busy.
+            [
+                constants::MEMORY_URI_PREFIX,
+                GkDecimal::from(id).as_str(),
+                constants::MEMORY_URI_SUFFIX,
+            ]
+            .concat()
+            .into()
+        } else {
+            resolved_once(path)
+        };
+        let committed = GkSqliteCommitCounter::new(0);
+        let setup = setup::GkSetupList::new();
+        let slots = reader::GkSlotRegistry::new();
+        let writer = GkSqliteWriterHandle::new(
+            &normalized_path,
+            &GkWriterQueueConfig {
+                capacity: config.writer_queue_size,
+            },
+            writer_options,
+            &config.writer_thread,
+            config
+                .idle_transaction_timeout
+                .unwrap_or(std::time::Duration::MAX),
+            config.spin,
+            GkWriterShared {
+                committed: committed.clone(),
+                slots: slots.clone(),
+                setup: setup.clone(),
+            },
+        )?;
+
+        if !config.autocommit_mode {
+            writer.set_autocommit_mode(false)?;
+        }
+        if !config.autobatch {
+            writer.set_autobatch(false)?;
+        }
+
+        let db = Self {
+            refs: GkCount::new(),
+            this: AtomicPtr::new(std::ptr::null_mut()),
+            id,
+            path: normalized_path,
+            reader_options,
+            config,
+            writer,
+            committed,
+            setup,
+            slots,
+        }
+        .into_counted();
+        // The share goes out and comes back at once, so that `this` holds a pointer `into_raw` gave, as `from_raw`
+        // in `counted` asks.
+        let raw = GkArc::into_raw(db);
+        // SAFETY: `raw` is from `into_raw` just above, taken back once, here.
+        let db = unsafe { GkArc::from_raw(raw) };
+        // Relaxed: the database is published to other threads only through a handle sent after this.
+        db.this.store(raw.cast_mut(), Ordering::Relaxed);
+        // The calling thread's reader is opened now: readers that cannot open (a reader pragma SQLite refuses, a
+        // connection hook that fails for them) fail the open, not every read after it.
+        db.on_reader(false, |_| Ok(()))?;
+        Ok(db)
+    }
 
     #[inline(always)]
-    pub fn writer_sender(&self) -> GkArc<GkWriterTx<GkSqliteMsg>> {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[inline(always)]
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    #[inline(always)]
+    fn config(&self) -> &GkSqliteConfig {
+        &self.config
+    }
+
+    #[inline(always)]
+    fn last_committed(&self) -> u64 {
+        self.committed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn in_transaction(&self) -> bool {
+        self.writer.holds_transaction()
+    }
+
+    #[inline(always)]
+    fn writer_sender(&self) -> GkArc<GkWriterTx<GkSqliteMsg>> {
         self.writer.sender().clone()
     }
 
-    /// Closes the calling thread's reader and, when `this` is the only handle, flushes and stops the writer.
-    pub fn close(this: &mut GkArc<Self>) -> Result<(), GkSqliteErrorEnum> {
+    fn close(this: &mut GkArc<Self>) -> Result<(), GkSqliteErrorEnum> {
         GkSqliteReader::close_thread_reader(this.id);
         if let Some(db) = GkArc::get_mut(this) {
             // The calling thread's own memory budget goes with its slot: kept, for the reader it opens next.
@@ -681,6 +675,33 @@ impl GkSqliteDb {
             closed.and(stopped)?;
         }
         Ok(())
+    }
+
+    fn open_in_memory() -> Result<GkArc<Self>, GkSqliteErrorEnum> {
+        Self::open(constants::MEMORY_PATH, GkSqliteConfig::default())
+    }
+}
+
+impl GkWriterControl for GkSqliteDb {
+    #[inline(always)]
+    fn is_autocommit_mode(&self) -> bool {
+        self.writer.is_autocommit_mode()
+    }
+
+    fn set_autocommit_mode(&self, enabled: bool) -> Result<(), GkSqliteErrorEnum> {
+        self.writer.set_autocommit_mode(enabled)
+    }
+
+    fn set_autobatch(&self, enabled: bool) -> Result<(), GkSqliteErrorEnum> {
+        self.writer.set_autobatch(enabled)
+    }
+
+    fn is_autobatch(&self) -> bool {
+        self.writer.is_autobatch()
+    }
+
+    fn checkpoint(&self) -> Result<(), GkSqliteErrorEnum> {
+        self.writer.checkpoint()
     }
 }
 

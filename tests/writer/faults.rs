@@ -1,6 +1,7 @@
 //! Failures under the writer: a connection hook that leaves a transaction open, a `ROLLBACK` of the writer's own that
 //! is refused or cancelled, a thread whose reader cannot be opened.
 
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{GkArc, GkConnectionRole, GkSqliteConfig, GkSqliteDb, rusqlite};
 use rusqlite::Connection;
 use std::{thread, time::Duration};

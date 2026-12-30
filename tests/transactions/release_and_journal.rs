@@ -2,6 +2,7 @@
 //! pragma helpers given something that is no name.
 
 use crate::fixtures::open_with;
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqlitePragmas, pragma::GkJournalMode, rusqlite};
 use rusqlite::Connection;
 use std::{

@@ -6,6 +6,7 @@
 
 use crate::fixtures::block_on;
 use crate::fixtures::ints;
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
     GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqlitePragmas, pragma::GkJournalMode, rusqlite,
 };
@@ -120,6 +121,7 @@ fn a_reader_whose_pragmas_turn_query_only_off_cannot_write_the_file() {
 #[test]
 fn a_release_sent_by_hand_in_a_session_that_fails_undoes_nothing() {
     use adaptif_gatotkaca_sqlite::GkSavepointAction;
+    use adaptif_gatotkaca_sqlite::contracts::*;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 
     fn refuse_release(ctx: AuthContext<'_>) -> Authorization {

@@ -6,6 +6,14 @@
 - `adaptif-gatotkaca-utils` 0.20.0, which removed its `crossbeam-utils` dependency and root `crossbeam_utils` re-export. `crossbeam-utils` is no longer a dependency of this crate, and the `crossbeam_utils` re-export is gone. Use `adaptif_gatotkaca_sqlite::Backoff` (re-exported from `adaptif-gatotkaca-utils`, in its helper module) instead of `adaptif_gatotkaca_sqlite::crossbeam_utils::Backoff`.
 - `compact_str` and `smallvec` are no longer dependencies, and the `smallvec` and `counter::CompactString` re-exports are gone. `GkCompactStr` is now an alias of `String`. `GkSqliteValue::Blob` holds a `Vec<u8>`, `GkSqliteParams` its values in a `Vec<GkSqliteValue>` (the tuple field is public), `GkSqliteRowRecord::values` is a `Vec<GkSqliteValue>`, and `GkSqlText::Owned` holds a `String`. `GkSqliteMsg` is 96 bytes (was 248).
 
+- Every function and method of the public API is a method of a trait in the new `contracts` module. Add `use adaptif_gatotkaca_sqlite::contracts::*;` where you call them: names and arguments are the same. What differs beyond the import:
+  - Free functions became methods: `gk_params_from_iter(iter)` is `iter.into_gk_params()`, `queue::writer_queue(&config)` is `config.writer_queue()`, `reply::reply_channel()` is `GkReplySender::channel()`, `query_row(&conn, ..)` and `query_map(&conn, ..)` are `GkSqliteReader::query_row(&conn, ..)` and `::query_map`, and those of `router` are methods of `str` (`sql.is_readonly_statement(&conn)`, `sql.is_explicit_transaction_sql()`, ...).
+  - `GkParam`, `GkParams`, `GkDbAsyncRead` and `GkOptionalExtension` moved to `contracts`; their paths at the crate's root still work.
+  - Methods that were `const fn` (`GkSqlitePragmas::with_*`, `GkMemoryBudget::new`, the errors' `code` and `message`, the pragma keywords' `as_str`) can no longer be called in a constant: a trait cannot have them. Build those values with their public fields.
+  - `GkReadPool::with_pool` takes an executor that is `'static`, which reading through it needed already.
+  - `queue::sweep_thread_senders` and `setup::GkConnectionSetup` are no longer public: only the crate had a use for them.
+- `GkReplyError` has `code()`, as the other errors do.
+
 ### Changed
 - The sources are in `src/`, in a folder for each part. Every public path is the same (`adaptif_gatotkaca_sqlite::writer`, `::config`, ...). The target of a log record is the module's real path, which now has the folder in it (`adaptif_gatotkaca_sqlite::writing::writer`): filter by the crate's name, not by a module's.
 

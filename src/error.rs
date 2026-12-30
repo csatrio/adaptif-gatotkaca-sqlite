@@ -2,6 +2,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::*;
 use crate::counter::GkCompactStr;
 use crate::helpers::constants;
 use crate::helpers::text::write_all;
@@ -174,12 +175,6 @@ pub enum GkSqliteErrorEnum {
 
 pub type GkSqliteError = GkSqliteErrorEnum;
 
-/// `optional()` on a result of this crate, as rusqlite's `OptionalExtension` gives on one of its own: no row becomes
-/// `Ok(None)`.
-pub trait GkOptionalExtension<T> {
-    fn optional(self) -> Result<Option<T>, GkSqliteErrorEnum>;
-}
-
 impl<T> GkOptionalExtension<T> for Result<T, GkSqliteErrorEnum> {
     fn optional(self) -> Result<Option<T>, GkSqliteErrorEnum> {
         match self {
@@ -198,34 +193,42 @@ pub struct GkPanicError(u8);
 impl GkPanicError {
     /// A `transaction` closure panicked. Its writes were rolled back.
     pub const TRANSACTION_BODY: Self = Self(1);
+
     /// The `on_connection_open` hook panicked. The connection was closed.
     pub const CONNECTION_HOOK: Self = Self(2);
+
     /// A `GkSqliteFuture` was polled after it had completed.
     pub const FUTURE_POLLED_AGAIN: Self = Self(3);
+
     /// The calling thread is exiting and its thread-local readers are gone.
     pub const THREAD_EXITING: Self = Self(4);
+
     /// The writer thread panicked before it opened the database.
     pub const WRITER_START: Self = Self(5);
+
     /// A registration made with `apply_to_connections` (or a function, collation or hook registered at run time)
     /// panicked while a reader applied it.
     pub const REGISTRATION: Self = Self(6);
+
     /// A read run through a `GkDbAsyncRead` panicked on the thread that ran it.
     pub const POOLED_READ: Self = Self(7);
+
     /// A closure run on a connection (`writer_connection`, `apply_to_connections` and the methods built on them)
     /// panicked. It runs in no transaction of the crate's: what it had written may remain.
     pub const CONNECTION_CLOSURE: Self = Self(8);
+
     /// Something on the writer thread panicked that was none of the above. The writer caught it and goes on; the call
     /// it was running is lost, and a transaction open on the writer was rolled back.
     pub const WRITER: Self = Self(9);
+}
 
-    /// The numeric code.
+impl GkErrorCode for GkPanicError {
     #[inline(always)]
-    pub const fn code(self) -> u8 {
+    fn code(self) -> u8 {
         self.0
     }
 
-    /// A short description.
-    pub const fn message(self) -> &'static str {
+    fn message(self) -> &'static str {
         // BRANCH: one arm per named constant
         match self.0 {
             1 => "a transaction closure panicked",

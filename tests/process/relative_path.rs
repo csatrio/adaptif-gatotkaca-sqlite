@@ -1,6 +1,7 @@
 //! A database opened by a relative path stays that file when the process changes its directory. Alone in its test
 //! binary: it changes the directory of the whole process.
 
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb, rusqlite};
 use std::thread;
 

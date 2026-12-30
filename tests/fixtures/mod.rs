@@ -10,6 +10,7 @@
 // Import Definition
 // ============================================================================
 
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{GkArc, GkSqliteConfig, GkSqliteDb};
 use std::{
     future::Future,

@@ -4,6 +4,7 @@
 //! RUSQLITE_PARITY.md, which these tests keep true.
 
 use crate::fixtures::block_on;
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{GkArc, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, rusqlite};
 use rusqlite::Connection;
 use std::{
@@ -559,6 +560,7 @@ fn a_write_committed_before_a_hooks_error_is_not_run_again() {
 /// What the guards do once their transaction is gone (lost to the idle limit, ended in SQL, rolled back by SQLite),
 /// `execute` of a query, and a blob read after the schema changed.
 mod guards_and_parity {
+    use adaptif_gatotkaca_sqlite::contracts::*;
     use adaptif_gatotkaca_sqlite::{
         GkArc, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, rusqlite,
     };

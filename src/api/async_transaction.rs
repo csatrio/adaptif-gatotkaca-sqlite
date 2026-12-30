@@ -18,6 +18,7 @@
 // ============================================================================
 
 use crate::async_api::statement_args;
+use crate::contracts::*;
 use crate::error;
 use crate::helpers::constants;
 use crate::{
@@ -146,8 +147,7 @@ impl GkAsyncSession {
 /// when the method is called, and dropping the future does not take it back.
 macro_rules! async_statements {
     () => {
-        /// Runs a statement in the transaction, as rusqlite's `execute`.
-        pub fn execute(
+        fn execute(
             &mut self,
             sql: impl Into<GkSqlText>,
             params: impl GkParams,
@@ -159,8 +159,7 @@ macro_rules! async_statements {
             })
         }
 
-        /// Runs a batch of statements in the transaction, as rusqlite's `execute_batch`.
-        pub fn execute_batch(
+        fn execute_batch(
             &mut self,
             sql: impl Into<GkSqlText>,
         ) -> GkSqliteFuture<GkSqliteWriteOutcome> {
@@ -168,8 +167,7 @@ macro_rules! async_statements {
                 .execute(GkSqliteWriteCommand::ExecuteBatch { sql: sql.into() })
         }
 
-        /// Runs an `INSERT` of one row in the transaction, and gives its rowid.
-        pub fn execute_insert(
+        fn execute_insert(
             &mut self,
             sql: impl Into<GkSqlText>,
             params: impl GkParams,
@@ -177,8 +175,7 @@ macro_rules! async_statements {
             GkSqliteFuture::from_outcome(self.execute(sql, params), inserted_rowid)
         }
 
-        /// Every row of a query as values, inside the transaction.
-        pub fn query_records(
+        fn query_records(
             &mut self,
             sql: impl Into<GkSqlText>,
             params: impl GkParams,
@@ -190,9 +187,7 @@ macro_rules! async_statements {
             })
         }
 
-        /// The first row of a query, inside the transaction, as rusqlite's `query_row`. `f` runs when the rows are
-        /// back, in the task that polls the future.
-        pub fn query_row<T, F>(
+        fn query_row<T, F>(
             &mut self,
             sql: impl Into<GkSqlText>,
             params: impl GkParams,
@@ -209,9 +204,7 @@ macro_rules! async_statements {
             }
         }
 
-        /// Every row of a query, inside the transaction, as rusqlite's `query_map` collected. `f` runs when the rows
-        /// are back, in the task that polls the future.
-        pub fn query_map<T, F>(
+        fn query_map<T, F>(
             &mut self,
             sql: impl Into<GkSqlText>,
             params: impl GkParams,
@@ -227,14 +220,21 @@ macro_rules! async_statements {
                 out: PhantomData,
             }
         }
+    };
+}
 
-        /// The session the guard runs in.
-        pub fn session_id(&self) -> u64 {
+macro_rules! async_guard {
+    () => {
+        type Savepoint<'guard>
+            = GkAsyncSavepoint<'guard>
+        where
+            Self: 'guard;
+
+        fn session_id(&self) -> u64 {
             self.session_ref().id
         }
 
-        /// A savepoint inside this, as rusqlite's `savepoint`. The guard is borrowed until the savepoint ends.
-        pub fn savepoint(
+        fn savepoint(
             &mut self,
         ) -> impl Future<Output = Result<GkAsyncSavepoint<'_>, GkSqliteErrorEnum>> + Send + '_ {
             let depth = self.depth + 1;
@@ -246,8 +246,7 @@ macro_rules! async_statements {
             GkAsyncSavepoint::open(self.session(), name, depth)
         }
 
-        /// A savepoint of the given name inside this, as rusqlite's `savepoint_with_name`.
-        pub fn savepoint_with_name(
+        fn savepoint_with_name(
             &mut self,
             name: &str,
         ) -> impl Future<Output = Result<GkAsyncSavepoint<'_>, GkSqliteErrorEnum>> + Send + '_ {
@@ -282,22 +281,26 @@ impl GkAsyncTransaction {
     fn session_ref(&self) -> &GkAsyncSession {
         &self.session
     }
+}
 
-    /// Commits the transaction, as rusqlite's `commit`. The commit is sent now, and happens even if the future is
-    /// dropped.
-    pub fn commit(mut self) -> GkSqliteFuture<GkSqliteWriteOutcome> {
+impl GkAsyncTransactionGuard for GkAsyncTransaction {
+    fn commit(mut self) -> GkSqliteFuture<GkSqliteWriteOutcome> {
         self.done = true;
         self.session.end(true)
     }
 
-    /// Rolls the transaction back, as rusqlite's `rollback`. The rollback is sent now, and happens even if the future
-    /// is dropped.
-    pub fn rollback(mut self) -> GkSqliteFuture<()> {
+    fn rollback(mut self) -> GkSqliteFuture<()> {
         self.done = true;
         GkSqliteFuture::from_outcome(self.session.end(false), |_| Ok(()))
     }
+}
 
+impl GkAsyncStatements for GkAsyncTransaction {
     async_statements!();
+}
+
+impl GkAsyncGuard for GkAsyncTransaction {
+    async_guard!();
 }
 
 impl std::fmt::Debug for GkAsyncTransaction {
@@ -378,23 +381,28 @@ impl<'a> GkAsyncSavepoint<'a> {
     fn session_ref(&self) -> &GkAsyncSession {
         self.session
     }
+}
 
+impl<'a> GkAsyncStatements for GkAsyncSavepoint<'a> {
     async_statements!();
+}
 
-    /// The savepoint's name.
-    pub fn name(&self) -> &str {
+impl<'a> GkAsyncGuard for GkAsyncSavepoint<'a> {
+    async_guard!();
+}
+
+impl<'a> GkAsyncSavepointGuard for GkAsyncSavepoint<'a> {
+    fn name(&self) -> &str {
         &self.name
     }
 
-    /// Keeps what was done since the savepoint and releases it, as rusqlite's `commit`.
-    pub fn commit(mut self) -> GkSqliteFuture<()> {
+    fn commit(mut self) -> GkSqliteFuture<()> {
         self.done = true;
         let name = self.name.clone();
         self.session.guard_release(name)
     }
 
-    /// Undoes what was done since the savepoint, which stays open, as rusqlite's `rollback`.
-    pub fn rollback(&mut self) -> GkSqliteFuture<()> {
+    fn rollback(&mut self) -> GkSqliteFuture<()> {
         let name = self.name.clone();
         self.session.savepoint(GkSavepointAction::RollbackTo(name))
     }
@@ -622,29 +630,6 @@ const NOT_IN_A_GKARC: GkSqliteErrorEnum =
     GkSqliteErrorEnum::InvalidInput(error::TRANSACTION_NOT_IN_A_GKARC);
 
 impl GkSqliteDb {
-    /// Begins a transaction for async code, `DEFERRED` as [`unchecked_transaction`](Self::unchecked_transaction), which
-    /// takes the write lock at once all the same:
-    /// a future of a [`GkAsyncTransaction`], which may be held across `.await` and moved between threads.
-    ///
-    /// It waits, without blocking, for a transaction another caller holds, up to `busy_timeout`. It belongs to no
-    /// thread: a `BEGIN` the calling thread sent through `execute` does not stop it, and it waits for that one too.
-    pub fn transaction_async(&self) -> GkBeginFuture {
-        self.transaction_async_with_behavior(TransactionBehavior::Deferred)
-    }
-
-    /// [`transaction_async`](Self::transaction_async), starting with the `BEGIN` of `behavior`.
-    pub fn transaction_async_with_behavior(&self, behavior: TransactionBehavior) -> GkBeginFuture {
-        let db = self.counted();
-        GkBeginFuture {
-            // BRANCH: taken out of its `GkArc`: the guard could not hold the database open
-            state: match db {
-                Some(_) => GkBeginState::Unsent(behavior),
-                None => GkBeginState::Failed(Some(NOT_IN_A_GKARC)),
-            },
-            db,
-        }
-    }
-
     /// Sends the `BEGIN` of an async transaction, with the ticket that settles it if its future is dropped first.
     fn send_begin(&self, behavior: TransactionBehavior) -> GkBeginState {
         let ticket = GkBeginTicket::new();
@@ -659,6 +644,27 @@ impl GkSqliteDb {
         match sent {
             Ok(answer) => GkBeginState::Sent(answer, ticket),
             Err(e) => GkBeginState::Failed(Some(e)),
+        }
+    }
+}
+
+impl GkAsyncTransactions for GkSqliteDb {
+    type AsyncTransaction = GkAsyncTransaction;
+    type Begin = GkBeginFuture;
+
+    fn transaction_async(&self) -> GkBeginFuture {
+        self.transaction_async_with_behavior(TransactionBehavior::Deferred)
+    }
+
+    fn transaction_async_with_behavior(&self, behavior: TransactionBehavior) -> GkBeginFuture {
+        let db = self.counted();
+        GkBeginFuture {
+            // BRANCH: taken out of its `GkArc`: the guard could not hold the database open
+            state: match db {
+                Some(_) => GkBeginState::Unsent(behavior),
+                None => GkBeginState::Failed(Some(NOT_IN_A_GKARC)),
+            },
+            db,
         }
     }
 }

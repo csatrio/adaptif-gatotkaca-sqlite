@@ -7,9 +7,10 @@
 // Import Definition
 // ============================================================================
 
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
     GkArc, GkMemoryBudget, GkPanicError, GkParam, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
-    GkSqliteValue, GkToSql, gk_named_params, gk_params, gk_params_from_iter, rusqlite,
+    GkSqliteValue, GkToSql, gk_named_params, gk_params, rusqlite,
 };
 use rusqlite::types::{Assign, Null, ToSql, Value, ValueRef};
 use rusqlite::{DropBehavior, TransactionBehavior};
@@ -70,7 +71,7 @@ fn any_to_sql_value_binds_in_every_parameter_form() {
     .unwrap();
     db.execute(
         "INSERT INTO t (id, name) VALUES (?1, ?2)",
-        gk_params_from_iter([7.to_string(), "g".into()]),
+        [7.to_string(), "g".into()].into_gk_params(),
     )
     .unwrap();
     let ids: &[i64] = &[1, 7];
@@ -651,6 +652,7 @@ fn a_registration_that_uses_a_replaced_one_still_reaches_a_new_reader() {
 #[test]
 fn a_keyed_setting_changed_often_is_applied_once_by_a_new_reader() {
     use adaptif_gatotkaca_sqlite::GkConnectionRole;
+    use adaptif_gatotkaca_sqlite::contracts::*;
     use std::sync::atomic::{AtomicU32, Ordering};
     static APPLIED: AtomicU32 = AtomicU32::new(0);
     let (_dir, db) = open();
@@ -712,6 +714,7 @@ fn a_closure_that_changes_nothing_reports_no_changes() {
 #[test]
 fn a_crate_only_command_sent_by_hand_is_refused() {
     use adaptif_gatotkaca_sqlite::GkSqliteMsg;
+    use adaptif_gatotkaca_sqlite::contracts::*;
     let (_dir, db) = open();
     db.execute("INSERT INTO t (id, name) VALUES (1, 'a')", ())
         .unwrap();
@@ -1232,6 +1235,7 @@ fn seed_three_megabytes(path: &str) {
 
 #[test]
 fn memory_is_sized_from_the_database_by_default() {
+    use adaptif_gatotkaca_sqlite::contracts::*;
     use adaptif_gatotkaca_sqlite::{GkJournalMode, GkMemorySizing, GkSqlitePragmas};
     // The rule: the file rounded up to a power of two of MB, a quarter of it of cache, at most 64 MB of cache.
     let mb = 1i64 << 20;

@@ -4,6 +4,7 @@
 
 use crate::SqliteFastU64Map;
 use crate::config::{GkConnectionOptions, GkMemoryBudget};
+use crate::contracts::*;
 use crate::counter::GkSqliteParams;
 use crate::error;
 use crate::error::{GkPanicError, GkSqliteErrorEnum};
@@ -617,21 +618,17 @@ impl GkSqliteReader {
 
         result
     }
+}
 
-    /// Closes this thread's reader of database `db_id`; the next read opens a new one.
-    ///
-    /// Does nothing from inside a read callback of that database, or while the thread is exiting (which closes it
-    /// anyway).
-    pub fn close_thread_reader(db_id: u64) {
+impl GkReaders for GkSqliteReader {
+    fn close_thread_reader(db_id: u64) {
         // This runs from `Drop`, so neither case may panic.
         if let Some(slot) = existing_slot(db_id) {
             slot.close_reader();
         }
     }
 
-    /// Closes every reader of this thread; the next read of each database opens a new one. A reader a read callback is
-    /// using stays open; does nothing while the thread is exiting.
-    pub fn clear_thread_readers() {
+    fn clear_thread_readers() {
         let slots: Vec<GkArc<GkThreadSlot>> = SLOTS
             .try_with(|cell| {
                 let Ok(map) = cell.try_borrow() else {
@@ -643,6 +640,34 @@ impl GkSqliteReader {
         for slot in slots {
             slot.close_reader();
         }
+    }
+
+    fn query_row<T, P, F>(
+        conn: &Connection,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<T, GkSqliteErrorEnum>
+    where
+        P: Params,
+        F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    {
+        let mut stmt = conn.prepare_cached(sql)?;
+        first_row(stmt.query(params)?, f)
+    }
+
+    fn query_map<T, P, F>(
+        conn: &Connection,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<Vec<T>, GkSqliteErrorEnum>
+    where
+        P: Params,
+        F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    {
+        let mut stmt = conn.prepare_cached(sql)?;
+        all_rows(stmt.query(params)?, f)
     }
 }
 
@@ -755,39 +780,7 @@ fn read_only_uri(path: &str) -> std::borrow::Cow<'_, str> {
 // Query Helpers
 // ============================================================================
 
-/// Executes a query expecting exactly one row.
-/// Invariant: `Rows` is dropped before return, which ends the statement.
-pub fn query_row<T, P, F>(
-    conn: &Connection,
-    sql: &str,
-    params: P,
-    f: F,
-) -> Result<T, GkSqliteErrorEnum>
-where
-    P: Params,
-    F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
-{
-    let mut stmt = conn.prepare_cached(sql)?;
-    first_row(stmt.query(params)?, f)
-}
-
-/// Executes a query mapping over all rows into a vector.
-/// Invariant: `Rows` iterator is guaranteed to be fully consumed and dropped before return.
-pub fn query_map<T, P, F>(
-    conn: &Connection,
-    sql: &str,
-    params: P,
-    f: F,
-) -> Result<Vec<T>, GkSqliteErrorEnum>
-where
-    P: Params,
-    F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
-{
-    let mut stmt = conn.prepare_cached(sql)?;
-    all_rows(stmt.query(params)?, f)
-}
-
-/// [`query_row`] with this crate's parameters, which may be named.
+/// [`GkReaders::query_row`] with this crate's parameters, which may be named.
 pub(crate) fn query_row_bound<T>(
     conn: &Connection,
     sql: &str,
@@ -799,7 +792,7 @@ pub(crate) fn query_row_bound<T>(
     first_row(stmt.query(bound)?, f)
 }
 
-/// [`query_map`] with this crate's parameters, which may be named.
+/// [`GkReaders::query_map`] with this crate's parameters, which may be named.
 pub(crate) fn query_map_bound<T>(
     conn: &Connection,
     sql: &str,

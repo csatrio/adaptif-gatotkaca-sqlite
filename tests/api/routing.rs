@@ -3,6 +3,7 @@
 // ============================================================================
 
 use crate::fixtures::block_on;
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqliteValue};
 use std::{
     sync::{

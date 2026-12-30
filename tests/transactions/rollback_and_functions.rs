@@ -5,6 +5,7 @@
 #![cfg(all(feature = "hooks", feature = "functions"))]
 
 use crate::fixtures::open_in;
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteErrorEnum, rusqlite};
 use rusqlite::functions::FunctionFlags;
 use std::{

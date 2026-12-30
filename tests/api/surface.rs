@@ -3,6 +3,7 @@
 // ============================================================================
 
 use adaptif_gatotkaca_sqlite::Backoff;
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
     FastU64Map, GkArc, GkBuildU64Hasher, GkCompactStr, GkCount, GkSavepointAction, GkSqliteConfig,
     GkSqliteDb, GkSqliteErrorEnum, GkSqliteMsg, GkSqliteParams, GkSqliteReader, GkSqliteRowRecord,
@@ -75,7 +76,7 @@ fn public_paths_used_by_the_python_glue_resolve() {
 
 #[test]
 fn the_parameter_and_optional_helpers_resolve() {
-    use adaptif_gatotkaca_sqlite::{GkOptionalExtension, gk_named_params, gk_params};
+    use adaptif_gatotkaca_sqlite::{gk_named_params, gk_params};
 
     assert!(gk_params![].unwrap().is_empty() && gk_named_params! {}.unwrap().is_empty());
     assert_eq!(gk_params![1, "two"].unwrap().len(), 2);
@@ -183,4 +184,175 @@ fn async_guards_and_pooled_reads_resolve_and_are_send() {
         std::task::Poll::Ready(Ok(7))
     ));
     let _ = GkSqliteErrorEnum::ReadNotRun;
+}
+
+/// Every contract by its name, on the type that keeps it: one renamed, removed or no longer kept stops this compiling.
+#[test]
+fn every_type_keeps_its_contracts() {
+    use adaptif_gatotkaca_sqlite::{
+        GkAsyncSavepoint, GkAsyncTransaction, GkCallerId, GkColumnNames, GkConnectionHook,
+        GkConnectionOptions, GkMemoryBudget, GkPanicError, GkReadPool, GkSavepoint, GkSqlString,
+        GkSqlText, GkSqliteCommitCounter, GkSqliteConfigBuilder, GkSqlitePragmas,
+        GkSqliteWriterHandle, GkThreadOptions, GkTransaction, GkTransactionBody, contracts,
+        pragma::{GkJournalMode, GkLockingMode, GkPragmaError, GkSynchronous, GkTempStore},
+        queue::{GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx},
+        reply::{GkReplyError, GkReplyReceiver, GkReplySender},
+    };
+
+    fn database<T>()
+    where
+        T: contracts::GkDatabase
+            + contracts::GkStatements
+            + contracts::GkDatabaseStatements
+            + contracts::GkTransactions
+            + contracts::GkSessions
+            + contracts::GkAsyncDatabase
+            + contracts::GkAsyncTransactions
+            + contracts::GkPooledReads
+            + contracts::GkConnectionAccess
+            + contracts::GkConnectionState
+            + contracts::GkConnectionSettings
+            + contracts::GkPragmaStatements
+            + contracts::GkWriterControl,
+    {
+    }
+    fn keyword<T: contracts::GkPragmaKeyword>() {}
+    fn code<T: contracts::GkErrorCode>() {}
+    fn params<T: contracts::GkParams>() {}
+    fn iterator<T: contracts::GkIntoParams>()
+    where
+        T::Item: contracts::GkParam,
+    {
+    }
+    database::<GkSqliteDb>();
+    fn guard<T: contracts::GkTransactionGuard>() {}
+    guard::<GkTransaction<'_>>();
+    fn savepoint<T: contracts::GkSavepointGuard>() {}
+    savepoint::<GkSavepoint<'_>>();
+    fn async_guard<T: contracts::GkAsyncTransactionGuard>() {}
+    async_guard::<GkAsyncTransaction>();
+    fn async_savepoint<T: contracts::GkAsyncSavepointGuard>() {}
+    async_savepoint::<GkAsyncSavepoint<'_>>();
+    fn pool<T: contracts::GkPooling>() {}
+    pool::<GkReadPool<GkStubExecutor>>();
+    fn configuration<T: contracts::GkConfiguration>() {}
+    configuration::<GkSqliteConfig>();
+    fn builder<T: contracts::GkConfigurationBuilder>() {}
+    builder::<GkSqliteConfigBuilder>();
+    fn budget<T: contracts::GkBudget>() {}
+    budget::<GkMemoryBudget>();
+    fn init<T: contracts::GkConnectionInit>() {}
+    init::<GkConnectionOptions>();
+    fn callback<T: contracts::GkConnectionCallback>() {}
+    callback::<GkConnectionHook>();
+    fn pragmas<T: contracts::GkPragmaSet>() {}
+    pragmas::<GkSqlitePragmas>();
+    keyword::<GkJournalMode>();
+    keyword::<GkSynchronous>();
+    keyword::<GkTempStore>();
+    keyword::<GkLockingMode>();
+    fn thread<T: contracts::GkThreadSettings>() {}
+    thread::<GkThreadOptions>();
+    fn handle<T: contracts::GkWriterHandle>() {}
+    handle::<GkSqliteWriterHandle>();
+    fn body<T: contracts::GkWriterBody>() {}
+    body::<GkTransactionBody>();
+    fn queue<T: contracts::GkQueueConfiguration>() {}
+    queue::<GkWriterQueueConfig>();
+    fn sender<T: contracts::GkQueueSender<u8>>() {}
+    sender::<GkWriterTx<u8>>();
+    fn receiver<T: contracts::GkQueueReceiver<u8>>() {}
+    receiver::<GkWriterRx<u8>>();
+    fn reply<T: contracts::GkReplySend<u8>>() {}
+    reply::<GkReplySender<u8>>();
+    fn answer<T: contracts::GkReplyReceive<u8>>() {}
+    answer::<GkReplyReceiver<u8>>();
+    fn counter<T: contracts::GkCommitCounter>() {}
+    counter::<GkSqliteCommitCounter>();
+    fn caller<T: contracts::GkCaller>() {}
+    caller::<GkCallerId>();
+    fn value<T: contracts::GkFromToSql>() {}
+    value::<GkSqliteValue>();
+    fn list<T: contracts::GkParamList>() {}
+    list::<GkSqliteParams>();
+    params::<GkSqliteParams>();
+    iterator::<Vec<i64>>();
+    fn columns<T: contracts::GkColumns>() {}
+    columns::<GkColumnNames>();
+    fn shared<T: contracts::GkSharedSql>() {}
+    shared::<GkSqlString>();
+    fn text<T: contracts::GkSqlSource>() {}
+    text::<GkSqlText>();
+    fn sql<T: contracts::GkSqlClassification + ?Sized>() {}
+    sql::<str>();
+    fn readers<T: contracts::GkReaders>() {}
+    readers::<GkSqliteReader>();
+    fn map<T: contracts::GkU64Map<u8>>() {}
+    map::<FastU64Map<u8>>();
+    fn optional<T: contracts::GkOptionalExtension<u8>>() {}
+    optional::<Result<u8, GkSqliteErrorEnum>>();
+    code::<GkPanicError>();
+    code::<GkPragmaError>();
+    code::<GkQueueError>();
+    code::<GkReplyError>();
+}
+
+/// Those behind a feature: a trait for each, there when the feature is.
+#[cfg(feature = "modern-full")]
+#[test]
+fn a_database_keeps_the_contracts_of_the_features() {
+    fn features<T>()
+    where
+        T: GkSqlFunctions
+            + GkWindowFunctions
+            + GkCollations
+            + GkLimits
+            + GkExtensions
+            + GkTracing
+            + GkHooks
+            + GkBackups
+            + GkBlobs
+            + GkSerialization,
+    {
+    }
+    features::<GkSqliteDb>();
+}
+
+/// Code that names only contracts runs on a database, a transaction and a savepoint, and nests them.
+#[test]
+fn code_over_the_contracts_runs_on_every_type_that_keeps_them() {
+    fn add(to: &impl GkStatements, x: i64) -> Result<i64, GkSqliteErrorEnum> {
+        to.execute_insert("INSERT INTO t (x) VALUES (?1)", (x,))
+    }
+    fn nested<D: GkTransactions + GkStatements>(db: &D) -> Result<i64, GkSqliteErrorEnum> {
+        add(db, 1)?;
+        let mut tx = db.unchecked_transaction()?;
+        add(&tx, 2)?;
+        let kept = tx.savepoint()?;
+        add(&kept, 3)?;
+        kept.commit()?;
+        let mut undone = tx.savepoint()?;
+        add(&undone, 4)?;
+        undone.rollback()?;
+        drop(undone);
+        tx.commit()?;
+        db.query_row("SELECT sum(x) FROM t", (), |r| r.get(0))
+    }
+    async fn asynchronous<D: GkAsyncTransactions>(db: &D) -> Result<(), GkSqliteErrorEnum> {
+        let mut tx = db.transaction_async().await?;
+        tx.execute("INSERT INTO t (x) VALUES (10)", ()).await?;
+        let mut undone = tx.savepoint().await?;
+        undone.execute("INSERT INTO t (x) VALUES (100)", ()).await?;
+        drop(undone);
+        tx.commit().await?;
+        Ok(())
+    }
+    let db = GkSqliteDb::open_in_memory().unwrap();
+    db.execute("CREATE TABLE t (x INTEGER)", ()).unwrap();
+    assert_eq!(nested(&*db).unwrap(), 6);
+    crate::fixtures::block_on(asynchronous(&*db)).unwrap();
+    let sum: i64 = db
+        .query_row("SELECT sum(x) FROM t", (), |r| r.get(0))
+        .unwrap();
+    assert_eq!(sum, 16);
 }

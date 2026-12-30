@@ -4,9 +4,10 @@
 
 use crate::fixtures::ints;
 use crate::fixtures::open_in;
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
     GkArc, GkCallerId, GkSqlText, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqliteMsg,
-    GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome, reply::reply_channel, rusqlite,
+    GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome, reply::GkReplySender, rusqlite,
 };
 use std::{
     cell::RefCell,
@@ -52,7 +53,7 @@ fn batches_in_one_commit(
         let replies: Vec<_> = batches
             .iter()
             .map(|sql| {
-                let (reply, answer) = reply_channel();
+                let (reply, answer) = GkReplySender::channel();
                 let cmd = GkSqliteWriteCommand::ExecuteBatch {
                     sql: GkSqlText::from_copy(sql),
                 };
@@ -240,7 +241,7 @@ fn a_transaction_sent_by_hand_from_a_thread_without_a_slot_is_refused_not_half_k
             let sender = db.writer_sender();
             let caller = GkCallerId::current();
             ["BEGIN", "INSERT INTO t VALUES (1)", "ROLLBACK"].map(|sql| {
-                let (reply, answer) = reply_channel();
+                let (reply, answer) = GkReplySender::channel();
                 let cmd = GkSqliteWriteCommand::Execute {
                     sql: GkSqlText::from_copy(sql),
                     params: GkSqliteParams::new(),

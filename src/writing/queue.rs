@@ -1,7 +1,8 @@
 //! Writer queue: the gatotkaca Treiber MPSC channel.
 //!
-//! [`writer_queue`] returns a cloneable, `Send + Sync` producing end (`GkArc<`[`GkWriterTx`]`>`) and a single
-//! receiving end ([`GkWriterRx`]). The message type is generic, and the send path is a direct call into the channel.
+//! [`writer_queue`](GkQueueConfiguration::writer_queue) returns a cloneable, `Send + Sync` producing end
+//! (`GkArc<`[`GkWriterTx`]`>`) and a single receiving end ([`GkWriterRx`]). The message type is generic, and the send
+//! path is a direct call into the channel.
 //!
 //! # Senders
 //!
@@ -56,6 +57,7 @@
 // ============================================================================
 
 use crate::SqliteFastU64Map;
+use crate::contracts::*;
 use crate::error;
 use crate::helpers::constants;
 use crate::helpers::text::{GkDecimal, write_all};
@@ -97,23 +99,27 @@ pub struct GkQueueError(u8);
 impl GkQueueError {
     /// The receiver is gone.
     pub const CLOSED: Self = Self(1);
+
     /// Every [`GkWriterTx`] is gone and nothing is left to receive.
     pub const DISCONNECTED: Self = Self(2);
+
     /// `recv_timeout` found nothing in time.
     pub const TIMEOUT: Self = Self(3);
+
     /// The channel's memory had no room.
     pub const OUT_OF_MEMORY: Self = Self(4);
+
     /// The configuration cannot be used (capacity 0, or rejected by the channel).
     pub const INVALID_CONFIG: Self = Self(5);
+}
 
-    /// The numeric code of the error.
+impl GkErrorCode for GkQueueError {
     #[inline(always)]
-    pub const fn code(self) -> u8 {
+    fn code(self) -> u8 {
         self.0
     }
 
-    /// A short description of the error.
-    pub const fn message(self) -> &'static str {
+    fn message(self) -> &'static str {
         // BRANCH: one arm per named constant
         match self.0 {
             1 => error::QUEUE_CLOSED,
@@ -184,11 +190,16 @@ impl Default for GkWriterQueueConfig {
     }
 }
 
-impl GkWriterQueueConfig {
-    /// Sets [`capacity`](Self::capacity).
-    pub fn with_capacity(mut self, capacity: usize) -> Self {
+impl GkQueueConfiguration for GkWriterQueueConfig {
+    fn with_capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity;
         self
+    }
+
+    fn writer_queue<T: Send + 'static>(
+        &self,
+    ) -> Result<(GkArc<GkWriterTx<T>>, GkWriterRx<T>), GkQueueError> {
+        writer_queue(self)
     }
 }
 
@@ -222,8 +233,8 @@ pub struct GkWriterTx<T: 'static> {
     closer: UnsafeCell<GkSender<Option<T>>>,
     channel: GkTreiberChannel<Option<T>>,
     shared: GkArc<GkQueueShared>,
-    /// [`send_end_marker`], picked where `T: Send` is known. Neither this struct nor its `GkIntrinsicRefCounted` may ask
-    /// for `T: Send`: the compiler then overflows on a message type that holds a handle to its own queue.
+    /// [`send_end_marker`], picked where `T: Send` is known. Neither this struct nor its `GkIntrinsicRefCounted` may
+    /// ask for `T: Send`: the compiler then overflows on a message type that holds a handle to its own queue.
     close: fn(&mut GkSender<Option<T>>),
     refs: GkCount,
     /// A thread is sending through `closer`.
@@ -423,7 +434,7 @@ fn sweep_closed(map: &mut SqliteFastU64Map<GkTlsSender>, dead: &mut Vec<GkTlsSen
 /// burst that is over. The database calls it on every read, so that a thread that reads but no longer writes gives
 /// that memory back too.
 #[inline]
-pub fn sweep_thread_senders() {
+pub(crate) fn sweep_thread_senders() {
     let mut dead: Vec<GkTlsSender> = Vec::new();
     let _ = SENDERS.try_with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut() {
@@ -551,11 +562,15 @@ fn sender_nodes(id: u64) -> Option<usize> {
 // ============================================================================
 
 impl<T: Send + 'static> GkWriterTx<T> {
-    /// Sends `value` without waiting for the receiver: this thread's share of the queue grows instead (see "Capacity" in
-    /// the module documentation). Gives the value back when the receiver is gone, or when the channel has no memory for
-    /// a new thread's sender. Only when the memory has no room for growth does it wait for a node to come home.
+    /// Whether the receiving end is gone: no message will be taken any more.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::Acquire)
+    }
+}
+
+impl<T: Send + 'static> GkQueueSender<T> for GkWriterTx<T> {
     #[inline]
-    pub fn send(&self, value: T) -> Result<(), T> {
+    fn send(&self, value: T) -> Result<(), T> {
         // Counted before it is pushed, so that the count never misses a message the consumer can already see.
         self.shared.queued.fetch_add(1, Ordering::AcqRel);
         // Uncounted unless it went: refused, or a panic (the memory full inside `gk_forbid_blocking`).
@@ -563,16 +578,12 @@ impl<T: Send + 'static> GkWriterTx<T> {
         send_treiber(self, value).map(|()| std::mem::forget(counted))
     }
 
-    /// Messages sent to this queue that its consumer has not yet [`taken`](GkWriterRx::taken). A message this thread
-    /// sent is counted from the moment `send` began.
     #[inline]
-    pub fn queued(&self) -> usize {
+    fn queued(&self) -> usize {
         self.shared.queued.load(Ordering::Acquire)
     }
 
-    /// Frees the calling thread's sender (and its slab) for this queue. Messages it already sent are still delivered.
-    /// Other threads keep theirs until they exit or sweep. Does nothing when the thread has none.
-    pub fn release_thread_sender(&self) {
+    fn release_thread_sender(&self) {
         let id = self.shared.id;
         let removed = SENDERS
             .try_with(|cell| cell.try_borrow_mut().ok()?.remove(&id))
@@ -582,13 +593,7 @@ impl<T: Send + 'static> GkWriterTx<T> {
         drop(removed);
     }
 
-    /// Whether the receiving end is gone: no message will be taken any more.
-    pub(crate) fn is_closed(&self) -> bool {
-        self.shared.closed.load(Ordering::Acquire)
-    }
-
-    /// The unique id of the queue.
-    pub fn queue_id(&self) -> u64 {
+    fn queue_id(&self) -> u64 {
         self.shared.id
     }
 }
@@ -613,17 +618,13 @@ pub struct GkWriterRx<T: Send + 'static> {
     ended: bool,
 }
 
-impl<T: Send + 'static> GkWriterRx<T> {
-    /// Tells the queue that the consumer has started on one message it received: [`GkWriterTx::queued`] counts it no
-    /// longer. A consumer that never calls this leaves the count high, which only ever says "busy".
+impl<T: Send + 'static> GkQueueReceiver<T> for GkWriterRx<T> {
     #[inline]
-    pub fn taken(&self) {
+    fn taken(&self) {
         self.shared.queued.fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// Waits for the next message. [`GkQueueError::DISCONNECTED`] once every [`GkWriterTx`] is dropped and the queue
-    /// is empty.
-    pub fn recv(&mut self) -> Result<T, GkQueueError> {
+    fn recv(&mut self) -> Result<T, GkQueueError> {
         // BRANCH: still open: sleep until a message or the end marker arrives
         if !self.ended {
             match self.receiver.recv()? {
@@ -634,8 +635,7 @@ impl<T: Send + 'static> GkWriterRx<T> {
         self.try_recv().ok_or(GkQueueError::DISCONNECTED)
     }
 
-    /// Like [`recv`](Self::recv) but gives up with [`GkQueueError::TIMEOUT`] after `timeout`.
-    pub fn recv_timeout(&mut self, timeout: Duration) -> Result<T, GkQueueError> {
+    fn recv_timeout(&mut self, timeout: Duration) -> Result<T, GkQueueError> {
         // BRANCH: still open: sleep until a message, the end marker or the deadline
         if !self.ended {
             match self.receiver.recv_timeout(timeout)? {
@@ -646,9 +646,8 @@ impl<T: Send + 'static> GkWriterRx<T> {
         self.try_recv().ok_or(GkQueueError::DISCONNECTED)
     }
 
-    /// The next message if one is ready.
     #[inline]
-    pub fn try_recv(&mut self) -> Option<T> {
+    fn try_recv(&mut self) -> Option<T> {
         loop {
             match self.receiver.try_recv()? {
                 Some(value) => return Some(value),
@@ -658,8 +657,7 @@ impl<T: Send + 'static> GkWriterRx<T> {
         }
     }
 
-    /// The unique id of the queue.
-    pub fn queue_id(&self) -> u64 {
+    fn queue_id(&self) -> u64 {
         self.shared.id
     }
 }
@@ -687,7 +685,7 @@ impl<T: Send + 'static> fmt::Debug for GkWriterRx<T> {
 
 /// Creates a writer queue. See the module documentation for the meaning of `capacity` and for where to create the
 /// receiver.
-pub fn writer_queue<T: Send + 'static>(
+pub(crate) fn writer_queue<T: Send + 'static>(
     config: &GkWriterQueueConfig,
 ) -> Result<(GkArc<GkWriterTx<T>>, GkWriterRx<T>), GkQueueError> {
     // BRANCH: a queue that holds nothing can never accept a message

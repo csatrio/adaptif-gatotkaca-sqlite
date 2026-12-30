@@ -10,6 +10,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::*;
 use crate::helpers::constants;
 use adaptif_gatotkaca_threadpool_interface::BlockingExecutor;
 use std::{fmt, future::Future};
@@ -17,39 +18,6 @@ use std::{fmt, future::Future};
 // ============================================================================
 // Trait Definition
 // ============================================================================
-
-/// Where reads go to run: a thread pool, an async runtime's blocking pool, or both.
-///
-/// `spawn_read` takes `read` when it is called, not when its future is first polled, and runs it once on some thread,
-/// or drops it. The future gives what `read` returned, or `None` if it was not run (the read's future then ends with
-/// [`GkSqliteErrorEnum::ReadNotRun`](crate::GkSqliteErrorEnum::ReadNotRun)). Dropping the future does not take the
-/// read back. `read` catches its own panics.
-///
-/// Each thread that runs reads gets a read connection of each database it reads, kept until the thread exits or the
-/// database drops: long-lived threads keep them warm.
-///
-/// [`GkReadPool`] implements it. Another pool is one method, as tokio's blocking threads:
-///
-/// ```ignore
-/// struct GkTokioReads;
-///
-/// impl GkDbAsyncRead for GkTokioReads {
-///     fn spawn_read<R: Send + 'static>(
-///         &self,
-///         read: impl FnOnce() -> R + Send + 'static,
-///     ) -> impl Future<Output = Option<R>> + Send + 'static {
-///         let task = tokio::task::spawn_blocking(read);
-///         async move { task.await.ok() }
-///     }
-/// }
-/// ```
-pub trait GkDbAsyncRead {
-    /// Takes the read, to run it once on a thread of its choosing.
-    fn spawn_read<R: Send + 'static>(
-        &self,
-        read: impl FnOnce() -> R + Send + 'static,
-    ) -> impl Future<Output = Option<R>> + Send + 'static;
-}
 
 impl<P: GkDbAsyncRead> GkDbAsyncRead for &P {
     fn spawn_read<R: Send + 'static>(
@@ -80,19 +48,14 @@ pub struct GkReadPool<E: BlockingExecutor> {
     pool: E,
 }
 
-impl<E: BlockingExecutor> GkReadPool<E> {
-    /// Reads on `pool`. Give a clone or a reference to keep the executor the application's. Reads it takes run even if
-    /// it is shut down while they are queued, when the executor keeps that promise of `spawn_mandatory`. Reads handed
-    /// to a shut-down executor that does not run them end with
-    /// [`GkSqliteErrorEnum::ReadNotRun`](crate::GkSqliteErrorEnum::ReadNotRun). How many threads read, and so how many
-    /// read connections each database gets, is the executor's own setting: threads that exit when idle close their
-    /// connections and open new ones when they come back.
-    pub fn with_pool(pool: E) -> Self {
+impl<E: BlockingExecutor + 'static> GkPooling for GkReadPool<E> {
+    type Executor = E;
+
+    fn with_pool(pool: E) -> Self {
         Self { pool }
     }
 
-    /// The executor the reads run on: to share it with other work, spawn on it, or ask whether it is shut down.
-    pub fn get_threadpool(&self) -> &E {
+    fn get_threadpool(&self) -> &E {
         &self.pool
     }
 }

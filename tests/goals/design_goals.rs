@@ -4,6 +4,7 @@
 //! 3. NO PANIC, IN ANY CASE, SHALL KILL THE LONE WRITER THREAD.
 
 use crate::fixtures::block_on;
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
     GkArc, GkJournalMode, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqlitePragmas,
     GkThreadOptions, rusqlite,

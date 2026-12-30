@@ -9,6 +9,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::*;
 use std::{
     collections::{HashMap, hash_map},
     hash::{BuildHasherDefault, Hasher},
@@ -57,6 +58,7 @@ pub type GkBuildU64Hasher = BuildHasherDefault<GkU64Hasher>;
 ///
 /// ```
 /// use adaptif_gatotkaca_sqlite::FastU64Map;
+/// use adaptif_gatotkaca_sqlite::contracts::*;
 ///
 /// let mut map = FastU64Map::with_capacity(16);
 /// map.insert(7, "seven");
@@ -76,25 +78,22 @@ impl<V> Default for FastU64Map<V> {
     }
 }
 
-impl<V> FastU64Map<V> {
-    /// An empty map.
+impl<V> GkU64Map<V> for FastU64Map<V> {
     #[inline(always)]
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self(HashMap::with_hasher(GkBuildU64Hasher::default()))
     }
 
-    /// An empty map with room for at least `capacity` entries.
     #[inline(always)]
-    pub fn with_capacity(capacity: usize) -> Self {
+    fn with_capacity(capacity: usize) -> Self {
         Self(HashMap::with_capacity_and_hasher(
             capacity,
             GkBuildU64Hasher::default(),
         ))
     }
 
-    /// The inner `HashMap`.
     #[inline(always)]
-    pub fn into_inner(self) -> HashMap<u64, V, GkBuildU64Hasher> {
+    fn into_inner(self) -> HashMap<u64, V, GkBuildU64Hasher> {
         self.0
     }
 }

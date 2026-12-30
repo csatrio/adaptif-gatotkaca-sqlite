@@ -12,7 +12,7 @@ format-file file:
     @scripts/format_hook.sh "{{ file }}"
 
 # Format check and lint. Writes nothing.
-check: check-rust check-shell
+check: check-contracts check-rust check-shell
 
 # Tests.
 test: test-rust
@@ -37,6 +37,11 @@ fmt-rust:
     cargo fmt --all
 
 each_feature := "--features=" + replace("backup blob collation functions hooks limits load_extension preupdate_hook serialize trace window", " ", " --features=")
+
+# What crosses the crate's boundary is a method of a trait in `src/contracts/`: no public function and no public trait
+# anywhere else (src/AGENTS.md, "Code rules").
+check-contracts:
+    ! grep -rnE '^\s*pub ((const|async|unsafe|extern "[^"]*") )*(fn|trait) ' src --include='*.rs' --exclude-dir=contracts
 
 # Clippy with no features, with every feature, and with each feature that gates code here on its own, which catches
 # a feature that needs another it does not turn on.

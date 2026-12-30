@@ -2,6 +2,7 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::*;
 use crate::error;
 use crate::helpers::constants;
 use crate::{
@@ -39,34 +40,44 @@ pub struct GkMemoryBudget {
 
 impl GkMemoryBudget {
     /// For a server with a large database: 256 MB of mmap, 64 MB of page cache (the defaults before sizing).
-    pub const LARGE: Self = Self::new(268_435_456, 64_000);
+    pub const LARGE: Self = Self {
+        mmap_size: 268_435_456,
+        cache_size_kib: 64_000,
+    };
+
     /// For a small system: no mmap, 2 MB of page cache (SQLite's own defaults, as plain rusqlite has them).
-    pub const SMALL: Self = Self::new(0, 2048);
+    pub const SMALL: Self = Self {
+        mmap_size: 0,
+        cache_size_kib: 2048,
+    };
+
     /// What a database with no file gets by default: 8 MB of mmap, 2 MB of page cache.
-    pub const IN_MEMORY: Self = Self::new(8 << 20, 2048);
+    pub const IN_MEMORY: Self = Self {
+        mmap_size: 8 << 20,
+        cache_size_kib: 2048,
+    };
+
     /// The default of the most page cache [`sized_for`](Self::sized_for) gives (`GkSqliteConfig::max_auto_cache_kib`):
     /// 64 MB. Beyond it the operating system's cache, which every connection shares, serves the pages better than a
     /// copy per connection.
     pub const MAX_SIZED_CACHE_KIB: i64 = 65_536;
 
-    pub const fn new(mmap_size: i64, cache_size_kib: i64) -> Self {
+    /// Sets it on `pragmas`, keeping the rest.
+    fn set_on(self, pragmas: &mut GkSqlitePragmas) {
+        pragmas.mmap_size = Some(self.mmap_size);
+        pragmas.cache_size_kib = Some(self.cache_size_kib);
+    }
+}
+
+impl GkBudget for GkMemoryBudget {
+    fn new(mmap_size: i64, cache_size_kib: i64) -> Self {
         Self {
             mmap_size,
             cache_size_kib,
         }
     }
 
-    /// The budget [`GkMemorySizing::Auto`] gives a database whose file is `file_len` bytes long, or that has no file
-    /// (`None`): [`IN_MEMORY`](Self::IN_MEMORY). So does an empty file (`Some(0)`), which a new database is, and a
-    /// file whose size cannot be read (a warning is logged). `open` counts the `-wal` file in the size.
-    ///
-    /// For a file, the memory map is the file's size rounded up to a power of two of whole MB (at least 1 MB): a 4 MB
-    /// database gets 4 MB, a 5 MB one 8 MB, so the whole file fits and no more is reserved. The page cache is a quarter
-    /// of the map, at most `max_cache_kib` (by default [`MAX_SIZED_CACHE_KIB`](Self::MAX_SIZED_CACHE_KIB), set with
-    /// [`GkSqliteConfigBuilder::max_auto_cache_kib`]; it also caps the cache of a database with no file). It is sized
-    /// once, when the database opens: one that grows much keeps what it had until it is opened again, or until
-    /// [`GkSqliteDb::set_memory`](crate::GkSqliteDb::set_memory). (SQLite caps the map at its own limit, about 2 GB.)
-    pub fn sized_for(file_len: Option<u64>, max_cache_kib: i64) -> Self {
+    fn sized_for(file_len: Option<u64>, max_cache_kib: i64) -> Self {
         const MB: u64 = 1 << 20;
         let max_cache_kib = max_cache_kib.max(1);
         // A new or empty file has nothing to size from yet: it gets what a database with no file gets, not a 1 MB map.
@@ -86,22 +97,14 @@ impl GkMemoryBudget {
         Self::new(mmap, cache_kib)
     }
 
-    /// The two pragmas that set it.
-    pub fn pragmas(self) -> GkSqlitePragmas {
+    fn pragmas(self) -> GkSqlitePragmas {
         GkSqlitePragmas::none()
             .with_mmap_size(self.mmap_size)
             .with_cache_size_kib(self.cache_size_kib)
     }
 
-    /// Checks the values: mmap at least 0, cache from 1 KiB to `i32::MAX` KiB.
-    pub fn validate(self) -> Result<(), GkSqliteErrorEnum> {
+    fn validate(self) -> Result<(), GkSqliteErrorEnum> {
         Ok(self.pragmas().validate()?)
-    }
-
-    /// Sets it on `pragmas`, keeping the rest.
-    fn set_on(self, pragmas: &mut GkSqlitePragmas) {
-        pragmas.mmap_size = Some(self.mmap_size);
-        pragmas.cache_size_kib = Some(self.cache_size_kib);
     }
 }
 
@@ -162,6 +165,20 @@ erased_closure!(
     pub struct GkConnectionHook: Fn(conn: &Connection, role: GkConnectionRole) -> rusqlite::Result<()>
 );
 
+// The holder's own methods, which are the crate's, under the names of the contract.
+impl GkConnectionCallback for GkConnectionHook {
+    fn new<F>(f: F) -> GkArc<Self>
+    where
+        F: Fn(&Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
+    {
+        Self::new(f)
+    }
+
+    fn call(&self, conn: &Connection, role: GkConnectionRole) -> rusqlite::Result<()> {
+        self.call(conn, role)
+    }
+}
+
 impl fmt::Debug for GkConnectionHook {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(constants::CONNECTION_HOOK_DEBUG)
@@ -202,9 +219,8 @@ pub struct GkConnectionOptions {
     pub role: GkConnectionRole,
 }
 
-impl GkConnectionOptions {
-    /// Runs the post-open initialisation shared by writer and reader connections.
-    pub fn initialise(&self, conn: &Connection) -> Result<(), GkSqliteErrorEnum> {
+impl GkConnectionInit for GkConnectionOptions {
+    fn initialise(&self, conn: &Connection) -> Result<(), GkSqliteErrorEnum> {
         check_busy_timeout(self.busy_timeout)?;
         // First, so that a pragma which needs a lock waits as long as every later statement does.
         conn.busy_timeout(self.busy_timeout)?;
@@ -242,6 +258,7 @@ impl GkSpinOptions {
         writer: true,
         callers: true,
     };
+
     /// Neither does: every wait sleeps at once, for the least CPU use.
     pub const OFF: Self = Self {
         writer: false,
@@ -339,32 +356,47 @@ impl Default for GkSqliteConfig {
 const MIN_WRITER_STACK: usize = 128 * 1024;
 
 impl GkSqliteConfig {
-    /// Starts a builder from the defaults.
-    pub fn builder() -> GkSqliteConfigBuilder {
+    pub(crate) fn writer_options(&self) -> GkConnectionOptions {
+        GkConnectionOptions {
+            role: GkConnectionRole::Writer,
+            busy_timeout: self.busy_timeout,
+            pragmas: self.writer_pragmas.clone(),
+            hook: self.on_connection_open.clone(),
+        }
+    }
+
+    pub(crate) fn reader_options(&self) -> GkConnectionOptions {
+        GkConnectionOptions {
+            role: GkConnectionRole::Reader,
+            busy_timeout: self.busy_timeout,
+            pragmas: self.reader_pragmas.clone(),
+            hook: self.on_connection_open.clone(),
+        }
+    }
+}
+
+impl GkConfiguration for GkSqliteConfig {
+    fn builder() -> GkSqliteConfigBuilder {
         GkSqliteConfigBuilder {
             config: Self::default(),
         }
     }
 
-    /// Favours write throughput: bigger writer cache, in-memory temp store, rarer checkpoints.
-    pub fn throughput() -> Self {
+    fn throughput() -> Self {
         Self {
             writer_pragmas: GkSqlitePragmas::writer_throughput(),
             ..Self::default()
         }
     }
 
-    /// Favours durability: `synchronous=FULL` on the writer.
-    pub fn durable() -> Self {
+    fn durable() -> Self {
         Self {
             writer_pragmas: GkSqlitePragmas::writer_durable(),
             ..Self::default()
         }
     }
 
-    /// Favours a small footprint: no mmap and a 2 MB page cache on every connection, the writer's included
-    /// ([`GkMemoryBudget::SMALL`]).
-    pub fn low_memory() -> Self {
+    fn low_memory() -> Self {
         Self {
             reader_memory: GkMemorySizing::Fixed(GkMemoryBudget::SMALL),
             writer_memory: GkMemorySizing::Fixed(GkMemoryBudget::SMALL),
@@ -372,8 +404,7 @@ impl GkSqliteConfig {
         }
     }
 
-    /// Checks the pieces that can be wrong before any thread or file is touched.
-    pub fn validate(&self) -> Result<(), GkSqliteErrorEnum> {
+    fn validate(&self) -> Result<(), GkSqliteErrorEnum> {
         // BRANCH: zero queue size cannot hold a message
         if self.writer_queue_size == 0 {
             return Err(GkSqliteErrorEnum::InvalidInput(error::WRITER_QUEUE_EMPTY));
@@ -423,24 +454,6 @@ impl GkSqliteConfig {
         }
         Ok(())
     }
-
-    pub(crate) fn writer_options(&self) -> GkConnectionOptions {
-        GkConnectionOptions {
-            role: GkConnectionRole::Writer,
-            busy_timeout: self.busy_timeout,
-            pragmas: self.writer_pragmas.clone(),
-            hook: self.on_connection_open.clone(),
-        }
-    }
-
-    pub(crate) fn reader_options(&self) -> GkConnectionOptions {
-        GkConnectionOptions {
-            role: GkConnectionRole::Reader,
-            busy_timeout: self.busy_timeout,
-            pragmas: self.reader_pragmas.clone(),
-            hook: self.on_connection_open.clone(),
-        }
-    }
 }
 
 // ============================================================================
@@ -453,82 +466,72 @@ pub struct GkSqliteConfigBuilder {
     config: GkSqliteConfig,
 }
 
-impl GkSqliteConfigBuilder {
-    pub fn from_config(config: GkSqliteConfig) -> Self {
+impl GkConfigurationBuilder for GkSqliteConfigBuilder {
+    fn from_config(config: GkSqliteConfig) -> Self {
         Self { config }
     }
 
-    /// Whether `table_exists` and `column_exists` leave out what others have not committed. See
-    /// [`GkSqliteConfig::committed_schema_only`].
-    pub fn committed_schema_only(mut self, v: bool) -> Self {
+    fn committed_schema_only(mut self, v: bool) -> Self {
         self.config.committed_schema_only = v;
         self
     }
 
-    pub fn busy_timeout(mut self, v: Duration) -> Self {
+    fn busy_timeout(mut self, v: Duration) -> Self {
         self.config.busy_timeout = v;
         self
     }
 
-    pub fn idle_transaction_timeout(mut self, v: Duration) -> Self {
+    fn idle_transaction_timeout(mut self, v: Duration) -> Self {
         self.config.idle_transaction_timeout = Some(v);
         self
     }
 
-    pub fn writer_queue_size(mut self, v: usize) -> Self {
+    fn writer_queue_size(mut self, v: usize) -> Self {
         self.config.writer_queue_size = v;
         self
     }
 
-    pub fn autocommit_mode(mut self, v: bool) -> Self {
+    fn autocommit_mode(mut self, v: bool) -> Self {
         self.config.autocommit_mode = v;
         self
     }
 
-    /// Whether the writes of different callers may share one transaction: see [`GkSqliteConfig::autobatch`].
-    pub fn autobatch(mut self, v: bool) -> Self {
+    fn autobatch(mut self, v: bool) -> Self {
         self.config.autobatch = v;
         self
     }
 
-    pub fn writer_pragmas(mut self, v: GkSqlitePragmas) -> Self {
+    fn writer_pragmas(mut self, v: GkSqlitePragmas) -> Self {
         self.config.writer_pragmas = v;
         self
     }
 
-    pub fn reader_pragmas(mut self, v: GkSqlitePragmas) -> Self {
+    fn reader_pragmas(mut self, v: GkSqlitePragmas) -> Self {
         self.config.reader_pragmas = v;
         self
     }
 
-    /// The memory map and page cache of every connection, the writer's and each reader's: [`GkMemorySizing::Auto`]
-    /// (the default: sized from the database) or a [`GkMemoryBudget`], which goes over the pragmas' values.
-    pub fn memory(self, sizing: impl Into<GkMemorySizing>) -> Self {
+    fn memory(self, sizing: impl Into<GkMemorySizing>) -> Self {
         let sizing = sizing.into();
         self.writer_memory(sizing).reader_memory(sizing)
     }
 
-    /// The memory map and page cache of each reader: [`GkMemorySizing::Auto`] (the default) or a
-    /// [`GkMemoryBudget`].
-    pub fn reader_memory(mut self, sizing: impl Into<GkMemorySizing>) -> Self {
+    fn reader_memory(mut self, sizing: impl Into<GkMemorySizing>) -> Self {
         self.config.reader_memory = sizing.into();
         self
     }
 
-    /// The memory map and page cache of the writer: [`GkMemorySizing::Auto`] (the default) or a [`GkMemoryBudget`].
-    pub fn writer_memory(mut self, sizing: impl Into<GkMemorySizing>) -> Self {
+    fn writer_memory(mut self, sizing: impl Into<GkMemorySizing>) -> Self {
         self.config.writer_memory = sizing.into();
         self
     }
 
-    /// The most page cache, in KiB, [`GkMemorySizing::Auto`] gives one connection (default 65 536, 64 MB). Lower it
-    /// for a small system with a large database; `i32::MAX` takes the cap away.
-    pub fn max_auto_cache_kib(mut self, kib: i64) -> Self {
+    fn max_auto_cache_kib(mut self, kib: i64) -> Self {
         self.config.max_auto_cache_kib = kib;
         self
     }
 
-    pub fn on_connection_open<F>(mut self, f: F) -> Self
+    fn on_connection_open<F>(mut self, f: F) -> Self
     where
         F: Fn(&Connection, GkConnectionRole) -> rusqlite::Result<()> + Send + Sync + 'static,
     {
@@ -536,30 +539,27 @@ impl GkSqliteConfigBuilder {
         self
     }
 
-    pub fn writer_thread(mut self, v: GkThreadOptions) -> Self {
+    fn writer_thread(mut self, v: GkThreadOptions) -> Self {
         self.config.writer_thread = v;
         self
     }
 
-    /// Whether the writer thread and blocked callers wait awake before they sleep. See [`GkSqliteConfig::spin`].
-    pub fn spin(mut self, v: GkSpinOptions) -> Self {
+    fn spin(mut self, v: GkSpinOptions) -> Self {
         self.config.spin = v;
         self
     }
 
-    /// Whether the writer thread waits awake for the next write before it sleeps.
-    pub fn writer_spin(mut self, v: bool) -> Self {
+    fn writer_spin(mut self, v: bool) -> Self {
         self.config.spin.writer = v;
         self
     }
 
-    /// Whether a blocked caller waits awake for its reply before it sleeps.
-    pub fn caller_spin(mut self, v: bool) -> Self {
+    fn caller_spin(mut self, v: bool) -> Self {
         self.config.spin.callers = v;
         self
     }
 
-    pub fn build(self) -> Result<GkSqliteConfig, GkSqliteErrorEnum> {
+    fn build(self) -> Result<GkSqliteConfig, GkSqliteErrorEnum> {
         self.config.validate()?;
         Ok(self.config)
     }

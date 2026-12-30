@@ -2,9 +2,10 @@
 //! connection of its own, and no transaction is held for a thread that cannot end it.
 
 use crate::fixtures::open;
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
     GkArc, GkCallerId, GkPanicError, GkSqlText, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
-    GkSqliteMsg, GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome, reply::reply_channel,
+    GkSqliteMsg, GkSqliteParams, GkSqliteWriteCommand, GkSqliteWriteOutcome, reply::GkReplySender,
     rusqlite,
 };
 use rusqlite::Connection;
@@ -49,7 +50,7 @@ fn in_one_batch(
         let replies: Vec<_> = statements
             .iter()
             .map(|sql| {
-                let (reply, answer) = reply_channel();
+                let (reply, answer) = GkReplySender::channel();
                 let cmd = GkSqliteWriteCommand::Execute {
                     sql: GkSqlText::from_copy(sql),
                     params: GkSqliteParams::new(),

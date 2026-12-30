@@ -3,6 +3,7 @@
 // ============================================================================
 
 pub type GkCompactStr = String;
+use crate::contracts::*;
 use crate::error;
 use crate::helpers::constants;
 use crate::refcount::intrusive_refcount;
@@ -197,12 +198,8 @@ fn read_back(scratch: &Connection, value: &impl ToSql) -> rusqlite::Result<GkSql
     Ok(GkSqliteValue::column_result(row.get_ref(0)?)?)
 }
 
-impl GkSqliteValue {
-    /// A parameter from anything rusqlite can bind, such as the types its `chrono`, `uuid` or `serde_json` features
-    /// add, or a type of your own. The value is bound to an in-memory connection of the calling thread and read back,
-    /// which costs a statement: a type with a [`GkParam`] implementation converts without it. A pointer
-    /// (rusqlite's `pointer` and `array` features) is an error.
-    pub fn from_to_sql(value: &impl ToSql) -> rusqlite::Result<Self> {
+impl GkFromToSql for GkSqliteValue {
+    fn from_to_sql(value: &impl ToSql) -> rusqlite::Result<Self> {
         // Taken, not borrowed: a `to_sql` that comes back here gets a connection of its own. `try_with` fails only
         // while the thread is exiting.
         let scratch = match SCRATCH.try_with(Cell::take) {
@@ -241,37 +238,6 @@ impl std::ops::DerefMut for GkSqliteParams {
 }
 
 impl GkSqliteParams {
-    #[inline(always)]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Parameters bound by name. A name carries its prefix, as in the SQL: `":id"`, `"@id"` or `"$id"`. A parameter
-    /// of the statement that is not named here is bound to `NULL`; a name the statement lacks is an error.
-    pub fn named<N: Into<GkCompactStr>>(
-        pairs: impl IntoIterator<Item = (N, GkSqliteValue)>,
-    ) -> Self {
-        let mut values = Vec::new();
-        let mut names = Vec::new();
-        for (name, value) in pairs {
-            values.push(value);
-            names.push(name.into());
-        }
-        Self(values, names.into_boxed_slice())
-    }
-
-    /// Adds a positional value. Named parameters are built all at once with [`named`](Self::named): a value added to
-    /// them has no name, and binding them then fails.
-    #[inline(always)]
-    pub fn push(&mut self, val: impl Into<GkSqliteValue>) {
-        self.0.push(val.into());
-    }
-
-    #[inline(always)]
-    pub fn as_slice(&self) -> &[GkSqliteValue] {
-        self.0.as_slice()
-    }
-
     /// The values in the order of the parameters of `stmt`.
     pub(crate) fn bound_to(
         &self,
@@ -299,17 +265,65 @@ impl GkSqliteParams {
     }
 }
 
+impl GkParamList for GkSqliteParams {
+    #[inline(always)]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn named<N: Into<GkCompactStr>>(pairs: impl IntoIterator<Item = (N, GkSqliteValue)>) -> Self {
+        let mut values = Vec::new();
+        let mut names = Vec::new();
+        for (name, value) in pairs {
+            values.push(value);
+            names.push(name.into());
+        }
+        Self(values, names.into_boxed_slice())
+    }
+
+    #[inline(always)]
+    fn push(&mut self, val: impl Into<GkSqliteValue>) {
+        self.0.push(val.into());
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[GkSqliteValue] {
+        self.0.as_slice()
+    }
+
+    fn try_from_values<T: GkParam>(values: impl IntoIterator<Item = T>) -> rusqlite::Result<Self> {
+        values
+            .into_iter()
+            .map(GkParam::into_value)
+            .collect::<rusqlite::Result<Vec<GkSqliteValue>>>()
+            .map(Self::from)
+    }
+
+    fn try_named<const N: usize>(
+        pairs: [(&str, rusqlite::Result<GkSqliteValue>); N],
+    ) -> rusqlite::Result<Self> {
+        let mut values = Vec::with_capacity(N);
+        let mut names = Vec::with_capacity(N);
+        for (name, value) in pairs {
+            values.push(value?);
+            names.push(name.to_owned());
+        }
+        Ok(Self(values, names.into_boxed_slice()))
+    }
+
+    fn try_positional<const N: usize>(
+        values: [rusqlite::Result<GkSqliteValue>; N],
+    ) -> rusqlite::Result<Self> {
+        values
+            .into_iter()
+            .collect::<rusqlite::Result<Vec<GkSqliteValue>>>()
+            .map(Self::from)
+    }
+}
+
 // ============================================================================
 // Parameter Conversion Definition
 // ============================================================================
-
-/// One value a statement can bind: numbers, `bool`, text, bytes, `Option` of these, `rusqlite`'s `Value`, and
-/// references to them. Any other `ToSql` type, those of rusqlite's `chrono`, `uuid`, `serde_json`, `time`, `url` and
-/// `jiff` features included, binds wrapped in [`GkToSql`]. A type of your own may implement this instead. A conversion
-/// that fails comes back as the error of the call.
-pub trait GkParam {
-    fn into_value(self) -> rusqlite::Result<GkSqliteValue>;
-}
 
 /// Binds anything rusqlite's `ToSql` covers, through [`GkSqliteValue::from_to_sql`]: `(GkToSql(id), "name")`.
 #[derive(Debug, Clone, Copy)]
@@ -440,13 +454,6 @@ impl GkParam for i128 {
 #[cfg(feature = "i128_blob")]
 non_zero_params!(NonZeroI128);
 
-/// The parameters of a statement, as rusqlite's `Params`: `()`, a tuple of up to 16 values, an array, a slice or a
-/// `Vec` of values, [`gk_params_from_iter`], the [`gk_params!`](crate::gk_params) and
-/// [`gk_named_params!`](crate::gk_named_params) macros, or a built [`GkSqliteParams`]. Each value is a [`GkParam`].
-pub trait GkParams {
-    fn into_params(self) -> rusqlite::Result<GkSqliteParams>;
-}
-
 impl GkParams for GkSqliteParams {
     #[inline(always)]
     fn into_params(self) -> rusqlite::Result<GkSqliteParams> {
@@ -529,14 +536,15 @@ impl<T: GkParam> GkParams for Vec<T> {
 /// Positional parameters from an iterator, as rusqlite's `params_from_iter`.
 pub struct GkParamsFromIter<I>(I);
 
-/// Positional parameters from any iterator of values, as rusqlite's `params_from_iter`.
-#[inline]
-pub fn gk_params_from_iter<I>(iter: I) -> GkParamsFromIter<I>
+impl<I> GkIntoParams for I
 where
     I: IntoIterator,
     I::Item: GkParam,
 {
-    GkParamsFromIter(iter)
+    #[inline]
+    fn into_gk_params(self) -> GkParamsFromIter<I> {
+        GkParamsFromIter(self)
+    }
 }
 
 impl<I> GkParams for GkParamsFromIter<I>
@@ -549,50 +557,12 @@ where
     }
 }
 
-impl GkSqliteParams {
-    /// Positional parameters from values of any [`GkParam`] type; the first conversion that fails is the error.
-    pub fn try_from_values<T: GkParam>(
-        values: impl IntoIterator<Item = T>,
-    ) -> rusqlite::Result<Self> {
-        values
-            .into_iter()
-            .map(GkParam::into_value)
-            .collect::<rusqlite::Result<Vec<GkSqliteValue>>>()
-            .map(Self::from)
-    }
-
-    /// Named parameters from converted values: what [`gk_named_params!`](crate::gk_named_params) builds.
-    #[doc(hidden)]
-    pub fn try_named<const N: usize>(
-        pairs: [(&str, rusqlite::Result<GkSqliteValue>); N],
-    ) -> rusqlite::Result<Self> {
-        let mut values = Vec::with_capacity(N);
-        let mut names = Vec::with_capacity(N);
-        for (name, value) in pairs {
-            values.push(value?);
-            names.push(name.to_owned());
-        }
-        Ok(Self(values, names.into_boxed_slice()))
-    }
-
-    /// Positional parameters from converted values: what [`gk_params!`](crate::gk_params) builds.
-    #[doc(hidden)]
-    pub fn try_positional<const N: usize>(
-        values: [rusqlite::Result<GkSqliteValue>; N],
-    ) -> rusqlite::Result<Self> {
-        values
-            .into_iter()
-            .collect::<rusqlite::Result<Vec<GkSqliteValue>>>()
-            .map(Self::from)
-    }
-}
-
 /// Positional parameters of any number and mix of types, as rusqlite's `params!`. Each value is a [`GkParam`]; the
 /// result is a `rusqlite::Result<GkSqliteParams>`, which every method takes as it is.
 #[macro_export]
 macro_rules! gk_params {
     ($($value:expr),* $(,)?) => {
-        $crate::GkSqliteParams::try_positional([$($crate::GkParam::into_value($value)),*])
+        <$crate::GkSqliteParams as $crate::contracts::GkParamList>::try_positional([$($crate::contracts::GkParam::into_value($value)),*])
     };
 }
 
@@ -602,11 +572,11 @@ macro_rules! gk_params {
 macro_rules! gk_named_params {
     () => {
         ::std::result::Result::<$crate::GkSqliteParams, $crate::rusqlite::Error>::Ok(
-            $crate::GkSqliteParams::new(),
+            <$crate::GkSqliteParams as $crate::contracts::GkParamList>::new(),
         )
     };
     ($($name:literal: $value:expr),+ $(,)?) => {
-        $crate::GkSqliteParams::try_named([$(($name, $crate::GkParam::into_value($value))),+])
+        <$crate::GkSqliteParams as $crate::contracts::GkParamList>::try_named([$(($name, $crate::contracts::GkParam::into_value($value))),+])
     };
 }
 
@@ -654,8 +624,8 @@ pub struct GkSqliteCommitCounter {
 
 intrusive_refcount!(GkSqliteCommitCounter);
 
-impl GkSqliteCommitCounter {
-    pub fn new(initial: u64) -> GkArc<Self> {
+impl GkCommitCounter for GkSqliteCommitCounter {
+    fn new(initial: u64) -> GkArc<Self> {
         Self {
             refs: GkCount::new(),
             value: AtomicU64::new(initial),
@@ -664,12 +634,12 @@ impl GkSqliteCommitCounter {
     }
 
     #[inline(always)]
-    pub fn load(&self, ordering: Ordering) -> u64 {
+    fn load(&self, ordering: Ordering) -> u64 {
         self.value.load(ordering)
     }
 
     #[inline(always)]
-    pub fn store(&self, val: u64, ordering: Ordering) {
+    fn store(&self, val: u64, ordering: Ordering) {
         self.value.store(val, ordering);
     }
 }

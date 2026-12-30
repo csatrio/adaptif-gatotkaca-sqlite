@@ -36,7 +36,7 @@ use std::{
 
 erased_closure!(
     /// One registration, applied to every connection it is for. `new` returns it shared.
-    pub struct GkConnectionSetup: Fn(conn: &mut Connection, role: GkConnectionRole) -> rusqlite::Result<()>
+    pub(crate) struct GkConnectionSetup: Fn(conn: &mut Connection, role: GkConnectionRole) -> rusqlite::Result<()>
 );
 
 /// One registration for the readers, and the ones made before it.

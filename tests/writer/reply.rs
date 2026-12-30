@@ -2,6 +2,7 @@
 // Import Definition
 // ============================================================================
 
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::reply::*;
 
 use std::{
@@ -134,7 +135,7 @@ fn types_are_send() {
 #[test]
 fn value_sent_before_wait() {
     bounded(LIMIT, || {
-        let (tx, rx) = reply_channel::<u64>();
+        let (tx, rx) = GkReplySender::<u64>::channel();
         tx.send(7);
         assert_eq!(rx.wait(), Ok(7));
     });
@@ -143,7 +144,7 @@ fn value_sent_before_wait() {
 #[test]
 fn value_sent_while_parked() {
     bounded(LIMIT, || {
-        let (tx, rx) = reply_channel::<String>();
+        let (tx, rx) = GkReplySender::<String>::channel();
         let h = after(Duration::from_millis(20), move || tx.send("hi".to_string()));
         let start = Instant::now();
         assert_eq!(rx.wait().as_deref(), Ok("hi"));
@@ -155,7 +156,7 @@ fn value_sent_while_parked() {
 #[test]
 fn sender_dropped_before_wait() {
     bounded(LIMIT, || {
-        let (tx, rx) = reply_channel::<u32>();
+        let (tx, rx) = GkReplySender::<u32>::channel();
         drop(tx);
         assert_eq!(rx.wait(), Err(GkReplyError::DISCONNECTED));
     });
@@ -164,7 +165,7 @@ fn sender_dropped_before_wait() {
 #[test]
 fn sender_dropped_while_parked() {
     bounded(LIMIT, || {
-        let (tx, rx) = reply_channel::<u32>();
+        let (tx, rx) = GkReplySender::<u32>::channel();
         let h = after(Duration::from_millis(20), move || drop(tx));
         assert_eq!(rx.wait(), Err(GkReplyError::DISCONNECTED));
         h.join().unwrap();
@@ -174,7 +175,7 @@ fn sender_dropped_while_parked() {
 #[test]
 fn wait_timeout_gets_value_in_time() {
     bounded(LIMIT, || {
-        let (tx, rx) = reply_channel::<u8>();
+        let (tx, rx) = GkReplySender::<u8>::channel();
         let h = after(Duration::from_millis(10), move || tx.send(9));
         assert_eq!(rx.wait_timeout(Duration::from_secs(5)), Ok(9));
         h.join().unwrap();
@@ -184,15 +185,15 @@ fn wait_timeout_gets_value_in_time() {
 #[test]
 fn wait_timeout_zero_and_disconnect() {
     bounded(LIMIT, || {
-        let (_tx, rx) = reply_channel::<u8>();
+        let (_tx, rx) = GkReplySender::<u8>::channel();
         assert_eq!(rx.wait_timeout(Duration::ZERO), Err(GkReplyError::TIMEOUT));
-        let (tx, rx) = reply_channel::<u8>();
+        let (tx, rx) = GkReplySender::<u8>::channel();
         drop(tx);
         assert_eq!(
             rx.wait_timeout(Duration::ZERO),
             Err(GkReplyError::DISCONNECTED)
         );
-        let (tx, rx) = reply_channel::<u8>();
+        let (tx, rx) = GkReplySender::<u8>::channel();
         let h = after(Duration::from_millis(10), move || drop(tx));
         assert_eq!(
             rx.wait_timeout(Duration::from_secs(5)),
@@ -206,7 +207,7 @@ fn wait_timeout_zero_and_disconnect() {
 fn wait_timeout_then_late_send_drops_value_once() {
     bounded(LIMIT, || {
         static DROPS: AtomicUsize = AtomicUsize::new(0);
-        let (tx, rx) = reply_channel::<GkTestCounted>();
+        let (tx, rx) = GkReplySender::<GkTestCounted>::channel();
         let value = counted(&DROPS);
         // The value is sent only once the wait has given up, however loaded the machine is.
         let (gave_up, told) = mpsc::channel::<()>();
@@ -227,7 +228,7 @@ fn wait_timeout_then_late_send_drops_value_once() {
 #[test]
 fn wait_timeout_then_late_sender_drop_is_quiet() {
     bounded(LIMIT, || {
-        let (tx, rx) = reply_channel::<u8>();
+        let (tx, rx) = GkReplySender::<u8>::channel();
         let h = after(Duration::from_millis(50), move || drop(tx));
         assert_eq!(
             rx.wait_timeout(Duration::from_millis(10)),
@@ -240,14 +241,14 @@ fn wait_timeout_then_late_sender_drop_is_quiet() {
 #[test]
 fn try_take_states() {
     bounded(LIMIT, || {
-        let (tx, mut rx) = reply_channel::<u32>();
+        let (tx, mut rx) = GkReplySender::<u32>::channel();
         assert_eq!(rx.try_take(), Ok(None));
         assert_eq!(rx.try_take(), Ok(None));
         tx.send(5);
         assert_eq!(rx.try_take(), Ok(Some(5)));
         assert_eq!(rx.try_take(), Err(GkReplyError::DISCONNECTED));
 
-        let (tx, mut rx) = reply_channel::<u32>();
+        let (tx, mut rx) = GkReplySender::<u32>::channel();
         assert_eq!(rx.try_take(), Ok(None));
         drop(tx);
         assert_eq!(rx.try_take(), Err(GkReplyError::DISCONNECTED));
@@ -258,10 +259,10 @@ fn try_take_states() {
 #[test]
 fn future_ready_immediately() {
     bounded(LIMIT, || {
-        let (tx, rx) = reply_channel::<u32>();
+        let (tx, rx) = GkReplySender::<u32>::channel();
         tx.send(1);
         assert_eq!(block_on(rx, LIMIT), Ok(1));
-        let (tx, rx) = reply_channel::<u32>();
+        let (tx, rx) = GkReplySender::<u32>::channel();
         drop(tx);
         assert_eq!(block_on(rx, LIMIT), Err(GkReplyError::DISCONNECTED));
     });
@@ -270,7 +271,7 @@ fn future_ready_immediately() {
 #[test]
 fn future_value_after_first_pending() {
     bounded(LIMIT, || {
-        let (tx, mut rx) = reply_channel::<u32>();
+        let (tx, mut rx) = GkReplySender::<u32>::channel();
         let (inner, waker) = thread_waker();
         let mut cx = Context::from_waker(&waker);
         assert!(Pin::new(&mut rx).poll(&mut cx).is_pending());
@@ -296,7 +297,7 @@ fn future_value_after_first_pending() {
 #[test]
 fn future_sender_dropped_after_pending_wakes() {
     bounded(LIMIT, || {
-        let (tx, rx) = reply_channel::<u32>();
+        let (tx, rx) = GkReplySender::<u32>::channel();
         let h = after(Duration::from_millis(20), move || drop(tx));
         assert_eq!(block_on(rx, LIMIT), Err(GkReplyError::DISCONNECTED));
         h.join().unwrap();
@@ -306,7 +307,7 @@ fn future_sender_dropped_after_pending_wakes() {
 #[test]
 fn future_repoll_with_different_waker() {
     bounded(LIMIT, || {
-        let (tx, mut rx) = reply_channel::<u32>();
+        let (tx, mut rx) = GkReplySender::<u32>::channel();
         let (inner_a, waker_a) = thread_waker();
         let (inner_b, waker_b) = thread_waker();
         assert!(!waker_a.will_wake(&waker_b));
@@ -338,7 +339,7 @@ fn future_after_wait_style_registration_and_thread_slot() {
     bounded(LIMIT, || {
         // Poll registers a task waker, then the receiver is consumed by wait_timeout (which
         // must reclaim the slot and park by thread).
-        let (tx, mut rx) = reply_channel::<u32>();
+        let (tx, mut rx) = GkReplySender::<u32>::channel();
         let (inner, waker) = thread_waker();
         assert!(
             Pin::new(&mut rx)
@@ -356,7 +357,7 @@ fn future_after_wait_style_registration_and_thread_slot() {
 fn receiver_dropped_before_send_drops_value_once() {
     bounded(LIMIT, || {
         static DROPS: AtomicUsize = AtomicUsize::new(0);
-        let (tx, rx) = reply_channel::<GkTestCounted>();
+        let (tx, rx) = GkReplySender::<GkTestCounted>::channel();
         drop(rx);
         let value = counted(&DROPS);
         tx.send(value);
@@ -368,7 +369,7 @@ fn receiver_dropped_before_send_drops_value_once() {
 fn receiver_dropped_after_send_drops_value_once() {
     bounded(LIMIT, || {
         static DROPS: AtomicUsize = AtomicUsize::new(0);
-        let (tx, rx) = reply_channel::<GkTestCounted>();
+        let (tx, rx) = GkReplySender::<GkTestCounted>::channel();
         let value = counted(&DROPS);
         tx.send(value);
         assert_eq!(DROPS.load(Ordering::SeqCst), 0);
@@ -382,7 +383,7 @@ fn received_value_is_not_double_dropped() {
     bounded(LIMIT, || {
         static FIRST: AtomicUsize = AtomicUsize::new(0);
         static SECOND: AtomicUsize = AtomicUsize::new(0);
-        let (tx, rx) = reply_channel::<GkTestCounted>();
+        let (tx, rx) = GkReplySender::<GkTestCounted>::channel();
         let value = counted(&FIRST);
         tx.send(value);
         let got = rx.wait().unwrap();
@@ -390,7 +391,7 @@ fn received_value_is_not_double_dropped() {
         drop(got);
         assert_eq!(FIRST.load(Ordering::SeqCst), 1);
 
-        let (tx, mut rx) = reply_channel::<GkTestCounted>();
+        let (tx, mut rx) = GkReplySender::<GkTestCounted>::channel();
         let value = counted(&SECOND);
         tx.send(value);
         let got = rx.try_take().unwrap().unwrap();
@@ -404,7 +405,7 @@ fn received_value_is_not_double_dropped() {
 #[test]
 fn sender_dropped_after_receiver() {
     bounded(LIMIT, || {
-        let (tx, mut rx) = reply_channel::<GkTestCounted>();
+        let (tx, mut rx) = GkReplySender::<GkTestCounted>::channel();
         let (inner, waker) = thread_waker();
         assert!(
             Pin::new(&mut rx)
@@ -430,7 +431,7 @@ fn an_unanswered_sender_whose_wake_panics_drops_quietly() {
         }
     }
     bounded(LIMIT, || {
-        let (tx, mut rx) = reply_channel::<u8>();
+        let (tx, mut rx) = GkReplySender::<u8>::channel();
         let waker = Waker::from(Arc::new(GkPanics));
         assert!(
             Pin::new(&mut rx)
@@ -445,7 +446,7 @@ fn an_unanswered_sender_whose_wake_panics_drops_quietly() {
 #[test]
 fn registered_waker_released_when_receiver_dropped() {
     bounded(LIMIT, || {
-        let (tx, mut rx) = reply_channel::<u8>();
+        let (tx, mut rx) = GkReplySender::<u8>::channel();
         let (inner, waker) = thread_waker();
         assert!(
             Pin::new(&mut rx)
@@ -465,7 +466,7 @@ fn receiver_dropped_while_other_thread_sends() {
     bounded(LIMIT, || {
         static DROPS: AtomicUsize = AtomicUsize::new(0);
         for round in 1..=2_000 {
-            let (tx, rx) = reply_channel::<GkTestCounted>();
+            let (tx, rx) = GkReplySender::<GkTestCounted>::channel();
             let value = counted(&DROPS);
             let h = thread::spawn(move || tx.send(value));
             drop(rx);
@@ -479,19 +480,19 @@ fn receiver_dropped_while_other_thread_sends() {
 fn payload_types() {
     bounded(LIMIT, || {
         // a fat pointer
-        let (tx, rx) = reply_channel::<Box<str>>();
+        let (tx, rx) = GkReplySender::<Box<str>>::channel();
         tx.send("forty-two".into());
         assert_eq!(&*rx.wait().unwrap(), "forty-two");
 
-        let (tx, rx) = reply_channel::<Vec<u8>>();
+        let (tx, rx) = GkReplySender::<Vec<u8>>::channel();
         let h = after(Duration::from_millis(5), move || tx.send(vec![1, 2, 3]));
         assert_eq!(rx.wait().unwrap(), vec![1, 2, 3]);
         h.join().unwrap();
 
-        let (tx, rx) = reply_channel::<()>();
+        let (tx, rx) = GkReplySender::<()>::channel();
         tx.send(());
         assert_eq!(rx.wait(), Ok(()));
-        let (tx, rx) = reply_channel::<()>();
+        let (tx, rx) = GkReplySender::<()>::channel();
         drop(tx);
         assert_eq!(rx.wait(), Err(GkReplyError::DISCONNECTED));
     });
@@ -526,7 +527,7 @@ fn stress_four_threads() {
                 }
             });
             for i in 0..ITERS {
-                let (tx, rx) = reply_channel::<usize>();
+                let (tx, rx) = GkReplySender::<usize>::channel();
                 req_tx.send((i, tx)).unwrap();
                 let res = match i % 4 {
                     0 | 1 => rx.wait(),
@@ -570,7 +571,7 @@ fn bench_round_trip() {
     let start = Instant::now();
     let mut sum = 0_u64;
     for i in 0..N {
-        let (tx, rx) = reply_channel::<u64>();
+        let (tx, rx) = GkReplySender::<u64>::channel();
         tx.send(i);
         sum += rx.wait().unwrap();
     }
@@ -588,7 +589,7 @@ fn bench_round_trip() {
     });
     let start = Instant::now();
     for _ in 0..M {
-        let (tx, rx) = reply_channel::<u64>();
+        let (tx, rx) = GkReplySender::<u64>::channel();
         req_tx.send(tx).unwrap();
         rx.wait().unwrap();
     }

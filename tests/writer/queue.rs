@@ -3,9 +3,8 @@
 // ============================================================================
 
 use adaptif_gatotkaca_sqlite::GkArc;
-use adaptif_gatotkaca_sqlite::queue::{
-    GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx, writer_queue,
-};
+use adaptif_gatotkaca_sqlite::contracts::*;
+use adaptif_gatotkaca_sqlite::queue::{GkQueueError, GkWriterQueueConfig, GkWriterRx, GkWriterTx};
 use std::{
     cell::RefCell,
     sync::{
@@ -28,7 +27,10 @@ const LIMIT: Duration = Duration::from_secs(20);
 type GkEnds<T> = (GkArc<GkWriterTx<T>>, GkWriterRx<T>);
 
 fn queue<T: Send + 'static>(capacity: usize) -> GkEnds<T> {
-    writer_queue(&GkWriterQueueConfig::default().with_capacity(capacity)).expect("queue is created")
+    GkWriterQueueConfig::default()
+        .with_capacity(capacity)
+        .writer_queue()
+        .expect("queue is created")
 }
 
 /// Receives one message, failing the test after `LIMIT`.
@@ -525,7 +527,9 @@ fn recv_reports_disconnect_after_the_last_handle_drops() {
 
 #[test]
 fn zero_capacity_is_rejected_and_huge_capacity_is_clamped() {
-    let err = writer_queue::<u8>(&GkWriterQueueConfig::default().with_capacity(0))
+    let err = GkWriterQueueConfig::default()
+        .with_capacity(0)
+        .writer_queue::<u8>()
         .expect_err("capacity 0 is invalid");
     assert_eq!(err, GkQueueError::INVALID_CONFIG);
     let (tx, mut rx) = queue::<u8>(usize::MAX);
@@ -616,7 +620,8 @@ fn bench_messages_per_second() {
 // ============================================================================
 
 mod late_sends {
-    use adaptif_gatotkaca_sqlite::queue::{GkWriterQueueConfig, GkWriterTx, writer_queue};
+    use adaptif_gatotkaca_sqlite::contracts::*;
+    use adaptif_gatotkaca_sqlite::queue::{GkWriterQueueConfig, GkWriterTx};
     use adaptif_gatotkaca_sqlite::{GkArc, GkSqliteConfig, GkSqliteDb};
     use std::{
         cell::RefCell,
@@ -664,7 +669,9 @@ mod late_sends {
     /// used to get a new sender for each message, and the receiver took them in another order.
     #[test]
     fn sends_from_a_thread_local_destructor_keep_the_order_sent() {
-        let (tx, mut rx) = writer_queue::<u32>(&GkWriterQueueConfig::default()).unwrap();
+        let (tx, mut rx) = GkWriterQueueConfig::default()
+            .writer_queue::<u32>()
+            .unwrap();
         thread::scope(|scope| {
             scope.spawn(|| {
                 // Registered first, so destroyed last: after the queue's thread-local senders.

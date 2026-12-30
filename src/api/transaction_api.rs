@@ -9,12 +9,16 @@
 // Import Definition
 // ============================================================================
 
+use crate::contracts::*;
 use crate::error;
 use crate::helpers::constants;
 use crate::{
     GkCompactStr, GkParams, GkSqliteDb, GkSqliteRowRecord, GkSqliteWriteOutcome,
-    error::GkSqliteErrorEnum, helpers::text::GkDecimal, reply, sqlscan::push_quoted_identifier,
-    writer::begin_sql,
+    error::GkSqliteErrorEnum,
+    helpers::text::GkDecimal,
+    reply::{self, GkNoUnwind, GkStackReply},
+    sqlscan::push_quoted_identifier,
+    writer::{GkSqliteMsg, GkTransactionBody, begin_sql},
 };
 use adaptif_gatotkaca_utils::gk_allow_blocking;
 use rusqlite::{DropBehavior, Row, TransactionBehavior};
@@ -27,8 +31,7 @@ use std::marker::PhantomData;
 /// The statement methods of a guard: the database's own, which run in the thread's transaction.
 macro_rules! guard_statements {
     () => {
-        /// Runs a statement in the transaction, as rusqlite's `execute`.
-        pub fn execute(
+        fn execute(
             &self,
             sql: &str,
             params: impl GkParams,
@@ -36,13 +39,11 @@ macro_rules! guard_statements {
             self.db.execute(sql, params)
         }
 
-        /// Runs a batch of statements in the transaction, as rusqlite's `execute_batch`.
-        pub fn execute_batch(&self, sql: &str) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
+        fn execute_batch(&self, sql: &str) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
             self.db.execute_batch(sql)
         }
 
-        /// Runs an `INSERT` of one row in the transaction and returns its rowid.
-        pub fn execute_insert(
+        fn execute_insert(
             &self,
             sql: &str,
             params: impl GkParams,
@@ -50,8 +51,7 @@ macro_rules! guard_statements {
             self.db.execute_insert(sql, params)
         }
 
-        /// The first row of a query, inside the transaction, as rusqlite's `query_row`.
-        pub fn query_row<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteErrorEnum>
+        fn query_row<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteErrorEnum>
         where
             P: GkParams,
             F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
@@ -59,8 +59,7 @@ macro_rules! guard_statements {
             self.db.query_row(sql, params, f)
         }
 
-        /// Every row of a query, inside the transaction.
-        pub fn query_map<T, P, F>(
+        fn query_map<T, P, F>(
             &self,
             sql: &str,
             params: P,
@@ -73,8 +72,7 @@ macro_rules! guard_statements {
             self.db.query_map(sql, params, f)
         }
 
-        /// Every row of a query as values, inside the transaction.
-        pub fn query_records(
+        fn query_records(
             &self,
             sql: &str,
             params: impl GkParams,
@@ -82,29 +80,32 @@ macro_rules! guard_statements {
             self.db.query_records(sql, params)
         }
 
-        /// The one row of a query, inside the transaction, as rusqlite's `query_one`.
-        pub fn query_one<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteErrorEnum>
+        fn query_one<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T, GkSqliteErrorEnum>
         where
             P: GkParams,
             F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
         {
             self.db.query_one(sql, params, f)
         }
+    };
+}
 
-        /// What happens when the guard is dropped without being ended.
-        pub fn drop_behavior(&self) -> DropBehavior {
+macro_rules! guard_ends {
+    () => {
+        type Savepoint<'guard>
+            = GkSavepoint<'guard>
+        where
+            Self: 'guard;
+
+        fn drop_behavior(&self) -> DropBehavior {
             self.drop_behavior
         }
 
-        /// Sets what happens when the guard is dropped without being ended. A drop cannot return an error: with
-        /// `DropBehavior::Commit`, a commit that fails is only logged. Call `commit` (or `finish`) to learn whether
-        /// the writes were kept.
-        pub fn set_drop_behavior(&mut self, drop_behavior: DropBehavior) {
+        fn set_drop_behavior(&mut self, drop_behavior: DropBehavior) {
             self.drop_behavior = drop_behavior;
         }
 
-        /// A savepoint inside this, as rusqlite's `savepoint`.
-        pub fn savepoint(&mut self) -> Result<GkSavepoint<'_>, GkSqliteErrorEnum> {
+        fn savepoint(&mut self) -> Result<GkSavepoint<'_>, GkSqliteErrorEnum> {
             let depth = self.depth + 1;
             GkSavepoint::start(
                 self.db,
@@ -118,16 +119,14 @@ macro_rules! guard_statements {
             )
         }
 
-        /// A savepoint of the given name inside this, as rusqlite's `savepoint_with_name`.
-        pub fn savepoint_with_name(
+        fn savepoint_with_name(
             &mut self,
             name: &str,
         ) -> Result<GkSavepoint<'_>, GkSqliteErrorEnum> {
             GkSavepoint::start(self.db, self.depth + 1, name.into(), true)
         }
 
-        /// Ends the guard by its drop behavior, and reports how that went, as rusqlite's `finish`.
-        pub fn finish(mut self) -> Result<(), GkSqliteErrorEnum> {
+        fn finish(mut self) -> Result<(), GkSqliteErrorEnum> {
             let ended = self.end(true);
             self.done = true;
             ended
@@ -180,23 +179,6 @@ pub struct GkTransaction<'db> {
 }
 
 impl GkTransaction<'_> {
-    guard_statements!();
-
-    /// Commits the transaction, as rusqlite's `commit`.
-    pub fn commit(mut self) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
-        // BRANCH: failed, the guard is dropped as it is, and ends by its drop behavior
-        let committed = self.db.execute(constants::COMMIT, ())?;
-        self.done = true;
-        Ok(committed)
-    }
-
-    /// Rolls the transaction back, as rusqlite's `rollback`.
-    pub fn rollback(mut self) -> Result<(), GkSqliteErrorEnum> {
-        self.db.control(constants::ROLLBACK)?;
-        self.done = true;
-        Ok(())
-    }
-
     /// Ends the transaction by the guard's drop behavior; `finish` and a drop do the same.
     fn end(&mut self, _finishing: bool) -> Result<(), GkSqliteErrorEnum> {
         // BRANCH: ended already: by SQL, by SQLite, or for being idle
@@ -219,6 +201,29 @@ impl GkTransaction<'_> {
             }
             _ => self.db.control(constants::ROLLBACK),
         }
+    }
+}
+
+impl GkStatements for GkTransaction<'_> {
+    guard_statements!();
+}
+
+impl GkGuard for GkTransaction<'_> {
+    guard_ends!();
+}
+
+impl GkTransactionGuard for GkTransaction<'_> {
+    fn commit(mut self) -> Result<GkSqliteWriteOutcome, GkSqliteErrorEnum> {
+        // BRANCH: failed, the guard is dropped as it is, and ends by its drop behavior
+        let committed = self.db.execute(constants::COMMIT, ())?;
+        self.done = true;
+        Ok(committed)
+    }
+
+    fn rollback(mut self) -> Result<(), GkSqliteErrorEnum> {
+        self.db.control(constants::ROLLBACK)?;
+        self.done = true;
+        Ok(())
     }
 }
 
@@ -286,27 +291,6 @@ impl<'a> GkSavepoint<'a> {
             outer,
             _thread: PhantomData,
         })
-    }
-
-    guard_statements!();
-
-    /// The savepoint's name.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Keeps what was done since the savepoint and releases it, as rusqlite's `commit`. On its own, that commits.
-    pub fn commit(mut self) -> Result<(), GkSqliteErrorEnum> {
-        // BRANCH: failed, the guard is dropped as it is, and ends by its drop behavior
-        self.release()?;
-        self.done = true;
-        Ok(())
-    }
-
-    /// Undoes what was done since the savepoint, which stays open, as rusqlite's `rollback`.
-    pub fn rollback(&mut self) -> Result<(), GkSqliteErrorEnum> {
-        self.db
-            .control(&named(constants::ROLLBACK_TO_PREFIX, &self.name))
     }
 
     fn release(&self) -> Result<(), GkSqliteErrorEnum> {
@@ -389,6 +373,32 @@ impl<'a> GkSavepoint<'a> {
     }
 }
 
+impl<'a> GkStatements for GkSavepoint<'a> {
+    guard_statements!();
+}
+
+impl<'a> GkGuard for GkSavepoint<'a> {
+    guard_ends!();
+}
+
+impl<'a> GkSavepointGuard for GkSavepoint<'a> {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn commit(mut self) -> Result<(), GkSqliteErrorEnum> {
+        // BRANCH: failed, the guard is dropped as it is, and ends by its drop behavior
+        self.release()?;
+        self.done = true;
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<(), GkSqliteErrorEnum> {
+        self.db
+            .control(&named(constants::ROLLBACK_TO_PREFIX, &self.name))
+    }
+}
+
 impl Drop for GkSavepoint<'_> {
     fn drop(&mut self) {
         if !self.done {
@@ -417,16 +427,48 @@ fn named(verb: &str, name: &str) -> String {
 // Constructors Definition
 // ============================================================================
 
-impl GkSqliteDb {
-    /// A transaction guard, as rusqlite's `unchecked_transaction`, which asks for `BEGIN DEFERRED`. The write lock is
-    /// taken at once all the same (`BEGIN IMMEDIATE`), so that no caller is handed `SQLITE_BUSY` later.
-    pub fn unchecked_transaction(&self) -> Result<GkTransaction<'_>, GkSqliteErrorEnum> {
+impl GkTransactions for GkSqliteDb {
+    type Transaction<'db> = GkTransaction<'db>;
+    type Savepoint<'db> = GkSavepoint<'db>;
+
+    fn transaction<F, R>(&self, f: F) -> Result<R, GkSqliteErrorEnum>
+    where
+        F: FnOnce(&mut rusqlite::Connection) -> Result<R, GkSqliteErrorEnum> + Send + 'static,
+        R: Send + 'static,
+    {
+        // The result comes back on this stack: the acknowledgement of the transaction already orders the threads.
+        reply::refuse_if_blocking_forbidden(
+            constants::CALL_TRANSACTION,
+            constants::INSTEAD_TRANSACTION_ASYNC,
+        );
+        self.refuse_in_callback_without_wal()?;
+        let mut result = None;
+        // SAFETY: the writer runs the body, the only place that puts, before it acknowledges the transaction, and
+        // never after: the body travels with the acknowledgement's sender until it runs or is dropped. `call` waits
+        // for that acknowledgement with no deadline, and `GkNoUnwind` keeps a panic from leaving this frame earlier.
+        let slot = unsafe { GkStackReply::new(&mut result) };
+        let closure = GkTransactionBody::new(move |conn: &mut rusqlite::Connection| {
+            slot.put(f(conn)?);
+            Ok(())
+        });
+
+        let caller = self.caller();
+        let waiting = GkNoUnwind;
+        let acknowledged = self.writer.call(|reply| GkSqliteMsg::TransactionClosure {
+            caller,
+            closure,
+            reply,
+        });
+        waiting.done();
+        self.note_write(&acknowledged?);
+        result.ok_or(GkSqliteErrorEnum::WriterDead)
+    }
+
+    fn unchecked_transaction(&self) -> Result<GkTransaction<'_>, GkSqliteErrorEnum> {
         self.transaction_with_behavior(TransactionBehavior::Deferred)
     }
 
-    /// A transaction guard that starts with the `BEGIN` of `behavior`, as rusqlite's `transaction_with_behavior`. It
-    /// fails, as there, when the calling thread is in a transaction already.
-    pub fn transaction_with_behavior(
+    fn transaction_with_behavior(
         &self,
         behavior: TransactionBehavior,
     ) -> Result<GkTransaction<'_>, GkSqliteErrorEnum> {
@@ -445,14 +487,11 @@ impl GkSqliteDb {
         })
     }
 
-    /// A savepoint of its own, as rusqlite's `Connection::savepoint`: a transaction that ends with it, or a savepoint
-    /// in the transaction the calling thread holds.
-    pub fn savepoint(&self) -> Result<GkSavepoint<'_>, GkSqliteErrorEnum> {
+    fn savepoint(&self) -> Result<GkSavepoint<'_>, GkSqliteErrorEnum> {
         self.savepoint_with_name(constants::SAVEPOINT_NAME_FIRST)
     }
 
-    /// [`savepoint`](Self::savepoint) with a name, as rusqlite's `savepoint_with_name`.
-    pub fn savepoint_with_name(&self, name: &str) -> Result<GkSavepoint<'_>, GkSqliteErrorEnum> {
+    fn savepoint_with_name(&self, name: &str) -> Result<GkSavepoint<'_>, GkSqliteErrorEnum> {
         reply::refuse_if_blocking_forbidden(
             constants::CALL_SAVEPOINT,
             constants::INSTEAD_TRANSACTION_ASYNC,

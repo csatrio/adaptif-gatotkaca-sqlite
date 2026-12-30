@@ -4,6 +4,7 @@
 
 use crate::fixtures::block_on;
 use crate::fixtures::open_with;
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{
     GkArc, GkDbAsyncRead, GkPanicError, GkReadPool, GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum,
 };

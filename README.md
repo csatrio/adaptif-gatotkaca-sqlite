@@ -65,7 +65,10 @@ The `rusqlite` dependency has no upper bound (`>=0.44`): the crate builds agains
 
 ### Basic Usage
 
+Everything the crate does is a method of a trait in `contracts`, so bring those into scope with `contracts::*` (the examples below leave the line out):
+
 ```rust
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb, GkSqliteErrorEnum, GkSqliteWriteOutcome};
 
 fn main() -> Result<(), GkSqliteErrorEnum> {
@@ -105,6 +108,27 @@ fn main() -> Result<(), GkSqliteErrorEnum> {
 }
 ```
 
+### Contracts
+
+The types (`GkSqliteDb`, `GkTransaction`, `GkSqliteConfig`, ...) carry data; what they can do is said by the traits of `adaptif_gatotkaca_sqlite::contracts`, one for each subject. Without the trait in scope the compiler does not find the method, and names the trait to import. Take a trait instead of a type, and the code runs on whatever keeps it: this one on a database, a transaction or a savepoint.
+
+```rust
+fn add_user(to: &impl GkStatements, name: &str) -> Result<i64, GkSqliteErrorEnum> {
+    to.execute_insert("INSERT INTO users (name) VALUES (?1)", (name,))
+}
+```
+
+| Contracts | Of |
+|---|---|
+| `GkDatabase`, `GkStatements`, `GkDatabaseStatements`, `GkTransactions`, `GkSessions`, `GkWriterControl` | the database: opening, statements, transactions, sessions, the writer's modes |
+| `GkAsyncDatabase`, `GkAsyncTransactions`, `GkPooledReads` | its async API, and reads through a pool |
+| `GkConnectionAccess`, `GkConnectionState`, `GkConnectionSettings`, `GkPragmaStatements` | rusqlite's `Connection`, as the database mirrors it |
+| `GkSqlFunctions`, `GkWindowFunctions`, `GkCollations`, `GkLimits`, `GkExtensions`, `GkTracing`, `GkHooks`, `GkPreupdateHook`, `GkBackups`, `GkBlobs`, `GkSerialization` | the same, behind their cargo features |
+| `GkGuard`, `GkTransactionGuard`, `GkSavepointGuard`, and `GkAsync...` of each | the guards |
+| `GkConfiguration`, `GkConfigurationBuilder`, `GkBudget`, `GkPragmaSet`, `GkThreadSettings`, ... | the settings |
+| `GkParams`, `GkParam`, `GkIntoParams`, `GkParamList`, `GkSqlSource`, `GkSqlClassification`, ... | parameters and SQL text |
+| `GkDbAsyncRead`, `GkPooling` | a pool that takes reads |
+
 ### Parameters
 
 Parameters are anything that implements `GkParams`, as rusqlite's `Params`:
@@ -113,7 +137,7 @@ Parameters are anything that implements `GkParams`, as rusqlite's `Params`:
 - tuples of up to 16 values, such as `("alice", 3)`,
 - `gk_params![..]` for any number of values of mixed types, as rusqlite's `params!`,
 - `gk_named_params! { ":id": 1, ":name": "ann" }` to bind by name, as rusqlite's `named_params!`,
-- arrays, slices and `Vec`s of values, `gk_params_from_iter(iter)` as rusqlite's `params_from_iter`, or a built `GkSqliteParams`.
+- arrays, slices and `Vec`s of values, `iter.into_gk_params()` as rusqlite's `params_from_iter`, or a built `GkSqliteParams`.
 
 A value (`GkParam`) is a number, `bool`, text, bytes, an `Option` of these, a `rusqlite::types::Value` or `ValueRef`, a reference to one of them, or `i128` with `i128_blob`. `u64` and `usize` fail above `i64::MAX` instead of storing a negative number. A value that does not convert is the error of the call (`ToSqlConversionFailure`). The macros return a `rusqlite::Result<GkSqliteParams>`, which every method takes as it is.
 
@@ -152,7 +176,7 @@ Reads run on the calling thread:
 For a row that may not be there, add `GkOptionalExtension` and call `.optional()`, as with rusqlite:
 
 ```rust
-use adaptif_gatotkaca_sqlite::GkOptionalExtension;
+use adaptif_gatotkaca_sqlite::contracts::GkOptionalExtension;
 
 let id: Option<i64> = db.query_row("SELECT id FROM users WHERE name = ?1", ("zoe",), |r| r.get(0)).optional()?;
 ```

@@ -3,6 +3,7 @@
 
 // ==== Import Definition ====
 
+use adaptif_gatotkaca_sqlite::contracts::*;
 use adaptif_gatotkaca_sqlite::{GkSqliteConfig, GkSqliteDb};
 use std::time::Instant;
 

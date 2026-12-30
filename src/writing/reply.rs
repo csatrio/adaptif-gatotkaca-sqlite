@@ -9,6 +9,7 @@
 // ============================================================================
 
 use crate::contain::contain;
+use crate::contracts::*;
 use crate::error;
 use crate::helpers::constants;
 use crate::spin::wait_for_reply;
@@ -44,11 +45,17 @@ pub struct GkReplyError(pub u8);
 impl GkReplyError {
     /// The sender was dropped without sending a value (for example the writer thread died).
     pub const DISCONNECTED: Self = Self(1);
+
     /// The deadline passed before a value arrived; a value arriving later is dropped.
     pub const TIMEOUT: Self = Self(2);
+}
 
-    /// Human readable description of this error code.
-    pub const fn message(self) -> &'static str {
+impl GkErrorCode for GkReplyError {
+    fn code(self) -> u8 {
+        self.0
+    }
+
+    fn message(self) -> &'static str {
         // BRANCH: map the code to its message
         match self.0 {
             1 => error::REPLY_DISCONNECTED,
@@ -84,7 +91,7 @@ impl From<GkTreiberChannelError> for GkReplyError {
 type GkReplyPair<T> = (GkReplySender<T>, GkReplyReceiver<T>);
 
 /// Creates a single-use reply channel on a node of its own from the heap.
-pub fn reply_channel<T: Send>() -> GkReplyPair<T> {
+pub(crate) fn reply_channel<T: Send>() -> GkReplyPair<T> {
     wrap(gk_oneshot())
 }
 
@@ -107,10 +114,17 @@ impl<T> Drop for GkReplySender<T> {
 // SAFETY: no method takes `&self`, so a shared reference to the sender gives access to nothing.
 unsafe impl<T: Send> Sync for GkReplySender<T> {}
 
-impl<T> GkReplySender<T> {
-    /// Delivers `value` to the receiver. Never blocks. If the receiver is already gone the
-    /// value is dropped immediately.
-    pub fn send(mut self, value: T) {
+impl<T> GkReplySend<T> for GkReplySender<T> {
+    type Receiver = GkReplyReceiver<T>;
+
+    fn channel() -> (Self, GkReplyReceiver<T>)
+    where
+        T: Send,
+    {
+        reply_channel()
+    }
+
+    fn send(mut self, value: T) {
         if let Some(sender) = self.0.take() {
             // Delivering wakes the receiver's task: the caller's executor, run on this thread, which may be the
             // writer's. The value is delivered before it runs. `Err` hands the value back because the caller gave up:
@@ -127,25 +141,12 @@ pub struct GkReplyReceiver<T>(GkOneshotReceiver<T, Waker>);
 // SAFETY: no method takes `&self`, so a shared reference to the receiver gives access to nothing.
 unsafe impl<T: Send> Sync for GkReplyReceiver<T> {}
 
-impl<T> GkReplyReceiver<T> {
-    /// Non-blocking take. `Ok(None)` while pending, `Ok(Some(v))` once, then
-    /// `Err(DISCONNECTED)` (also after a sender disconnect or after the value was taken).
-    pub fn try_take(&mut self) -> Result<Option<T>, GkReplyError> {
+impl<T> GkReplyReceive<T> for GkReplyReceiver<T> {
+    fn try_take(&mut self) -> Result<Option<T>, GkReplyError> {
         Ok(self.0.try_recv()?)
     }
 
-    /// Blocks until the value arrives or the sender is dropped. Spins and yields for a short window, then parks.
-    ///
-    /// The sender unparks the calling thread, so a stray unpark token may remain after
-    /// return; code that parks the same thread later must tolerate spurious wakeups (as
-    /// `std::thread::park` always requires).
-    ///
-    /// # Panics
-    /// Inside a task wrapped by `adaptif_gatotkaca_utils::gk_forbid_blocking`, when the value is not there yet: the
-    /// wait would hold up every other task of the thread. `.await` the receiver there instead. (The oneshot's own
-    /// blocking receive, under [`wait_asleep`](Self::wait_asleep) and [`wait_timeout`](Self::wait_timeout), does the
-    /// same.)
-    pub fn wait(mut self) -> Result<T, GkReplyError> {
+    fn wait(mut self) -> Result<T, GkReplyError> {
         // BRANCH: a task that must not block: only a value already there may be taken (before the spin, which is a
         // wait too)
         if gk_blocking_forbidden() {
@@ -163,15 +164,11 @@ impl<T> GkReplyReceiver<T> {
         self.wait_asleep()
     }
 
-    /// Like `wait`, without the window awake: the thread sleeps unless the value is already there, or arrives within
-    /// the oneshot's own few spins (well under a microsecond).
-    pub fn wait_asleep(self) -> Result<T, GkReplyError> {
+    fn wait_asleep(self) -> Result<T, GkReplyError> {
         Ok(with_waiter(|waiter| self.0.recv(waiter))?)
     }
 
-    /// Like `wait` but gives up at the deadline with `TIMEOUT`. The receiver is consumed, so a
-    /// value that arrives later is dropped by the sender.
-    pub fn wait_timeout(mut self, timeout: Duration) -> Result<T, GkReplyError> {
+    fn wait_timeout(mut self, timeout: Duration) -> Result<T, GkReplyError> {
         Ok(with_waiter(|waiter| self.0.recv_timeout(waiter, timeout))?)
     }
 }
